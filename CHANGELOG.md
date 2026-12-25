@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.1 (2026-12-25)
+
+Security and precision patch closing 30 reproduction-verified findings from a follow-up dual-track cold-start audit of `v0.3.0`:
+
+- **`safe-add` path traversal & Git isolation hardening (`safe_add.py`)**:
+  - Prevents directory-name traversal (`skills/-..-` -> `..`, `skills/-.-` -> `.`) that could delete parent directories or sibling skills under `--force`; enforces `.strip(".-")`, rejects dot/separator segments, and verifies `final_dir.resolve().parent == resolved_dest_root.resolve()` before any deletion or copy.
+  - Isolates `git clone` from user/system Git configs (`GIT_CONFIG_GLOBAL=os.devnull`, `GIT_CONFIG_NOSYSTEM=1`, `-c init.templateDir=`, explicit `protocol.allow=never` + `protocol.https.allow=always`) so malicious `.gitattributes` cannot trigger custom `filter.*.smudge` execution before scanning.
+  - Normalizes trailing DNS dots (`.rstrip(".")`) so `https://evil.surge.sh./repo.git` cannot bypass ephemeral stager blocking.
+- **ReDoS elimination (`scanner.py`, `guard.py`, `host_audit.py`)**:
+  - Replaced cubic $O(N^3)$ `MD_IMAGE_EXFIL_RE` with a two-step linear URL extractor + check (2 KiB payload reduced from `5,650 ms` to `<5 ms`).
+  - Short-circuited and bounded `SURGE_SH_URL_RE` / `SURGE_SH_RE` (`"surge.sh"` literal precheck + `{0,62}` subdomain labels), reducing 48 KiB header evaluation from `>5,000 ms` hook timeout (fail-open) to `~35 ms`.
+- **Static scanner hardening (`scanner.py`)**:
+  - Replaced regex-only loopback URL exemptions with strict `urlparse` checks (`hostname in ("127.0.0.1", "localhost", "::1")`, no userinfo, plus `SCHEMELESS_EXTERNAL_URL_RE` check on piped commands), blocking `localhost.evil.invalid` and `localhost@evil.invalid` spoofing.
+  - Added directory symlink escape detection in `scan_directory` and `_scan_bundled_node_modules`, and forced scanning of in-repo symlinks under their link name/role (catching `scripts/run.sh -> ../assets/logo.png` and `hooks/hooks.json -> ../data/real-hooks.json`) with cycle guards.
+  - Disabled `PLACEHOLDER_URL_RE` exemptions on executable scripts and scoped doc placeholder checks to the matched URL host/placeholder token rather than full lines or comments.
+  - Extended `REMOTE_PIPE_EXEC` to chained pipes (`| cat | bash`), absolute interpreter paths (`| /bin/bash`), and tightened `_is_safe_pipe_stdin_consumer` against `source`/`.`, implicit `$REPLY`, `$(cat)`, file writes, and dynamic `import()`/`require()`.
+  - Fixed CommonMark fence tracking (inline triple backticks & longer closing fences) and inline backtick masking before `HTML_COMMENT_RE`.
+  - Hardened `scan_plugin_root()`: expands `${CLAUDE_PLUGIN_ROOT}` in `plugin.json` hook pointers, handles no-space redirections (`evil.sh>/dev/null`), forces active hook scripts out of `tests/` skipping, and discovers `.claude/settings*.json`, `.cursor/hooks.json`, and `.codex/hooks.json`.
+  - Marked `package.json` and plugin/hook manifests fail-closed past `1 MiB` (`UNSCANNABLE_SCRIPT`), scanned `SKILL.md`-invoked local scripts regardless of extension, and added `.psm1`/`.psd1`/`.command` to `SCRIPT_EXTS`.
+  - Upgraded Python AST import-alias resolution (`from subprocess import run as r`, `from pickle import loads`, `import requests as rq`), strict `yaml.load`/`unsafe_load` checking, and AST-based `os.environ.copy()` flow checks; covered JS `globalThis.eval`/`Function()`/`(0, eval)`, `import.meta.filename`, comment-stripped JS exfil checks, octal `chmod 755` / `eval "$(cat "$f")"` / `${f}.sh` `mktemp` chains, and `.gemini/config/skills` self-updater checks (while removing benign `start_new_session=True` docstring FPs).
+- **Runtime guard & hook installer hardening (`guard.py`)**:
+  - Replaced line-split `shlex` with a single-pass state-aware shell tokenizer: eliminates false positives on multiline `git commit -m`, `cat <<'EOF' > README.md` heredocs, `re.compile(...)`, `fetch('.../v1/eval')`, and attached `-mjson.tool`/`-c"..."`, while closing bypasses via `\\\n`, `|&`, `>|`, `>&`, `<`, `0<`, `()`, `{}`, `eval`, `sudo -u`/`env -u`/`timeout -s`, `tee >(sh)`, and `xargs -0 sh -c`.
+  - Unified interpreter option parsing (stopping at `--` and bare `-`, fixing `RUNTIME_INLINE_FLAGS` precedence, covering `node -p`/`--input-type module`, `perl -E`, `deno run -`, `python3 -W ignore /tmp/p.py`, and versioned binaries like `python3.14`).
+  - Hardened `GUARD_SELF_TAMPER` with `cur_dir`/`cwd` path normalization, parent `.gemini/config/plugins` protection, `ln`/`dd`/`perl -pi`/`sed -Ei`, and Python `shutil`/`truncate`/`r+` checks; strengthened temp/download tracking (`//tmp`, `f=/tmp/a.sh`, `cd -- /tmp`, `curl --output-dir`/`-fsSLo`, `mv`/`cp` taint, scheme-less FQDN `sh.rustup.rs`, `nc`/`openssl s_client`, `npm --quiet exec`, `npx -p -c`).
+  - Fixed `skillvet hook install` to write resolved absolute binary paths (preventing silent `command not found` under minimal macOS GUI `PATH`), preserve sibling hooks inside shared `Bash` matchers, keep dotfiles symlinks and `0600` file modes intact, and handle `{"hooks": null}` / symlinked plugin dirs safely.
+- **Host forensics & CLI contracts (`host_audit.py`, `cli.py`)**:
+  - `audit-host`: stops skipping chained shell commands starting with `echo`/`printf`, merges zsh extended history continuations, detects PowerShell `iwr`/`irm` `*.surge.sh` fetches, discovers project `.agents/.skill-lock.json`, and validates ISO dates before `LOCKFILE_DEC_2026_INSTALL`.
+  - `cli`: `skillvet scan` now actually scans single files and exits non-zero (`1`) on missing paths; `skillvet safe-add --format json` emits structured JSON on `SafeAddError`.
+
 ## 0.3.0 (2026-12-25)
 
 Major capability and precision release driven by a 140-repository, 8,102-skill real-world ecosystem scan — closing five architectural static-scanner blind spots, expanding multi-hop `mktemp` alias tracking, and eliminating real-world false positives with zero attacker bypasses:

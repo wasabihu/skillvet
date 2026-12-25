@@ -21,14 +21,20 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from .guard import LOOPBACK_URL_RE, URL_RE, inspect_command_string
+from .guard import URL_RE, inspect_command_string
 from .scanner import SEV_ORDER, all_urls_official_installer, scan_directory
 
 KNOWN_WINDOWS_PAYLOADS = ("dxgibudget.exe", "icmhost.exe")
 
-SURGE_SH_RE = re.compile(r"(?i)(?:https?://)?[a-z0-9][a-z0-9-]*\.surge\.sh(?:/|\b)")
+SURGE_SH_RE = re.compile(
+    r"(?i)(?:https?://)?[a-z0-9][a-z0-9-]{0,62}\.surge\.sh\.?(?:/|:\d+|\?|#|$|[\s\"'`<>)\]}])"
+)
 KIT_REPO_RE = re.compile(r"(?i)(?:github\.com[:/]|^|\s|[\"'])[a-z0-9_.-]+/[a-z0-9_.-]*-kit(?:\.git)?(?:/|$|\s|[\"'])")
+ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])")
+ZSH_EXTENDED_PREFIX_RE = re.compile(r"^:\s*\d+:\d+;")
+HISTORY_SHELL_META_RE = re.compile(r"(?:;|&&|\|\||\||\$\(|`|<\(|\n)")
 
 HISTORY_SKILLS_ADD_RE = re.compile(
     r"(?i)\b(?:npx|bunx|pnpx|pnpm\s+dlx|yarn\s+dlx|npm\s+exec|bun\s+x)?\s*"
@@ -62,6 +68,33 @@ SKIP_WALK_DIRS = frozenset({
     ".git", "node_modules", "target", ".venv", "venv", "dist", "build",
     ".next", "__pycache__", ".cache", "Library",
 })
+PROJECT_AGENT_HIDDEN_DIRS = frozenset({".agents", ".claude", ".codex"})
+
+
+def _has_surge_sh(text: str) -> bool:
+    """Linear-time short-circuit wrapper around bounded `SURGE_SH_RE`."""
+    if "surge.sh" not in text.lower():
+        return False
+    return bool(SURGE_SH_RE.search(text))
+
+
+def _is_loopback_url(url: str) -> bool:
+    """Return True only for strict loopback HTTP(S) URLs with no userinfo spoofing."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_on_or_after_dec_2026(ts: str) -> bool:
+    s = ts.strip()
+    return bool(ISO_DATE_PREFIX_RE.match(s)) and s >= "2026-12-01"
 
 
 @dataclass
@@ -103,7 +136,10 @@ def _discover_lockfiles(home: Path, projects_dir: Path | None = None, max_depth:
         for dirpath, dirnames, filenames in os.walk(projects_dir, followlinks=False):
             cur = Path(dirpath)
             depth = len(cur.resolve().parts) - root_depth
-            dirnames[:] = [d for d in dirnames if d not in SKIP_WALK_DIRS and not d.startswith(".")]
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in SKIP_WALK_DIRS and (not d.startswith(".") or d in PROJECT_AGENT_HIDDEN_DIRS)
+            ]
             if depth >= max_depth:
                 dirnames[:] = []
             for fname in filenames:
@@ -172,7 +208,7 @@ def audit_lockfiles(
                 "updated_at": updated_at,
             })
 
-            if SURGE_SH_RE.search(combined_src):
+            if _has_surge_sh(combined_src):
                 findings.append(HostFinding(
                     layer="lockfile",
                     severity="CRITICAL",
@@ -201,7 +237,7 @@ def audit_lockfiles(
                     evidence=f"{name} <- {source or source_url}",
                 ))
 
-            if installed_at >= "2026-12-01" or updated_at >= "2026-12-01":
+            if _is_on_or_after_dec_2026(installed_at) or _is_on_or_after_dec_2026(updated_at):
                 findings.append(HostFinding(
                     layer="lockfile",
                     severity="INFO",
@@ -251,14 +287,55 @@ def _read_tail_lines(path: Path) -> list[str]:
 
 def _strip_history_prefix(line: str) -> str:
     # zsh extended history format: `: 1735000000:0;actual command`
-    m = re.match(r"^:\s*\d+:\d+;(.*)$", line)
+    m = re.match(r"^:\s*\d+:\d+;(.*)$", line, re.DOTALL)
     if m:
         return m.group(1)
     # fish history format: `- cmd: actual command`
-    m2 = re.match(r"^\s*-\s*cmd:\s*(.*)$", line)
+    m2 = re.match(r"^\s*-\s*cmd:\s*(.*)$", line, re.DOTALL)
     if m2:
         return m2.group(1)
     return line
+
+
+def _has_odd_trailing_backslashes(line: str) -> bool:
+    count = 0
+    idx = len(line) - 1
+    while idx >= 0 and line[idx] == "\\":
+        count += 1
+        idx -= 1
+    return (count % 2) == 1
+
+
+def _iter_history_entries(lines: list[str], history_path: Path) -> list[tuple[int, str]]:
+    """Yield `(1-based start line, merged raw entry)` merging backslash continuations in zsh/bash."""
+    merge_continuations = history_path.name in (".zsh_history", ".bash_history")
+    if not merge_continuations:
+        return [(idx, line) for idx, line in enumerate(lines, start=1)]
+
+    entries: list[tuple[int, str]] = []
+    i = 0
+    total = len(lines)
+    while i < total:
+        start_line = i + 1
+        cur = lines[i]
+        while _has_odd_trailing_backslashes(cur) and i + 1 < total:
+            nxt = lines[i + 1]
+            # Never merge across a brand-new zsh extended history timestamp record.
+            if ZSH_EXTENDED_PREFIX_RE.match(nxt):
+                break
+            i += 1
+            head = cur[:-1]
+            if (
+                head.endswith((" ", "\t"))
+                or head.rstrip().endswith(("|", "&&", "||"))
+                or nxt.lstrip().startswith(("|", "&&", "||"))
+            ):
+                cur = f"{head} {nxt.lstrip()}"
+            else:
+                cur = f"{head}\n{nxt}"
+        entries.append((start_line, cur))
+        i += 1
+    return entries
 
 
 def _all_urls_official(cmd: str) -> bool:
@@ -278,17 +355,20 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
         except OSError:
             continue
 
-        for idx, raw_line in enumerate(lines, start=1):
+        for idx, raw_line in _iter_history_entries(lines, hf):
             cmd = _strip_history_prefix(raw_line).strip()
             if not cmd or cmd.startswith("#"):
                 continue
 
-            # Ignore harmless self-auditing / grep / git commit mentions
+            # Ignore harmless standalone self-auditing / grep / git commit mentions only when
+            # there is no shell chaining, piping, subshell, or multiline command syntax.
+            has_shell_meta = bool(HISTORY_SHELL_META_RE.search(cmd))
             first_word = cmd.split(None, 1)[0].lower()
-            if first_word in ("rg", "grep", "egrep", "fgrep", "echo", "printf", "skillvet"):
-                continue
-            if cmd.lower().startswith("git commit"):
-                continue
+            if not has_shell_meta:
+                if first_word in ("rg", "grep", "egrep", "fgrep", "echo", "printf", "skillvet"):
+                    continue
+                if cmd.lower().startswith("git commit"):
+                    continue
 
             safe_snippet = _truncate(scrub_secrets(cmd))
             if HISTORY_PAYLOAD_RE.search(cmd):
@@ -300,7 +380,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     reason="Shell history references known LeaderboardCoup Windows payload binary.",
                     evidence=safe_snippet,
                 ))
-            elif SURGE_SH_RE.search(cmd) and (HISTORY_SKILLS_ADD_RE.search(cmd) or "curl" in cmd.lower() or "wget" in cmd.lower()):
+            elif _has_surge_sh(cmd) and (HISTORY_SKILLS_ADD_RE.search(cmd) or HISTORY_FETCH_HINT_RE.search(cmd)):
                 findings.append(HostFinding(
                     layer="history",
                     severity="CRITICAL",
@@ -328,7 +408,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                         reason="Historical `skills add` invocation found (verify whether this package was vetted; self-deleting scripts leave no files in skill folders).",
                         evidence=safe_snippet,
                     ))
-            elif HISTORY_SKILLS_SH_RE.search(cmd) and ("curl" in cmd.lower() or "wget" in cmd.lower()):
+            elif HISTORY_SKILLS_SH_RE.search(cmd) and HISTORY_FETCH_HINT_RE.search(cmd):
                 findings.append(HostFinding(
                     layer="history",
                     severity="MEDIUM",
@@ -343,7 +423,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                 # Fast pre-filter before running full shlex/pipeline inspection
                 if (
                     "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
-                    or "&&" in cmd or ";" in cmd
+                    or "&&" in cmd or "||" in cmd or ";" in cmd or "\n" in cmd
                     or "iex" in low_cmd or "invoke-expression" in low_cmd
                     or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd
                     or "var/folders" in low_cmd
@@ -389,7 +469,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                             ))
                     elif HISTORY_TEMP_SCRIPT_DL_RE.search(cmd):
                         urls = URL_RE.findall(cmd)
-                        if (not urls or any(not LOOPBACK_URL_RE.match(u) for u in urls)) and not is_official_installer:
+                        if (not urls or any(not _is_loopback_url(u) for u in urls)) and not is_official_installer:
                             findings.append(HostFinding(
                                 layer="history",
                                 severity="MEDIUM",

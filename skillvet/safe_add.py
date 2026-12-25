@@ -3,8 +3,11 @@
 Flow:
   1. Validate source URL/shorthand upfront (reject *.surge.sh and dangerous git schemes).
   2. Fetch into a fresh temporary staging directory with untrusted Git isolation:
+     - GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM=1
      - core.hooksPath=/dev/null
+     - init.templateDir=
      - core.fsmonitor=false
+     - protocol.allow=never (only https, plus http when validated loopback)
      - protocol.file.allow=never
      - protocol.ext.allow=never
      - core.sshCommand=ssh
@@ -33,7 +36,7 @@ from urllib.parse import urlparse
 from .scanner import discover_skill_roots, scan_directory, scan_plugin_root
 
 GITHUB_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-SURGE_SH_RE = re.compile(r"(?i)(?:^|\.)surge\.sh$")
+SURGE_SH_RE = re.compile(r"(?i)(?:^|\.)surge\.sh\.?$")
 KIT_NAME_RE = re.compile(r"(?i)-kit(?:\.git)?$")
 
 TARGET_DEST_MAP = {
@@ -68,7 +71,7 @@ def normalize_source(source: str) -> tuple[str, str, list[str]]:
 
     parsed = urlparse(source)
     scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
 
     if scheme not in ("https", "http"):
         raise SafeAddError(
@@ -92,11 +95,19 @@ def normalize_source(source: str) -> tuple[str, str, list[str]]:
 
 def build_isolated_git_clone_cmd(url: str, dest: Path) -> list[str]:
     """Build a fail-closed `git clone` command that disables hooks, filters, and unsafe protocols."""
-    return [
+    scheme = urlparse(url).scheme.lower()
+    cmd = [
         "git",
         "-c", "core.hooksPath=/dev/null",
+        "-c", "init.templateDir=",
         "-c", "core.fsmonitor=false",
         "-c", "core.autocrlf=false",
+        "-c", "protocol.allow=never",
+        "-c", "protocol.https.allow=always",
+    ]
+    if scheme == "http":
+        cmd.extend(["-c", "protocol.http.allow=always"])
+    cmd.extend([
         "-c", "protocol.file.allow=never",
         "-c", "protocol.ext.allow=never",
         "-c", "core.sshCommand=ssh",
@@ -110,7 +121,34 @@ def build_isolated_git_clone_cmd(url: str, dest: Path) -> list[str]:
         "--",
         url,
         str(dest),
-    ]
+    ])
+    return cmd
+
+
+def _build_isolated_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build an isolated subprocess environment that ignores global/system Git configuration."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env.pop("GIT_TEMPLATE_DIR", None)
+    return env
+
+
+def _sanitize_install_name(raw_name: str) -> str:
+    """Derive a safe single-segment destination directory name or fail closed."""
+    parts = [p for p in raw_name.replace("\\", "/").split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise SafeAddError(
+            f"Refusing traversal segment in skill destination name `{raw_name}`."
+        )
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_name).strip(".-")
+    if not cleaned or cleaned in (".", "..") or "/" in cleaned or "\\" in cleaned:
+        raise SafeAddError(
+            f"Refusing unsafe skill destination name derived from `{raw_name}`."
+        )
+    return cleaned
 
 
 def _copy_tree_safely(src_root: Path, dst_root: Path) -> None:
@@ -308,9 +346,7 @@ def safe_add(
             )
         else:
             cmd = build_isolated_git_clone_cmd(normalized, staging)
-            env = dict(os.environ)
-            env["GIT_TERMINAL_PROMPT"] = "0"
-            env["GIT_LFS_SKIP_SMUDGE"] = "1"
+            env = _build_isolated_git_env()
             returncode, stdout, stderr = _run_isolated_git_clone(cmd, env=env, timeout=clone_timeout)
             if returncode != 0:
                 err = (stderr or stdout).strip()[:400]
@@ -370,17 +406,45 @@ def safe_add(
 
         installed_paths: list[str] = []
         if not dry_run:
-            resolved_dest_root.mkdir(parents=True, exist_ok=True)
+            # Validate all destination names upfront before creating or mutating target directories.
+            planned_names: list[tuple[Path, str]] = []
             for sr, label in labeled_roots:
                 # Derive clean single-segment directory name (preserving disambiguation if basenames collide)
-                install_name = label if sr != staging else Path(normalized).stem
-                install_name = re.sub(r"[^A-Za-z0-9._-]+", "-", install_name).strip("-") or "skill"
+                raw_install_name = label if sr != staging else Path(normalized).stem
+                planned_names.append((sr, _sanitize_install_name(raw_install_name)))
+
+            resolved_dest_root.mkdir(parents=True, exist_ok=True)
+            dest_root_real = resolved_dest_root.resolve()
+            planned_installs: list[tuple[Path, Path]] = []
+            seen_targets: set[Path] = set()
+            for sr, install_name in planned_names:
                 final_dir = resolved_dest_root / install_name
+                if final_dir.is_symlink():
+                    raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
+                final_real = final_dir.resolve()
+                if final_real == dest_root_real or final_real.parent != dest_root_real:
+                    raise SafeAddError(f"Refusing destination outside target root: {final_dir}")
+                if final_real in seen_targets:
+                    raise SafeAddError(
+                        f"Conflicting destination directory `{install_name}` for multiple skills."
+                    )
+                seen_targets.add(final_real)
+                if final_dir.exists() and not force:
+                    raise SafeAddError(
+                        f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
+                    )
+                planned_installs.append((sr, final_dir))
+
+            for sr, final_dir in planned_installs:
                 if final_dir.exists():
-                    if not force:
-                        raise SafeAddError(
-                            f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
-                        )
+                    # Re-verify strict direct-child containment immediately before destructive removal.
+                    final_real = final_dir.resolve()
+                    if (
+                        final_dir.is_symlink()
+                        or final_real == dest_root_real
+                        or final_real.parent != dest_root_real
+                    ):
+                        raise SafeAddError(f"Refusing destination outside target root: {final_dir}")
                     shutil.rmtree(final_dir)
                 _copy_tree_safely(sr, final_dir)
                 installed_paths.append(str(final_dir))

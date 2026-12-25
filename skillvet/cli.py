@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import signal
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__
@@ -28,6 +30,8 @@ from .guard import (
 from .host_audit import audit_host, render_host_audit_markdown, render_host_audit_text
 from .safe_add import SafeAddError, safe_add
 from .scanner import (
+    BENIGN_MEDIA_EXTS,
+    MAX_FILE_BYTES,
     SEV_ORDER,
     _render_markdown,
     discover_skill_roots,
@@ -38,22 +42,80 @@ from .scanner import (
 )
 
 
+def _scan_single_file(file_path: Path) -> dict:
+    """Scan a single regular file using `scan_directory`'s exact rule set and report schema."""
+    real_file = file_path.resolve()
+    size = real_file.stat().st_size
+
+    with tempfile.TemporaryDirectory(prefix="skillvet-file-") as tmp:
+        stage_root = Path(tmp)
+        staged = stage_root / file_path.name
+        if size <= 2 * 1024 * 1024:
+            shutil.copyfile(real_file, staged)
+        else:
+            # Avoid copying multi-megabyte files while preserving header magic and oversize detection.
+            with real_file.open("rb") as fh:
+                head = fh.read(4096)
+            with staged.open("wb") as out:
+                out.write(head)
+                pad_len = max(0, (MAX_FILE_BYTES + 1) - len(head))
+                if pad_len:
+                    out.write(b" " * pad_len)
+        res = scan_directory(stage_root, repo_label=file_path.name, include_tests=True)
+
+        # If a user explicitly scans a non-empty plain-text file with an uncommon extension
+        # (e.g. `.inc` without a shebang), run text scanning instead of silently reporting 0 files.
+        if (
+            res["files_scanned"] == 0
+            and not res["findings"]
+            and 0 < size <= MAX_FILE_BYTES
+            and file_path.suffix.lower() not in BENIGN_MEDIA_EXTS
+        ):
+            with real_file.open("rb") as fh:
+                head = fh.read(4096)
+            if b"\x00" not in head:
+                staged.unlink()
+                fallback_name = f"{file_path.name}.txt"
+                shutil.copyfile(real_file, stage_root / fallback_name)
+                res = scan_directory(stage_root, repo_label=file_path.name, include_tests=True)
+                for finding in res["findings"]:
+                    if finding.get("file") == fallback_name:
+                        finding["file"] = file_path.name
+
+        res["path"] = str(real_file)
+        return res
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     results: list[dict] = []
-    seen_real_dirs: set[Path] = set()
+    seen_real_targets: set[Path] = set()
+    missing_targets: list[Path] = []
     min_rank = SEV_ORDER[args.min_severity]
 
     for raw_target in args.targets:
         root = Path(raw_target).expanduser()
         if not root.exists():
-            print(f"[WARN] Target not found: {root}", file=sys.stderr)
+            print(f"[ERROR] Target not found: {root}", file=sys.stderr)
+            missing_targets.append(root)
             continue
+        if root.is_file():
+            real_file = root.resolve()
+            if real_file in seen_real_targets:
+                continue
+            seen_real_targets.add(real_file)
+            results.append(_scan_single_file(root))
+            continue
+        if not root.is_dir():
+            print(f"[ERROR] Unsupported target (not a file or directory): {root}", file=sys.stderr)
+            missing_targets.append(root)
+            continue
+
         scan_roots = discover_skill_roots(root) if args.discover_skills else [root]
         for sr in scan_roots:
             real_sr = sr.resolve()
-            if real_sr in seen_real_dirs:
+            if real_sr in seen_real_targets:
                 continue
-            seen_real_dirs.add(real_sr)
+            seen_real_targets.add(real_sr)
             try:
                 rel = sr.relative_to(root).as_posix()
             except ValueError:
@@ -117,6 +179,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         for r in results:
             if any(SEV_ORDER.get(f["severity"], 0) >= fail_rank for f in r["findings"]):
                 return 2
+    if missing_targets:
+        return 1
     return 0
 
 
@@ -160,6 +224,18 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
         )
     except SafeAddError as exc:
+        if args.format == "json":
+            print(
+                json.dumps(
+                    {
+                        "installed": False,
+                        "reason": "error",
+                        "error": str(exc),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
         print(f"[BLOCKED] {exc}", file=sys.stderr)
         return 2
 
@@ -265,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
         "scan",
         help="Read-only static security & permission checkup for skill directories",
     )
-    p_scan.add_argument("targets", nargs="+", help="Skill directories or repo roots to scan")
+    p_scan.add_argument("targets", nargs="+", help="Skill directories, files, or repo roots to scan")
     p_scan.add_argument("--discover-skills", action="store_true", help="Scan each SKILL.md subdirectory independently")
     p_scan.add_argument("--include-tests", action="store_true", help="Also scan test/fixture/eval directories")
     p_scan.add_argument("--only-flagged", action="store_true", help="Only show non-PASS skills in text/markdown output")
