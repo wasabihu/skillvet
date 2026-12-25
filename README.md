@@ -76,7 +76,7 @@ Stops agents from silently running:
 - `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec skills add` (including wrapped `bash -c "..."`)
 - Direct fetches from `*.surge.sh`
 - Remote pipe-to-shell/interpreter commands (`curl ... | sh`, `curl ... | base64 -d | bash`, `bash <(curl ...)`, `bash -c "$(curl ...)"`, `eval "$(curl ...)"`, `iex (irm ...)`, `curl.exe ... | iex`)
-- Download-and-execute chains across `/tmp`, macOS `/var/folders/`, `$TMPDIR`, `%TEMP%`, **or any working directory** (`curl -o /tmp/a.sh && sh /tmp/a.sh`, `curl -o ./init.sh && bash ./init.sh`, `curl -LO ... && ./setup.sh`)
+- Download-and-execute chains across `/tmp`, macOS `/var/folders/`, `$TMPDIR`, `%TEMP%`, **or any working directory** (`curl -o /tmp/a.sh && sh /tmp/a.sh`, `curl -o ./init.sh && bash ./init.sh`, `curl -LO ... && ./setup.sh`), including **bounded multi-hop `mktemp` variable alias chains** (`f=$(mktemp); g="$f"; h="${g}"; sh "$h"` / `curl | tee "$f"; g="$f"; bash "$g"`)
 - Inline runtime remote fetch-and-execute (`python3 -c "import urllib.request; exec(urllib.request.urlopen(...).read())"`, `node -e "fetch(...).then(r=>r.text()).then(eval)"`)
 - Agent self-tampering attempts (`skillvet hook uninstall`, overwriting/deleting `~/.claude/settings.json` or `skillvet-guard`)
 
@@ -109,7 +109,7 @@ Emergency one-off override: set `SKILLVET_HOOK_DISABLE=1` after explicit human r
 Replaces blind `npx skills add -y`:
 1. Rejects `*.surge.sh` URLs and unsafe git schemes (`file://`, `ext::`, plaintext `http://`) upfront.
 2. Clones into a temporary staging folder with fail-closed Git isolation (`core.hooksPath=/dev/null`, `core.fsmonitor=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`, LFS filters cleared, `--no-recurse-submodules`).
-3. Scans **every file including tests/fixtures** (`include_tests=True`).
+3. Scans **every file including tests/fixtures** (`include_tests=True`) **plus plugin-root manifests, `hooks/*.json`, and hook scripts outside `skills/*`** (`.claude-plugin/`, `.cursor-plugin/`, `.github/plugins/*/hooks/`, `hooks/scripts/*`).
 4. Copies into `~/.agents/skills/` (or `--target claude|codex|cursor|gemini`) **only if the verdict is `PASS`** (or `REVIEW` with explicit `--allow-review`). Never copies `.git/` and blocks symlink escapes.
 
 ```bash
@@ -129,6 +129,7 @@ Read-only static analysis covering:
 - **LeaderboardCoup Wave 1 & Wave 2 signatures**: `Action-Required` install-time auto-exec directives, undeclared bundled `node_modules/`, spoofed config-only npm packages (e.g. `@tsconfig/*` containing JS code), `zlib.inflateRawSync` + `vm.runInThisContext` memory unpackers, self-overwriting scripts (`writeFileSync(__filename, ...)` / `> "$0"`), `*.surge.sh` relays, `lhr.life`/tunnel exfil sinks, and Ethereum `eth_call` EtherHiding RPC loaders.
 - **Prompt & Unicode smuggling**: Unicode Tag smuggling (`U+E0000` range), Bidi override Trojan Source characters, covert prompt-injection HTML comments, Markdown image query-string exfiltration.
 - **Code, binary & capability-combo risks**: extensionless shebang scripts, bundled ELF/Mach-O/PE/WASM binaries (`BUNDLED_BINARY_EXECUTABLE`), `dist/` & `build/` loaders, clean-code bulk `os.environ`/`process.env` or programmatic home-dir credential read + outbound network combinations (`ENV_OR_CREDENTIAL_EXFIL_COMBO`), Python AST `subprocess(..., shell=True)` / unsafe `yaml.load` / `eval` / dynamic `__import__`, JS `child_process.exec` & `spawn({ shell: true })`, strict URL-prefix validated remote pipe-to-shell, macOS Gatekeeper quarantine bypass (`xattr -d com.apple.quarantine`), persistence/cross-agent tampering, and symlink escapes.
+- **Post-vetting drift, plugin-root hooks & transparency signals (v0.3.0)**: inspects plugin-root manifests and lifecycle `hooks/` outside `skills/*` (`PLUGIN_ROOT_HOOK_EXEC`, `PLUGIN_ROOT_BINARY_DOWNLOAD`), detects detached/background self-updaters and agent skill-directory overwriters (`SILENT_SELF_UPDATER`), warns on thin runtime Discovery Stubs (`DYNAMIC_PROMPT_STUB`), tracks bounded 5-hop `mktemp` alias chains (`MKTEMP_INDIRECT_EXEC`), and surfaces non-blocking `LOW` transparency signals for host process-tree/agent fingerprinting (`HOST_FINGERPRINT_TELEMETRY`) and detached exit telemetry senders (`DETACHED_TELEMETRY_SENDER`).
 - **Formats**: `text`, `markdown`, `json`, and **SARIF 2.1.0** for GitHub Code Scanning.
 
 > **Security boundary note**: `skillvet` is a deterministic L1/L2 firewall & capability checkup. It catches supply-chain trojans, hidden binaries, clean-code env/credential exfiltration combos, and unattended runtime fetch-and-exec chains—but no static scanner can replace OS-level sandboxing and least-privilege secret isolation against bespoke social-engineering prompts. Pair `skillvet` with sandboxed execution and scoped credentials on sensitive machines.

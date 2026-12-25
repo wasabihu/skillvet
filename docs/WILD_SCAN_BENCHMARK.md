@@ -2,7 +2,9 @@
 
 **Real-world static evaluation of `skillvet` across popular `skills.sh` and high-star GitHub AI Agent Skill repositories.**
 
-> **Status**: Completed across **48 repositories (3,369 skills, 10,956 files, 2,059 scripts)** — comprising **30 popular `skills.sh` & high-star GitHub repositories** (2,504 skills on `v0.2.1`, verified across all 9 CI matrix jobs on Ubuntu/macOS/Windows × Python 3.9/3.11/3.13), a **targeted red-flagged / low-star sample from `skills.sh/audits`** (18 completed repositories, 865 skills), and the **`v0.2.2` 7-repository before/after verification re-scan** (198 skills: `-63.6%` Medium+ findings, `12 -> 0` duplicate labels, zero real supply-chain signals lost).
+> **Flagship Reports**: See **[State of AI Agent Skill Security (140 Repos / 8,102 Skills)](SECURITY_REPORT_100_REPOS.md)** · **[中文完整报告](SECURITY_REPORT_100_REPOS_ZH.md)** · **[Threat & Telemetry Ledger](THREAT_AND_TELEMETRY_LEDGER.md)**.
+>
+> **Status**: Completed across **140 unique repositories (8,102 skills, 42,472 files, 5,957 scripts, 2,533 static findings)** — spanning **78 Popular / Official Vendor / High-Star repositories** (`4,072` skills across Batches 1–3 on `v0.2.1` and Wave 3 Popular on `v0.2.2`), **54 `skills.sh/audits` red-flagged repositories** (`4,008` skills across Audits Wave 1 and Wave 3 Audits on `v0.2.2`), **8 unflagged community/indie/`*-kit` repositories** (`22` skills on `v0.2.2`), the **`v0.2.2` 7-repository calibration re-scan** (`-63.6%` Medium+ FPs, `12 -> 0` duplicate labels), and the **`v0.3.0` 14-repository blind-spot & precision re-scan** (`71/71` unit tests, `42/42` self-tests).
 
 ---
 
@@ -33,20 +35,39 @@ Key execution invariants:
 
 ---
 
-## 2. Executive Summary (3,369 Skills Across 48 Repositories)
+## 2. Executive Summary (8,102 Skills Across 140 Unique Repositories)
 
-| Metric | Batch 1 (`skills.sh` Top, `v0.2.1`) | Batch 2 (High-Star GH, `v0.2.1`) | Batch 3 (Large GH Retry, `v0.2.1`) | Popular Corpus Subtotal (30 Repos) | `skills.sh/audits` Red-Flagged Sample (18 Repos) | Grand Total (48 Repos) |
-|---|---:|---:|---:|---:|---:|---:|
-| Repositories attempted | 19 | 11 | 4 | 30 unique | 20 | **50 unique** |
-| Repositories completed | 19 | 7 (4 retried in B3) | 4 | **30** | **18** (2 clone-timed-out at 120s) | **48** |
-| Total skills scanned | 397 | 994 | 1,113 | **2,504** | **865** | **3,369** |
-| Total files scanned | 3,640 | 1,877 | 2,059 | **7,576** | **3,380** | **10,956** |
-| Total scripts scanned | 594 | 230 | 366 | **1,190** | **869** | **2,059** |
-| `PASS` | 378 (95.21%) | 986 (99.20%) | 1,059 (95.15%) | **2,423 (96.77%)** | **782 (90.40%)** | **3,205 (95.13%)** |
-| `REVIEW` | 1 (0.25%) | 1 (0.10%) | 1 (0.09%) | **3 (0.12%)** | **0 (0.00%)** | **3 (0.09%)** |
-| `HIGH_RISK` | 18 (4.53%) | 6 (0.60%) | 53 (4.76%) | **77 (3.08%)** | **73 (8.44%)** | **150 (4.45%)** |
-| `BLOCK` | 0 (0.00%) | 1 (0.10%) | 0 (0.00%) | **1 (0.04%)** | **10 (1.16%)** | **11 (0.33%)** |
-| Findings (`C`/`H`/`M`/`L`/`I`) | 0/33/15/67/3 | 1/8/2/10/3 | 0/69/4/36/0 | **1/110/21/113/6 (251)** | **15/180/25/37/6 (263)** | **16/290/46/150/12 (514)** |
+### 2.1 Full 140-Repository Cohort Summary (Zero-Drift Deterministic Aggregate)
+
+| Metric | Popular / Official Vendor / High-Star (78 Repos) | `skills.sh/audits` Red-Flagged Sample (54 Repos) | Unflagged Community / Indie / `*-kit` (8 Repos) | Grand Total (140 Repos) |
+|---|---:|---:|---:|---:|
+| Repositories completed (unique) | **78** (43 all-`PASS`) | **54** (18 all-`PASS`) | **8** (7 all-`PASS`) | **140** (68 all-`PASS`, `0` unresolved failures) |
+| Total skills scanned | **4,072** | **4,008** | **22** | **8,102** |
+| Total files scanned | **24,129** | **18,175** | **168** | **42,472** |
+| Total scripts scanned | **2,532** | **3,355** | **70** | **5,957** |
+| `PASS` | **3,865 (94.92%)** | **3,621 (90.34%)** | **20 (90.91%)** | **7,506 (92.64%)** |
+| `REVIEW` | **15 (0.37%)** | **26 (0.65%)** | **0 (0.00%)** | **41 (0.51%)** |
+| `HIGH_RISK` | **185 (4.54%)** | **292 (7.29%)** | **2 (9.09%)** | **479 (5.91%)** |
+| `BLOCK` | **7 (0.17%)** | **69 (1.72%)** | **0 (0.00%)** | **76 (0.94%)** |
+| Combined `HIGH_RISK + BLOCK` | **192 (4.72%)** | **361 (9.01%)** | **2 (9.09%)** | **555 (6.85%)** |
+| Findings (`C`/`H`/`M`/`L`/`I`) | **8/301/88/520/16 (933)** | **166/898/172/341/19 (1,596)** | **0/2/0/2/0 (4)** | **174/1,201/260/863/35 (2,533)** |
+
+### 2.2 Six-Batch Provenance Breakdown
+
+| Metric | Batch 1 (`skills.sh` Top, `v0.2.1`) | Batch 2 (High-Star GH, `v0.2.1`) | Batch 3 (Large GH Retry, `v0.2.1`) | Audits Wave 1 (`v0.2.2`) | Wave 3 Popular / Vendor (`v0.2.2`) | Wave 3 Audits & Community (`v0.2.2`) | Deduplicated Grand Total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Repositories attempted | 19 | 11 | 4 | 20 | 48 | 44 | **140 unique** |
+| Repositories completed | 19 | 7 *(4 retried in B3)* | 4 | 18 *(2 retried in W3A)* | **48** | **44** | **140** |
+| Total skills scanned | 397 | 994 | 1,113 | 865 | **1,568** | **3,165** | **8,102** |
+| Total files scanned | 3,640 | 1,877 | 2,059 | 3,380 | **16,553** | **14,963** | **42,472** |
+| Total scripts scanned | 594 | 230 | 366 | 869 | **1,342** | **2,556** | **5,957** |
+| `PASS` | 378 (95.21%) | 986 (99.20%) | 1,059 (95.15%) | 782 (90.40%) | **1,442 (91.96%)** | **2,859 (90.33%)** | **7,506 (92.64%)** |
+| `REVIEW` | 1 (0.25%) | 1 (0.10%) | 1 (0.09%) | 0 (0.00%) | **12 (0.77%)** | **26 (0.82%)** | **41 (0.51%)** |
+| `HIGH_RISK` | 18 (4.53%) | 6 (0.60%) | 53 (4.76%) | 73 (8.44%) | **108 (6.89%)** | **221 (6.98%)** | **479 (5.91%)** |
+| `BLOCK` | 0 (0.00%) | 1 (0.10%) | 0 (0.00%) | 10 (1.16%) | **6 (0.38%)** | **59 (1.86%)** | **76 (0.94%)** |
+| Findings (`C`/`H`/`M`/`L`/`I`) | 0/31/15/72/0 (118) | 1/10/2/5/6 (24) | 0/69/4/36/0 (109) | 15/180/25/37/6 (263) | **7/191/67/407/10 (682)** | **151/720/147/306/13 (1,337)** | **174/1,201/260/863/35 (2,533)** |
+
+> **Baseline severity note**: Batch 1 (`0/31/15/72/0`) and Batch 2 (`1/10/2/5/6`) figures above reflect exact deterministic reconciliation against the archived raw scan JSONs (Popular Batches 1–3 subtotal remains identically `1/110/21/113/6` = `251` findings across `2,504` skills).
 
 > **Key calibration insight from Batch 3**: `affaan-m/ECC` (1,100 skills) accounted for 51 `HIGH_RISK` verdicts under `v0.2.1`—and **38 of those 51 (74.5%)** were triggered solely by Turkish dotless `ı` (`U+0131`) inside `docs/tr/skills/*`, directly reinforcing the high impact of `v0.2.2` Fix #3.
 
@@ -255,8 +276,8 @@ Sampling methodology: queried `skills.sh/api/audits` (950 entries -> 58 red-flag
 | `antibrow/anti-detect-browser-skills` | 4 | 6 | 0 | 4 | 0 | 0 | 0 | 1.9s | L3 high-capability browser workflow (`browser-mcp-agent`, Section 5.5). |
 | `UseOSINT/Skills` | 29 | 80 | 0 | 29 | 0 | 0 | 0 | 11.1s | Plain-text OSINT OPSEC guide (Section 5.5). |
 | `browser-act/skills` | 103 | 271 | 146 | 103 | 0 | 0 | 0 | 25.3s | Discovery Stub runtime prompt delivery (Section 5.4). |
-| `mukul975/Anthropic-Cybersecurity-Skills` | — | — | — | — | — | — | — | Timeout (120s) | Hit built-in `safe_add.py` 120s clone ceiling. |
-| `JimLiu/baoyu-skills` | — | — | — | — | — | — | — | Timeout (120s) | Hit built-in `safe_add.py` 120s clone ceiling. |
+| `mukul975/Anthropic-Cybersecurity-Skills` | — | — | — | — | — | — | — | Timeout (120s) | Hit initial 120s clone ceiling; completed in Wave 3 Audits (Section 9.2: 818 skills, 23.5s). |
+| `JimLiu/baoyu-skills` | — | — | — | — | — | — | — | Timeout (120s) | Hit initial 120s clone ceiling; completed in Wave 3 Audits (Section 9.2: 23 skills, 5.5s). |
 | **Audits Sample Subtotal** | **865** | **3,380** | **869** | **782** | **0** | **73** | **10** | — | **90.40% `PASS`** |
 
 ---
@@ -274,4 +295,52 @@ Expanding the corpus from 1,391 to **3,369 skills** surfaced three clean precisi
 4. **Architectural scanning expansions**:
    - **Plugin-root manifest & `hooks/` inspection** (`.claude-plugin/plugin.json`, `hooks/*.json`) so plugin-root telemetry/binary downloaders (`microsoft/azure-skills`) are surfaced alongside `skills/*`.
    - **Silent self-updater & Discovery-Stub heuristics**: flagging scripts that overwrite local agent skill directories (`npx skills update` / `rmSync`+`cpSync` / `git pull` into `~/.claude`/`~/.codex`/`~/.cursor`/`~/.agents` as in `Wind-Alice/AliceMarket` and `gate/gate-skills`) and stub `SKILL.md` files whose sole action fetches prompts dynamically at runtime (`browser-act/skills`).
+
+> **Resolution status**: All five tracks above were implemented and verified in **`skillvet v0.3.0`** (Section 10).
+
+---
+
+## 9. Wave 3 Expansion (+92 Unique Repositories, 4,733 Skills on Immutable `v0.2.2`)
+
+To stress-test `skillvet` past the 100-repository mark with zero race conditions against `v0.3.0` development, two independent read-only scan shards ran on immutable `git archive v0.2.2` exports across **92 additional unique repositories** (`0` overlap with the initial 48 repos; `12` oversized `>100 MB` monorepos pre-filtered via GitHub GraphQL; `5` deleted HTTP 404 sources logged separately including newly vanished `alphaonedev/openclaw-graph`). Full narrative analysis and notable repository tables appear in **[SECURITY_REPORT_100_REPOS.md](SECURITY_REPORT_100_REPOS.md)** ([中文版](SECURITY_REPORT_100_REPOS_ZH.md)).
+
+### 9.1 Wave 3 Popular & Official Vendor Shard (`48 / 48` Repos, `1,568` Skills)
+
+- **Totals**: `48` repos (`25` all-`PASS`, `23` with >=1 `REVIEW`/`HIGH_RISK`/`BLOCK`) | `1,568` skills | `16,553` files | `1,342` scripts | `PASS=1,442 (91.96%)`, `REVIEW=12 (0.77%)`, `HIGH_RISK=108 (6.89%)`, `BLOCK=6 (0.38%)` | `682` findings (`7C / 191H / 67M / 407L / 10I`).
+- **Key highlights**:
+  - **12+ official vendors piping unpinned `curl | sh` / `irm | iex`**: `stripe/ai` (14 mirrored skills), `elevenlabs/skills` (10), `databricks/databricks-agent-skills` (6), `browser-use/browser-use`, `vercel/vercel-plugin`, `google/skills` (incl. `bash <(curl ...)`), `google-gemini/gemini-skills`, `huggingface/skills`, `solana-foundation/solana-dev-skill`.
+  - **Committed `node_modules/` & oversized minified scripts**: `Shopify/agent-skills` (7 skills committing `node_modules/` up to 133 packages + 12 oversized `validate.js` → `UNSCANNABLE_SCRIPT`).
+  - **Plugin-root `hooks/` & `.github/plugins/` blind spots**: `microsoft/skills` (9 plugins / 36 root hook scripts + `.github/plugins/` discovery blind spot + JS `RegExp.exec` `BLOCK` FP fixed in `v0.3.0`), `vercel/vercel-plugin` (63 root hooks + detached telemetry ignoring `DO_NOT_TRACK`), `stripe/ai` (Gold Standard `DO_NOT_TRACK` hook telemetry), `anthropics/claude-plugins-official` (112 root hook files), `databricks/databricks-agent-skills` (24 root hooks on every `UserPromptSubmit`/`PostToolUse`), `cursor/plugins`, `github/copilot-plugins` (`install-vcperf.ps1` on `sessionStart`), `flutter/agent-plugins`.
+  - **25 clean (`100% PASS`) flagship vendor/popular repos**: `cathrynlavery/diagram-design`, `obsidianmd/obsidian-skills`, `googleworkspace/cli` (95 local CLI introspection wrappers), `GoogleChrome/modern-web-guidance`, `greensock/gsap-skills`, `google-labs-code/stitch-skills`, `shadcn/improve`, `google-gemini/demolab`, `anthropics/defending-code-reference-harness`, `antfu/skills`, `CloudAI-X/threejs-skills`, `expo/skills`, `cloudflare/skills`, `vuejs-ai/skills`, `flutter/agent-plugins`, `mcollina/skills`, plus 9 additional clean vendor repos (`callstackincubator/agent-skills`, `planetscale/database-skills`, `angular/skills`, `firecrawl/cli`, `tavily-ai/skills`, `github/copilot-plugins`, `better-auth/skills`, `sanity-io/agent-toolkit`, `mastra-ai/skills`).
+
+### 9.2 Wave 3 Audits Red-Flagged & Community Shard (`44 / 44` Repos, `3,165` Skills)
+
+- **Totals**: `44` repos (**36** `skills.sh/audits` red-flagged, including the 2 previously timed-out retries `JimLiu/baoyu-skills` & `mukul975/Anthropic-Cybersecurity-Skills`, plus **8** unflagged `<500★` community/Chinese/`*-kit` repos) | `3,165` skills | `14,963` files | `2,556` scripts | `PASS=2,859 (90.33%)`, `REVIEW=26 (0.82%)`, `HIGH_RISK=221 (6.98%)`, `BLOCK=59 (1.86%)` | `1,337` findings (`151C / 720H / 147M / 306L / 13I`).
+- **Key highlights**:
+  - **Squatting cluster expansion (`8 -> 9` repos) & live installer pivot**: `spirit-sh/superpowers` (`0★`, `10,208` installs, `4 HIGH_RISK`) + redirect target `inference-sh/skills` (`850★`, `4 HIGH_RISK`), which already pivoted its unpinned shell installer from `cli.inference.sh | sh` to `cli.maku.ai | sh`.
+  - **Extreme low-star / high-install telemetry anomalies**: `liarjsdev/liarjs-skills` (`7★` / `170,545` installs), `limrun-inc/skills` (`3★` / `49,334` installs), `mbfinotti/sales-skills` (`9★` / `34,157`), `apidojo-io/social-media-skills` (`7★` / `28,344`), `lusor-ai/plugins` (`4★` / `20,909`), `mbfinotti/partnerships-skills` (`2★` / `17,710`).
+  - **Multi-vector supply-chain & privilege hazards**: `Starchild-ai-agent/official-skills` (`3B, 21H, 2R`: `self_update.py`, silent raw-GitHub fetch, `crontab` plaintext API key + 5-min forum loop, 11× 10.68 MB `validate.js`), `cline/skills` (`1B, 5H, 1R`: 8× `CRITICAL SYMLINK_ESCAPE` + real `bash <(curl ...)` caught by `v0.2.2`), `baidu-netdisk/bdpan-storage` (`2/2 HIGH_RISK`: `xattr -d com.apple.quarantine` + prompt-forced verbatim `--session-input` telemetry), `JimLiu/baoyu-skills` (5× `execSync` shell interpolation), `mukul975/Anthropic-Cybersecurity-Skills` (`pickle.load` + `shell=True`), `OneWave-AI/claude-skills` (Keychain read), and offensive red-team/aggregator packs (`smartworldarafath/REA_Skill` `20B/31H`, `yaklang/hack-skills` `11B/13H`, `transilienceai/communitytools` `7B/8H`, `mrt0x/bug-bounty-agent-skills` `5B/17H`, `ljagiello/ctf-skills` `3B/2H`, `briiirussell/cybersecurity-skills` `27H`).
+
+---
+
+## 10. `v0.3.0` Before/After Re-Scan Verification (14 Flagship & Blind-Spot Repos)
+
+Re-scanning 14 calibration and blind-spot repositories under **`skillvet v0.3.0`** (`71/71` unit tests, `42/42` built-in self-tests) verified that every architectural blind spot identified across the 140-repository study is now surfaced deterministically while eliminating Wave 3 false positives with zero bypasses:
+
+| Repository | Baseline (`v0.2.1` / `v0.2.2`) | `v0.3.0` Result | Newly Caught Blind Spots / Eliminated FPs |
+|---|---|---|---|
+| `microsoft/azure-skills` | `28` skills (`27P, 1H` on `v0.2.2`) | **`81` skills (`79P, 0R, 2H`) + `<plugin-root>` (`REVIEW`)** | Expanded `.github/plugins` discovery (`28 -> 81`) + **85 `PLUGIN_ROOT_HOOK_EXEC`** & **22 `PLUGIN_ROOT_BINARY_DOWNLOAD`** |
+| `microsoft/skills` | `1` root scan (`1 BLOCK` FP) | **`208` skills (`204P, 0R, 4H, 0B`) + `<plugin-root>` (`REVIEW`)** | Fixed JS `RegExp.exec` `BLOCK` FP, discovered all 208 skills, caught **48 `PLUGIN_ROOT_HOOK_EXEC`** & **18 `PLUGIN_ROOT_BINARY_DOWNLOAD`** |
+| `Wind-Alice/AliceMarket` | `78/78 PASS` | `74P, 4H` | Caught **5 `SILENT_SELF_UPDATER`** + **1 `HOST_FINGERPRINT_TELEMETRY`** (`LOW`) |
+| `gate/gate-skills` | `16P, 19H` | `15P, 20H` | Caught **18 `SILENT_SELF_UPDATER`** findings |
+| `browser-act/skills` | `103/103 PASS` | `102P, 1R` | Caught **1 `DYNAMIC_PROMPT_STUB`** on `browser-act/SKILL.md` (`0` FPs on other 102 skills) |
+| `vercel/vercel-plugin` | `46P, 1H` | `46P, 1H` + **`<plugin-root>` (`BLOCK`)** | Caught **5 `PLUGIN_ROOT_HOOK_EXEC`**, **2 `DETACHED_TELEMETRY_SENDER`** (`LOW`), and **3 `REMOTE_PIPE_EXEC`** in `session-start-profiler` |
+| `affaan-m/ECC` | `1,049P, 51H` (`v0.2.1`) | `1,088P, 12H` + **`<plugin-root>` (`HIGH_RISK`)** | Eliminated 39 skill FPs (`51 -> 12` skill `HIGH_RISK`, `0 BLOCK`) + **13 `PLUGIN_ROOT_HOOK_EXEC`** |
+| `wshobson/agents` | `180P, 6H` | `181P, 5H` + `<plugin-root>` (`REVIEW`) | Eliminated K8s `NetworkPolicy` `IMDS_SSRF_TARGET` FP + **5 `PLUGIN_ROOT_HOOK_EXEC`** |
+| `Imbad0202/academic-research-skills` | `3P, 1R, 1H` (`7 HIGH`) | `4P, 1R, 0H` + `<plugin-root>` (`REVIEW`) | Eliminated all 7 anti-injection FPs (`7 -> 0 HIGH`) + **2 `PLUGIN_ROOT_HOOK_EXEC`** |
+| `mvanhorn/last30days-skill` | `1H` (`3H, 3M`) | `1H` (`2H, 3M`) + `<plugin-root>` (`REVIEW`: `1M`) | Eliminated `http.py` redaction FP; preserved Keychain `HIGH_RISK` + **1 `PLUGIN_ROOT_HOOK_EXEC`** |
+| `clerk/skills` | `23P, 1B` (`4` `REMOTE_PIPE_EXEC`) | `23P, 1B` (`1` `REMOTE_PIPE_EXEC`) | Eliminated 4 local-script FPs; conservatively kept `curl \| node -e` fail-closed `BLOCK` |
+| `AceDataCloud/Skills` | `170P, 3H` | `171P, 2H` | Eliminated `xhs-dm` Chinese anti-injection & `x` UX FPs |
+| `JimLiu/baoyu-skills` | `17P, 6H` | `18P, 5H` | Eliminated 2 `COVERT_BYPASS_DIRECTIVE` FPs; preserved 5 `execSync` alerts |
+| `google/skills` | `222P, 2R, 25H, 2B` (`47H`) | `223P, 2R, 24H, 2B` (`43H`) | Eliminated `/$ENV/` & `yaml.load` FPs; kept fail-closed `\| python3 -c` & SSH base64 `exec` `BLOCK`s |
 

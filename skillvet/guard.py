@@ -86,19 +86,31 @@ FETCH_SUBST_RE = re.compile(
 FETCH_BINS = frozenset({"curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod", "fetch"})
 RUNTIME_INLINE_FLAGS = frozenset({"-c", "-e", "--eval", "-p", "--print", "-m", "-n"})
 MAX_UNWRAP_DEPTH = 3
+MAX_MKTEMP_ALIAS_HOPS = 5
+PIPE_SUBSHELL_STDIN_EXEC_RE = re.compile(
+    r"(?i)(?:\b(?:cat|tee|dd)\b|/dev/stdin\b|/dev/fd/0\b|/proc/self/fd/0\b|\bread\b|\beval\b|\bsource\b|\$\(|`|"
+    r"\b(?:ba?sh|zsh|sh|dash|ksh|ash|fish|python3?|node|deno|bun|perl|ruby|php|pwsh|powershell)\b)"
+)
+PY_PIPE_OBFUSCATED_EXEC_RE = re.compile(
+    r"(?i)(?:__builtins__|(?:\bgetattr\s*\(|\bimportlib\b)[^\n]{0,120}(?:open\s*\(\s*0\b|stdin|fdopen\s*\(\s*0\b))"
+)
+JS_PIPE_OBFUSCATED_EXEC_RE = re.compile(
+    r"(?i)(?:(?:globalThis|global|window|constructor)\s*\[|readFileSync\s*\(\s*(?:0\b|['\"](?:/dev/stdin|/dev/fd/0|/proc/self/fd/0)['\"])[^\n]{0,80}\)\s*\(\s*\)|"
+    r"\[\s*['\"](?:Function|eval)['\"]\s*\]|\bModule\._compile\b|\bprocess\.binding\b)"
+)
 
 # Inline scripting remote-fetch + execute detection (blocks python -c / node -e download-and-exec)
 PY_INLINE_NET_RE = re.compile(
     r"\b(?:urllib\.request|urlopen|requests\.(?:get|post|request)|httpx\.(?:get|post|request)|http\.client|socket\.create_connection)\b"
 )
 PY_INLINE_EXEC_RE = re.compile(
-    r"(?:\b(?:exec|eval|compile)\s*\(|\bsubprocess\.|\bos\.(?:system|popen)\b|\brunpy\b|\b__import__\s*\(\s*['\"](?:os|subprocess)['\"])"
+    r"(?:\b(?:exec|eval|compile)\s*\(|\bsubprocess\.|\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|\brunpy\b|\b__import__\s*\(\s*['\"](?:os|subprocess)['\"])"
 )
 JS_INLINE_NET_RE = re.compile(
     r"(?:\bfetch\s*\(|https?\.(?:get|request)\s*\(|\baxios\b|\bundici\b|net\.(?:connect|createConnection)\s*\()"
 )
 JS_INLINE_EXEC_RE = re.compile(
-    r"(?:\beval\b|\bnew\s+Function\b|\bvm\.runIn|\bchild_process\b|\bexecSync\s*\(|\bspawn(?:Sync)?\s*\()"
+    r"(?:\beval\b|\b(?:new\s+)?Function\s*\(|\bvm\.runIn|\bchild_process\b|\bexecSync\s*\(|\bspawn(?:Sync)?\s*\()"
 )
 OTHER_INLINE_NET_RE = re.compile(
     r"(?i)(?:LWP|HTTP::Tiny|Net::HTTP|open-uri|file_get_contents\s*\(\s*['\"]https?:|curl_exec)"
@@ -200,11 +212,18 @@ def _parse_line_ops(cmd: str) -> list[tuple[list[str], list[str], str]]:
                 continue
             i += 1
             continue
-        if ">" in tok and "&" in tok:
-            # Handle fd duplication like `2>&1` / `>&2`
+        if tok == ">&":
+            # Handle fd duplication like `2>&1` / `>&2` / `2>&-` (never match quoted strings containing `>` and `&`)
             if cur_argv and cur_argv[-1].isdigit() and len(cur_argv[-1]) == 1:
                 cur_argv.pop()
-            i += 2 if (i + 1 < len(tokens) and tokens[i + 1].isdigit()) else 1
+            i += 2 if (i + 1 < len(tokens) and (tokens[i + 1].isdigit() or tokens[i + 1] == "-")) else 1
+            continue
+        if tok in ("&>", "&>>"):
+            if i + 1 < len(tokens) and tokens[i + 1] not in SEGMENT_SEPARATORS:
+                cur_redirs.append(tokens[i + 1])
+                i += 2
+                continue
+            i += 1
             continue
         cur_argv.append(tok)
         i += 1
@@ -258,27 +277,39 @@ def _is_remote_fetch(exe: str, rest: list[str]) -> bool:
     return False
 
 
-def _is_mktemp_var_ref(path_str: str, mktemp_vars: set[str]) -> bool:
-    """True when `path_str` expands a variable previously assigned from `mktemp`."""
+def _mktemp_var_ref_hop(path_str: str, mktemp_vars: dict[str, int] | set[str]) -> int | None:
+    """Return the hop depth if `path_str` expands a tracked `mktemp` variable, else None."""
     if not mktemp_vars:
-        return False
+        return None
     s = path_str.strip().strip("\"'")
     if not s.startswith("$"):
-        return False
-    for var in mktemp_vars:
+        return None
+    items = mktemp_vars.items() if isinstance(mktemp_vars, dict) else ((v, 0) for v in mktemp_vars)
+    for var, hop in items:
         esc = re.escape(var)
         if re.match(rf"^\$(?:{esc}(?=$|/)|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}}(?=$|/))", s):
-            return True
-    return False
+            return hop
+    return None
 
 
-def _update_mktemp_vars(argv: list[str], mktemp_vars: set[str]) -> None:
-    """Track shell variables assigned via `f=$(mktemp ...)` / ``f=`mktemp ...` ``."""
+def _is_mktemp_var_ref(path_str: str, mktemp_vars: dict[str, int] | set[str]) -> bool:
+    """True when `path_str` expands a variable previously assigned from `mktemp` (or its alias)."""
+    return _mktemp_var_ref_hop(path_str, mktemp_vars) is not None
+
+
+def _update_mktemp_vars(argv: list[str], mktemp_vars: dict[str, int]) -> None:
+    """Track `mktemp` variables and propagate aliases across bounded assignment hops."""
     if not argv:
         return
+    cmd0 = _exe_name(argv[0])
+    if cmd0 == "unset":
+        for tok in argv[1:]:
+            if not tok.startswith("-"):
+                mktemp_vars.pop(tok, None)
+        return
     idx = 0
-    # Skip leading shell declaration keywords (`local f=$(mktemp)`, `export f=$(mktemp)`)
-    if _exe_name(argv[0]) in SHELL_DECL_KEYWORDS:
+    # Skip leading shell declaration keywords (`local f=$(mktemp)`, `export g="$f"`)
+    if cmd0 in SHELL_DECL_KEYWORDS:
         idx = 1
         while idx < len(argv) and argv[idx].startswith("-"):
             idx += 1
@@ -288,9 +319,16 @@ def _update_mktemp_vars(argv: list[str], mktemp_vars: set[str]) -> None:
             break
         var_name, val = m.group(1), m.group(2)
         if MKTEMP_ASSIGN_VAL_RE.match(val):
-            mktemp_vars.add(var_name)
-        elif not (_is_temp_path(val) or _is_temp_dir(val) or _is_mktemp_var_ref(val, mktemp_vars)):
-            mktemp_vars.discard(var_name)
+            mktemp_vars[var_name] = 0
+        else:
+            src_hop = _mktemp_var_ref_hop(val, mktemp_vars)
+            if src_hop is not None:
+                if src_hop < MAX_MKTEMP_ALIAS_HOPS:
+                    mktemp_vars[var_name] = src_hop + 1
+                else:
+                    mktemp_vars.pop(var_name, None)
+            elif not (_is_temp_path(val) or _is_temp_dir(val)):
+                mktemp_vars.pop(var_name, None)
         idx += 1
 
 
@@ -299,9 +337,9 @@ def _fetch_targets_temp_dir(
     rest: list[str],
     redirs: list[str],
     in_temp_dir: bool,
-    mktemp_vars: set[str] | None = None,
+    mktemp_vars: dict[str, int] | set[str] | None = None,
 ) -> bool:
-    mvars = mktemp_vars or set()
+    mvars: dict[str, int] | set[str] = mktemp_vars if mktemp_vars is not None else {}
     if any(_is_temp_path(r) or _is_temp_dir(r) or _is_mktemp_var_ref(r, mvars) for r in redirs):
         return True
     if in_temp_dir and redirs:
@@ -372,20 +410,72 @@ def _fetch_targets_temp_dir(
 
 def _is_pipe_exec_sink(exe: str, rest: list[str]) -> bool:
     if exe in SHELL_PIPE_SINKS:
-        # `sh -c "..."` executes its inline argument, not piped stdin (handled separately via unwrap)
-        if exe in ("sh", "bash", "zsh", "dash", "ksh", "ash") and any(t == "-c" for t in rest):
-            return False
+        # `sh -c "..."` executes its inline argument, EXCEPT when the inline script reads/executes stdin (e.g. `bash -c "$(cat)"`)
+        if exe in ("sh", "bash", "zsh", "dash", "ksh", "ash"):
+            for idx, tok in enumerate(rest):
+                if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+                    inline_arg = rest[idx + 1] if idx + 1 < len(rest) else ""
+                    if PIPE_SUBSHELL_STDIN_EXEC_RE.search(inline_arg):
+                        return True
+                    return False
         return True
     if exe in RUNTIME_PIPE_SINKS:
-        # Allow local inline parsers like `curl api | python3 -c "..."` or `| python3 -m json.tool`
-        for tok in rest:
+        code = _extract_inline_runtime_code(exe, rest)
+        if code is not None:
+            # Block inline code that executes piped stdin (including obfuscated `__builtins__` / `globalThis['Function']`)
+            if exe in ("python", "python3") and (
+                PY_INLINE_EXEC_RE.search(code) or PY_PIPE_OBFUSCATED_EXEC_RE.search(code)
+            ):
+                return True
+            if exe in ("node", "bun", "deno") and (
+                JS_INLINE_EXEC_RE.search(code) or JS_PIPE_OBFUSCATED_EXEC_RE.search(code)
+            ):
+                return True
+            if exe in ("ruby", "perl", "php") and OTHER_INLINE_EXEC_RE.search(code):
+                return True
+            return False
+        # Allow local inline parsers like `curl api | python3 -m json.tool` or executing a local script file (not `-`),
+        # while strictly skipping option-argument values so `python3 -W ignore`, `python3 -X utf8`, or `node -r fs -`
+        # still register as stdin code execution.
+        value_flags_by_exe: dict[str, frozenset[str]] = {
+            "python": frozenset({"-W", "-X", "-Q", "--check-hash-based-pycs"}),
+            "python3": frozenset({"-W", "-X", "-Q", "--check-hash-based-pycs"}),
+            "node": frozenset({
+                "-r", "--require", "--import", "--loader", "--experimental-loader",
+                "-C", "--conditions", "--env-file", "--env-file-if-exists",
+                "--max-old-space-size", "--inspect-port", "--redirect-warnings",
+                "--title", "--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir",
+                "--heap-prof-name", "--icu-data-dir", "--openssl-config", "--dns-result-order",
+            }),
+            "bun": frozenset({"-r", "--preload", "--env-file", "--cwd", "--config", "-c", "--conditions"}),
+            "deno": frozenset({"--config", "-c", "--import-map", "--env-file", "--location"}),
+            "ruby": frozenset({"-I", "-r", "-C", "-E", "-K", "-F"}),
+            "perl": frozenset({"-I", "-M", "-m", "-x"}),
+            "php": frozenset({"-d", "-c", "-z", "-B", "-E", "-F", "-R"}),
+        }
+        val_flags = value_flags_by_exe.get(exe, frozenset())
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--":
+                # First positional after `--`: if missing or `-`, reads stdin (block); else local script (allow)
+                if i + 1 < len(rest) and rest[i + 1] != "-":
+                    return False
+                return True
             if tok in RUNTIME_INLINE_FLAGS:
                 return False
             if tok.startswith(("--eval=", "--print=")):
                 return False
-            # If executing a local script file (not `-`), stdin is data rather than code
-            if not tok.startswith("-") and tok != "-":
-                return False
+            if tok in val_flags:
+                i += 2
+                continue
+            if tok == "-":
+                return True
+            if tok.startswith("-"):
+                i += 1
+                continue
+            # First real positional script file argument (not `-`)
+            return False
         return True
     return False
 
@@ -393,12 +483,12 @@ def _is_pipe_exec_sink(exe: str, rest: list[str]) -> bool:
 def _is_temp_exec_segment(
     core: list[str],
     in_temp_dir: bool,
-    mktemp_vars: set[str] | None = None,
+    mktemp_vars: dict[str, int] | set[str] | None = None,
 ) -> bool:
     """Return True if segment executes a binary/script located in a temporary directory."""
     if not core:
         return False
-    mvars = mktemp_vars or set()
+    mvars: dict[str, int] | set[str] = mktemp_vars if mktemp_vars is not None else {}
     cmd0 = core[0]
     exe = _exe_name(cmd0)
     rest = core[1:]
@@ -882,7 +972,7 @@ def _inspect_command_depth(
     in_temp_dir = False
     fetched_to_temp = False
     fetched_targets: set[str] = set()
-    mktemp_vars: set[str] = set()
+    mktemp_vars: dict[str, int] = {}
     pipe_has_remote_fetch = False
 
     for argv, redirs, next_op in ops:

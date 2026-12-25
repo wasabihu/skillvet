@@ -34,6 +34,7 @@ from .scanner import (
     render_sarif,
     run_self_test,
     scan_directory,
+    scan_plugin_root,
 )
 
 
@@ -59,6 +60,15 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 rel = sr.name
             label = sr.name if sr == root else f"{root.name}/{rel}"
             results.append(scan_directory(sr, repo_label=label, include_tests=args.include_tests))
+        if args.discover_skills:
+            plugin_res = scan_plugin_root(
+                root,
+                scan_roots,
+                repo_label=f"{root.name}/<plugin-root>",
+                include_tests=args.include_tests,
+            )
+            if plugin_res is not None:
+                results.append(plugin_res)
 
     if args.json_out:
         out_path = Path(args.json_out)

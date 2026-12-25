@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .scanner import discover_skill_roots, scan_directory
+from .scanner import discover_skill_roots, scan_directory, scan_plugin_root
 
 GITHUB_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SURGE_SH_RE = re.compile(r"(?i)(?:^|\.)surge\.sh$")
@@ -345,6 +345,18 @@ def safe_add(
             scans.append(res)
             if res["grade"] not in allowed_grades:
                 blocked.append(res)
+
+        # Also inspect plugin-root manifests, `hooks/` definitions, and hook scripts outside `skills/*`
+        plugin_root_res = scan_plugin_root(
+            staging,
+            skill_roots,
+            repo_label="<plugin-root>",
+            include_tests=True,
+        )
+        if plugin_root_res is not None:
+            scans.append(plugin_root_res)
+            if plugin_root_res["grade"] not in allowed_grades:
+                blocked.append(plugin_root_res)
 
         if blocked:
             return {
