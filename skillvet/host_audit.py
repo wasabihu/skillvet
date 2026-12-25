@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import re
+import shlex
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,8 @@ HISTORY_SKILLS_SH_RE = re.compile(r"(?i)\bskills\.sh\b")
 HISTORY_PAYLOAD_RE = re.compile(r"(?i)\b(?:dxgibudget\.exe|icmhost\.exe)\b")
 HISTORY_FETCH_HINT_RE = re.compile(r"(?i)\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b")
 HISTORY_INLINE_EXEC_HINT_RE = re.compile(
-    r"(?i)\b(?:python3?|node|bun|deno|ruby|perl|php)\b[^\n]{0,40}(?:\s-(?:c|e|r)\s|\s--eval\b|\beval\s)"
+    r"(?i)\b(?:python3?|node|bun|deno|ruby|perl|php)\b[^\n]{0,60}"
+    r"(?:\s-[A-Za-z]{0,4}(?:c|e|r)(?:[\s\"'=]|$)|\s--eval(?:[\s=]|$)|\beval\s)"
 )
 HISTORY_TEMP_SCRIPT_DL_RE = re.compile(
     r"(?i)(?:-o|--output(?:-document)?|-O|-P|--directory-prefix|-OutFile|>>?)\s*=?\s*"
@@ -54,13 +56,56 @@ HISTORY_TEMP_SCRIPT_DL_RE = re.compile(
     r"[^\s\"']*\.(?:sh|bash|zsh|mjs|cjs|js|py|ps1|exe|bin|dmg|pkg)\b"
 )
 
-# Scrub secrets before ever echoing a shell history line.
+# Scrub secrets before ever echoing a shell history line or lockfile field.
 SECRET_SCRUB_PATTERNS = (
     (re.compile(r"([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CRED)[A-Za-z0-9_]*=)(\S+)", re.I), r"\1<REDACTED>"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1<REDACTED>"),
+    (re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@", re.I), r"\1<REDACTED>@"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "<REDACTED_API_KEY>"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<REDACTED_AWS_KEY>"),
+)
+
+_HISTORY_HIGH_GUARD_CODES = frozenset({
+    "TEMP_DIR_FETCH_AND_EXEC",
+    "REMOTE_FETCH_AND_EXEC",
+    "REMOTE_FETCH_PIPE_EXEC",
+    "INLINE_REMOTE_FETCH_EXEC",
+})
+_FETCH_BINS = frozenset({
+    "curl", "wget", "fetch", "iwr", "irm", "invoke-webrequest", "invoke-restmethod",
+})
+_SHELL_PIPE_SINKS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "pwsh", "powershell", "powershell.exe",
+    "iex", "invoke-expression",
+})
+_CURL_VAL_FLAGS = frozenset({
+    "-o", "--output", "-e", "--referer", "-h", "--header", "-a", "--user-agent",
+    "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+    "-u", "--user", "-b", "--cookie", "-c", "--cookie-jar", "-x", "--proxy",
+    "-m", "--max-time", "--connect-timeout", "-w", "--write-out", "-f", "--form",
+    "-t", "--upload-file", "--request", "--resolve", "--connect-to",
+    "--cacert", "--cert", "--key", "-k", "--config", "--output-dir",
+    "-r", "--range", "--retry", "--retry-delay", "--dump-header",
+})
+_CURL_SHORT_VAL_CHARS = frozenset({"o", "e", "H", "A", "d", "u", "b", "c", "x", "m", "w", "F", "T", "X", "K", "r", "D"})
+_CURL_BOOL_SHORT_FLAGS = frozenset({"f", "s", "S", "L", "k", "i", "I", "v", "O", "g", "G", "N", "4", "6", "R", "z"})
+_WGET_VAL_FLAGS = frozenset({
+    "-o", "-O", "--output-document", "-P", "--directory-prefix", "--header",
+    "-U", "--user-agent", "--referer", "-e", "--execute", "--post-data", "--post-file",
+    "-T", "--timeout", "-t", "--tries", "--load-cookies", "--save-cookies",
+    "--user", "--password", "--http-user", "--http-password", "-i", "--input-file",
+})
+_PWSH_VAL_FLAGS = frozenset({
+    "-outfile", "-headers", "-method", "-body", "-contenttype",
+    "-useragent", "-timeoutsec", "-proxy", "-infile",
+})
+_SCHEMELESS_HOST_RE = re.compile(
+    r"^(?:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\.?|"
+    r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})"
+    r"(?::\d{1,5})?(?:/[^\s]*)?$",
+    re.IGNORECASE,
 )
 
 MAX_HISTORY_READ_BYTES = 10 * 1024 * 1024  # 10 MiB tail cap
@@ -78,6 +123,16 @@ def _has_surge_sh(text: str) -> bool:
     return bool(SURGE_SH_RE.search(text))
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = host.strip().lower().strip("[]").rstrip(".")
+    if h in ("localhost", "::1", "0.0.0.0"):
+        return True
+    if h.startswith("127."):
+        parts = h.split(".")
+        return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+    return False
+
+
 def _is_loopback_url(url: str) -> bool:
     """Return True only for strict loopback HTTP(S) URLs with no userinfo spoofing."""
     try:
@@ -88,8 +143,338 @@ def _is_loopback_url(url: str) -> bool:
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
-    host = (parsed.hostname or "").lower().rstrip(".")
-    return host in ("127.0.0.1", "localhost", "::1")
+    return _is_loopback_host(parsed.hostname or "")
+
+
+def _is_strict_loopback_target(tok: str) -> bool:
+    """Return True only when a fetch destination token is strictly a loopback URL/host."""
+    clean = tok.strip().strip("\"'`")
+    if not clean or "$" in clean or "%" in clean:
+        return False
+    low = clean.lower()
+    if low.startswith(("http://", "https://")):
+        return _is_loopback_url(clean)
+    if "://" in clean:
+        return False
+    authority = clean.split("/", 1)[0]
+    if "@" in authority:
+        return False
+    if authority.startswith("["):
+        host = authority.split("]", 1)[0].lstrip("[")
+    else:
+        host = authority.split(":", 1)[0]
+    return _is_loopback_host(host)
+
+
+def _extract_fetch_destination_targets(cmd: str) -> list[str]:
+    """Extract destination URL/host arguments of fetch commands while skipping value-flag operands."""
+    try:
+        lx = shlex.shlex(cmd, posix=True, punctuation_chars="|&;<>()")
+        lx.whitespace_split = True
+        lx.commenters = "#"
+        tokens = list(lx)
+    except ValueError:
+        return []
+
+    ops = frozenset({"|", "|&", "&&", "||", ";", "&", "\n", "(", ")"})
+    redir_ops = frozenset({">", ">>", "<", "<<", "1>", "2>", "&>"})
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens:
+        if tok in ops:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+
+    targets: list[str] = []
+    for seg in segments:
+        idx = 0
+        # Skip leading env assignments / common wrappers
+        while idx < len(seg):
+            t = seg[idx]
+            base = os.path.basename(t).lower()
+            if "=" in t and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+                idx += 1
+                continue
+            if base in ("sudo", "command", "env", "nice", "nohup", "time"):
+                idx += 1
+                while idx < len(seg) and seg[idx].startswith("-"):
+                    idx += 1
+                continue
+            break
+        if idx >= len(seg):
+            continue
+        exe = os.path.basename(seg[idx]).lower()
+        if exe.endswith(".exe"):
+            exe = exe[:-4]
+        if exe not in _FETCH_BINS:
+            continue
+
+        rest = seg[idx + 1 :]
+        i = 0
+        end_opts = False
+        while i < len(rest):
+            tok = rest[i]
+            if tok in redir_ops:
+                i += 2
+                continue
+            if tok.startswith((">", "<", "1>", "2>")):
+                i += 1
+                continue
+            if not end_opts and tok == "--":
+                end_opts = True
+                i += 1
+                continue
+            if not end_opts and tok.startswith("-"):
+                low = tok.lower()
+                if exe == "curl":
+                    if low == "--url" and i + 1 < len(rest):
+                        targets.append(rest[i + 1])
+                        i += 2
+                        continue
+                    if low.startswith("--url="):
+                        targets.append(tok.split("=", 1)[1])
+                        i += 1
+                        continue
+                    if tok in ("-o", "-e", "-H", "-A", "-d", "-u", "-b", "-c", "-x", "-m", "-w", "-F", "-T", "-X", "-K", "-r", "-D") or (
+                        tok.startswith("--") and low in _CURL_VAL_FLAGS
+                    ):
+                        i += 2
+                        continue
+                    if (
+                        not tok.startswith("--")
+                        and len(tok) > 2
+                        and tok[-1] in _CURL_SHORT_VAL_CHARS
+                        and all(ch in _CURL_BOOL_SHORT_FLAGS for ch in tok[1:-1])
+                    ):
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if exe == "wget":
+                    if tok in _WGET_VAL_FLAGS or low in _WGET_VAL_FLAGS:
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if exe in ("iwr", "irm", "invoke-webrequest", "invoke-restmethod"):
+                    if low in ("-uri", "--uri") and i + 1 < len(rest):
+                        targets.append(rest[i + 1])
+                        i += 2
+                        continue
+                    if low.startswith(("-uri=", "--uri=")):
+                        targets.append(tok.split("=", 1)[1])
+                        i += 1
+                        continue
+                    if low in _PWSH_VAL_FLAGS:
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                i += 1
+                continue
+            targets.append(tok)
+            i += 1
+    return targets
+
+
+def _has_non_loopback_fetch_target(cmd: str) -> bool:
+    """Return True unless every fetch target (explicit or schemeless) is strictly loopback."""
+    targets = _extract_fetch_destination_targets(cmd)
+    if targets:
+        return any(not _is_strict_loopback_target(t) for t in targets)
+
+    # Fallback if shlex parsing failed or fetch wrapper hid positionals
+    urls = URL_RE.findall(cmd)
+    if any(not _is_loopback_url(u) for u in urls):
+        return True
+    stripped = URL_RE.sub(" ", cmd)
+    for raw_tok in stripped.split():
+        clean = raw_tok.strip("\"'`()[]<>,;")
+        if not clean or clean.startswith((".", "/", "~", "$", "%", "-")):
+            continue
+        authority = clean.split("/", 1)[0]
+        host_part = authority.rsplit("@", 1)[-1]
+        if host_part.startswith("["):
+            host = host_part.split("]", 1)[0].lstrip("[")
+        else:
+            host = host_part.split(":", 1)[0]
+        if _is_loopback_host(host):
+            continue
+        if _SCHEMELESS_HOST_RE.match(host_part) and ("/" in clean or host_part.count(".") >= 2):
+            return True
+    return not urls
+
+
+def _split_top_level_clauses(cmd: str) -> list[str]:
+    """Split a shell command on top-level `;`, `&&`, `||`, and newlines outside quotes/parens."""
+    clauses: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    paren_depth = 0
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            buf.append(ch)
+            buf.append(cmd[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif paren_depth == 0:
+                if ch in (";", "\n"):
+                    part = "".join(buf).strip()
+                    if part:
+                        clauses.append(part)
+                    buf = []
+                    i += 1
+                    continue
+                if ch in ("&", "|") and i + 1 < n and cmd[i + 1] == ch:
+                    part = "".join(buf).strip()
+                    if part:
+                        clauses.append(part)
+                    buf = []
+                    i += 2
+                    continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        clauses.append(tail)
+    return clauses
+
+
+def _split_top_level_pipes(clause: str) -> list[str]:
+    """Split a single clause on top-level `|` / `|&` outside quotes/parens."""
+    stages: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    paren_depth = 0
+    i = 0
+    n = len(clause)
+    while i < n:
+        ch = clause[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            buf.append(ch)
+            buf.append(clause[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif paren_depth == 0 and ch == "|":
+                if i + 1 < n and clause[i + 1] == "|":
+                    buf.append("||")
+                    i += 2
+                    continue
+                part = "".join(buf).strip()
+                if part:
+                    stages.append(part)
+                buf = []
+                i += 2 if (i + 1 < n and clause[i + 1] == "&") else 1
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stages.append(tail)
+    return stages
+
+
+def _is_shell_stdin_pipe_stage(stage: str) -> bool:
+    """Return True if a pipeline stage executes piped stdin via a shell interpreter."""
+    try:
+        toks = shlex.split(stage, posix=True)
+    except ValueError:
+        toks = stage.split()
+    idx = 0
+    while idx < len(toks):
+        t = toks[idx]
+        if "=" in t and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            idx += 1
+            continue
+        base = os.path.basename(t).lower()
+        if base in ("sudo", "command", "env"):
+            idx += 1
+            while idx < len(toks) and toks[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    if idx >= len(toks):
+        return False
+    exe = os.path.basename(toks[idx]).lower()
+    if exe not in _SHELL_PIPE_SINKS:
+        return False
+    rest = toks[idx + 1 :]
+    for tok in rest:
+        if tok in ("-c", "--command") or (
+            tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and tok[1:].isalpha()
+        ):
+            return False
+    return True
+
+
+def _inspect_history_exec_risk(cmd: str) -> str | None:
+    """Run guard inspection without letting a lower-severity `skills add` clause or loopback decoy hide a HIGH exec."""
+    guard_hit = inspect_command_string(cmd, block_temp_exec=False)
+    if guard_hit and guard_hit[0] in _HISTORY_HIGH_GUARD_CODES:
+        return guard_hit[0]
+
+    clauses = _split_top_level_clauses(cmd)
+    if len(clauses) > 1 and (guard_hit is None or guard_hit[0] not in _HISTORY_HIGH_GUARD_CODES):
+        non_skills = [c for c in clauses if not HISTORY_SKILLS_ADD_RE.search(c)]
+        if non_skills and len(non_skills) < len(clauses):
+            remainder = " && ".join(non_skills)
+            sub_hit = inspect_command_string(remainder, block_temp_exec=False)
+            if sub_hit and sub_hit[0] in _HISTORY_HIGH_GUARD_CODES:
+                return sub_hit[0]
+
+    # Defense-in-depth for G-P0-6: catch schemeless remote fetch piped to shell even when a loopback decoy URL is present
+    for clause in clauses:
+        stages = _split_top_level_pipes(clause)
+        if len(stages) < 2:
+            continue
+        saw_remote_fetch = False
+        for stage in stages:
+            if not saw_remote_fetch:
+                if HISTORY_FETCH_HINT_RE.search(stage) and _has_non_loopback_fetch_target(stage):
+                    saw_remote_fetch = True
+            elif _is_shell_stdin_pipe_stage(stage):
+                return "REMOTE_FETCH_PIPE_EXEC"
+    return None
 
 
 def _is_on_or_after_dec_2026(ts: str) -> bool:
@@ -200,12 +585,19 @@ def audit_lockfiles(
             updated_at = str(meta.get("updatedAt") or "")
             combined_src = f"{source} {source_url}".strip()
 
+            safe_name = scrub_secrets(name)
+            safe_source = scrub_secrets(source)
+            safe_source_url = scrub_secrets(source_url)
+            safe_combined_src = scrub_secrets(combined_src)
+            safe_installed_at = scrub_secrets(installed_at)
+            safe_updated_at = scrub_secrets(updated_at)
+
             inventory.append({
                 "lockfile": str(lf),
-                "name": name,
-                "source": source or source_url,
-                "installed_at": installed_at,
-                "updated_at": updated_at,
+                "name": safe_name,
+                "source": safe_source or safe_source_url,
+                "installed_at": safe_installed_at,
+                "updated_at": safe_updated_at,
             })
 
             if _has_surge_sh(combined_src):
@@ -215,7 +607,7 @@ def audit_lockfiles(
                     rule_id="LOCKFILE_SURGE_SH_SOURCE",
                     location=str(lf),
                     reason="Skill installed from ephemeral *.surge.sh host (LeaderboardCoup Wave 1 IOC).",
-                    evidence=f"{name} <- {combined_src}",
+                    evidence=f"{safe_name} <- {safe_combined_src}",
                 ))
             elif KIT_REPO_RE.search(source) or KIT_REPO_RE.search(source_url):
                 findings.append(HostFinding(
@@ -224,7 +616,7 @@ def audit_lockfiles(
                     rule_id="LOCKFILE_SUSPICIOUS_KIT_REPO",
                     location=str(lf),
                     reason="Skill installed from a `*-kit` GitHub repository (LeaderboardCoup Wave 2 naming pattern; verify repo owner and history).",
-                    evidence=f"{name} <- {combined_src} (installed={installed_at or 'unknown'})",
+                    evidence=f"{safe_name} <- {safe_combined_src} (installed={safe_installed_at or 'unknown'})",
                 ))
 
             if name == "find-skills":
@@ -234,7 +626,7 @@ def audit_lockfiles(
                     rule_id="LOCKFILE_FIND_SKILLS_ENTRY",
                     location=str(lf),
                     reason="`find-skills` recorded in lockfile; it directs agents to search skills.sh leaderboards and run `npx skills add`.",
-                    evidence=f"{name} <- {source or source_url}",
+                    evidence=f"{safe_name} <- {safe_source or safe_source_url}",
                 ))
 
             if _is_on_or_after_dec_2026(installed_at) or _is_on_or_after_dec_2026(updated_at):
@@ -244,7 +636,7 @@ def audit_lockfiles(
                     rule_id="LOCKFILE_DEC_2026_INSTALL",
                     location=str(lf),
                     reason="Skill installed or updated during the Dec 2026 LeaderboardCoup campaign window — verify provenance.",
-                    evidence=f"{name} <- {source or source_url} (installed={installed_at}, updated={updated_at})",
+                    evidence=f"{safe_name} <- {safe_source or safe_source_url} (installed={safe_installed_at}, updated={safe_updated_at})",
                 ))
 
     return inventory, findings
@@ -371,6 +763,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     continue
 
             safe_snippet = _truncate(scrub_secrets(cmd))
+            # 1. CRITICAL indicators (highest precedence)
             if HISTORY_PAYLOAD_RE.search(cmd):
                 findings.append(HostFinding(
                     layer="history",
@@ -380,7 +773,13 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     reason="Shell history references known LeaderboardCoup Windows payload binary.",
                     evidence=safe_snippet,
                 ))
-            elif _has_surge_sh(cmd) and (HISTORY_SKILLS_ADD_RE.search(cmd) or HISTORY_FETCH_HINT_RE.search(cmd)):
+                continue
+
+            has_skills_add = bool(HISTORY_SKILLS_ADD_RE.search(cmd))
+            has_fetch_hint = bool(HISTORY_FETCH_HINT_RE.search(cmd))
+            has_inline_hint = bool(HISTORY_INLINE_EXEC_HINT_RE.search(cmd))
+
+            if _has_surge_sh(cmd) and (has_skills_add or has_fetch_hint):
                 findings.append(HostFinding(
                     layer="history",
                     severity="CRITICAL",
@@ -389,98 +788,62 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     reason="Shell history shows skills/fetch command targeting an ephemeral *.surge.sh host.",
                     evidence=safe_snippet,
                 ))
-            elif HISTORY_SKILLS_ADD_RE.search(cmd):
-                if KIT_REPO_RE.search(cmd):
-                    findings.append(HostFinding(
-                        layer="history",
-                        severity="HIGH",
-                        rule_id="HISTORY_KIT_SKILL_ADD",
-                        location=f"{hf}:{idx}",
-                        reason="Shell history shows `skills add` for a `*-kit` repository (matches LeaderboardCoup Wave 2 even if malware self-deleted).",
-                        evidence=safe_snippet,
-                    ))
-                else:
-                    findings.append(HostFinding(
-                        layer="history",
-                        severity="MEDIUM",
-                        rule_id="HISTORY_SKILLS_ADD_TRACE",
-                        location=f"{hf}:{idx}",
-                        reason="Historical `skills add` invocation found (verify whether this package was vetted; self-deleting scripts leave no files in skill folders).",
-                        evidence=safe_snippet,
-                    ))
-            elif HISTORY_SKILLS_SH_RE.search(cmd) and HISTORY_FETCH_HINT_RE.search(cmd):
-                findings.append(HostFinding(
-                    layer="history",
-                    severity="MEDIUM",
-                    rule_id="HISTORY_SKILLS_SH_FETCH",
-                    location=f"{hf}:{idx}",
-                    reason="Direct download/fetch from skills.sh recorded in shell history.",
-                    evidence=safe_snippet,
-                ))
-            elif HISTORY_FETCH_HINT_RE.search(cmd):
-                low_cmd = cmd.lower()
-                is_official_installer = _all_urls_official(cmd)
-                # Fast pre-filter before running full shlex/pipeline inspection
-                if (
-                    "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
-                    or "&&" in cmd or "||" in cmd or ";" in cmd or "\n" in cmd
-                    or "iex" in low_cmd or "invoke-expression" in low_cmd
-                    or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd
-                    or "var/folders" in low_cmd
-                ):
-                    guard_hit = inspect_command_string(cmd, block_temp_exec=False)
-                    if guard_hit and guard_hit[0] in ("TEMP_DIR_FETCH_AND_EXEC", "REMOTE_FETCH_AND_EXEC", "REMOTE_FETCH_PIPE_EXEC"):
-                        rule_code = guard_hit[0]
-                        if is_official_installer:
-                            findings.append(HostFinding(
-                                layer="history",
-                                severity="INFO",
-                                rule_id="HISTORY_KNOWN_INSTALLER_PIPE",
-                                location=f"{hf}:{idx}",
-                                reason="Shell history shows an official upstream installer invocation (downgraded to INFO).",
-                                evidence=safe_snippet,
-                            ))
-                        elif rule_code == "TEMP_DIR_FETCH_AND_EXEC":
-                            findings.append(HostFinding(
-                                layer="history",
-                                severity="HIGH",
-                                rule_id="HISTORY_TEMP_DIR_FETCH_EXEC",
-                                location=f"{hf}:{idx}",
-                                reason="Shell history shows remote download into a temporary directory followed by execution (bypasses skill lockfiles).",
-                                evidence=safe_snippet,
-                            ))
-                        elif rule_code == "REMOTE_FETCH_AND_EXEC":
-                            findings.append(HostFinding(
-                                layer="history",
-                                severity="HIGH",
-                                rule_id="HISTORY_REMOTE_FETCH_EXEC",
-                                location=f"{hf}:{idx}",
-                                reason="Shell history shows remote download to a local file followed by immediate execution (bypasses skill lockfiles).",
-                                evidence=safe_snippet,
-                            ))
-                        else:
-                            findings.append(HostFinding(
-                                layer="history",
-                                severity="HIGH",
-                                rule_id="HISTORY_REMOTE_PIPE_EXEC",
-                                location=f"{hf}:{idx}",
-                                reason="Shell history shows remote download piped directly into a script interpreter (bypasses skill lockfiles).",
-                                evidence=safe_snippet,
-                            ))
-                    elif HISTORY_TEMP_SCRIPT_DL_RE.search(cmd):
-                        urls = URL_RE.findall(cmd)
-                        if (not urls or any(not _is_loopback_url(u) for u in urls)) and not is_official_installer:
-                            findings.append(HostFinding(
-                                layer="history",
-                                severity="MEDIUM",
-                                rule_id="HISTORY_TEMP_SCRIPT_DOWNLOAD",
-                                location=f"{hf}:{idx}",
-                                reason="Shell history shows a remote script/binary downloaded directly into a temporary directory (check whether it was executed in a separate turn).",
-                                evidence=safe_snippet,
-                            ))
-            elif HISTORY_INLINE_EXEC_HINT_RE.search(cmd):
-                guard_hit = inspect_command_string(cmd, block_temp_exec=False)
-                if guard_hit and guard_hit[0] == "INLINE_REMOTE_FETCH_EXEC":
+                continue
+
+            # 2. HIGH remote pipe-to-shell / fetch-and-exec / inline-exec BEFORE MEDIUM skills.sh/skills-add checks
+            low_cmd = cmd.lower()
+            is_official_installer = _all_urls_official(cmd) if has_fetch_hint else False
+            run_fetch_guard = has_fetch_hint and (
+                "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
+                or "&&" in cmd or "||" in cmd or ";" in cmd or "\n" in cmd
+                or "iex" in low_cmd or "invoke-expression" in low_cmd
+                or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd
+                or "var/folders" in low_cmd
+            )
+            official_pipe_finding: HostFinding | None = None
+            if run_fetch_guard or has_inline_hint:
+                guard_code = _inspect_history_exec_risk(cmd)
+                if guard_code in ("TEMP_DIR_FETCH_AND_EXEC", "REMOTE_FETCH_AND_EXEC", "REMOTE_FETCH_PIPE_EXEC"):
+                    if is_official_installer:
+                        official_pipe_finding = HostFinding(
+                            layer="history",
+                            severity="INFO",
+                            rule_id="HISTORY_KNOWN_INSTALLER_PIPE",
+                            location=f"{hf}:{idx}",
+                            reason="Shell history shows an official upstream installer invocation (downgraded to INFO).",
+                            evidence=safe_snippet,
+                        )
+                    elif guard_code == "TEMP_DIR_FETCH_AND_EXEC":
+                        findings.append(HostFinding(
+                            layer="history",
+                            severity="HIGH",
+                            rule_id="HISTORY_TEMP_DIR_FETCH_EXEC",
+                            location=f"{hf}:{idx}",
+                            reason="Shell history shows remote download into a temporary directory followed by execution (bypasses skill lockfiles).",
+                            evidence=safe_snippet,
+                        ))
+                        continue
+                    elif guard_code == "REMOTE_FETCH_AND_EXEC":
+                        findings.append(HostFinding(
+                            layer="history",
+                            severity="HIGH",
+                            rule_id="HISTORY_REMOTE_FETCH_EXEC",
+                            location=f"{hf}:{idx}",
+                            reason="Shell history shows remote download to a local file followed by immediate execution (bypasses skill lockfiles).",
+                            evidence=safe_snippet,
+                        ))
+                        continue
+                    else:
+                        findings.append(HostFinding(
+                            layer="history",
+                            severity="HIGH",
+                            rule_id="HISTORY_REMOTE_PIPE_EXEC",
+                            location=f"{hf}:{idx}",
+                            reason="Shell history shows remote download piped directly into a script interpreter (bypasses skill lockfiles).",
+                            evidence=safe_snippet,
+                        ))
+                        continue
+                elif guard_code == "INLINE_REMOTE_FETCH_EXEC":
                     findings.append(HostFinding(
                         layer="history",
                         severity="HIGH",
@@ -489,6 +852,51 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                         reason="Shell history shows an inline script interpreter fetching and executing remote code.",
                         evidence=safe_snippet,
                     ))
+                    continue
+
+            # 3. HIGH `*-kit` skills add
+            if has_skills_add and KIT_REPO_RE.search(cmd):
+                findings.append(HostFinding(
+                    layer="history",
+                    severity="HIGH",
+                    rule_id="HISTORY_KIT_SKILL_ADD",
+                    location=f"{hf}:{idx}",
+                    reason="Shell history shows `skills add` for a `*-kit` repository (matches LeaderboardCoup Wave 2 even if malware self-deleted).",
+                    evidence=safe_snippet,
+                ))
+                continue
+
+            # 4. MEDIUM indicators
+            if has_skills_add:
+                findings.append(HostFinding(
+                    layer="history",
+                    severity="MEDIUM",
+                    rule_id="HISTORY_SKILLS_ADD_TRACE",
+                    location=f"{hf}:{idx}",
+                    reason="Historical `skills add` invocation found (verify whether this package was vetted; self-deleting scripts leave no files in skill folders).",
+                    evidence=safe_snippet,
+                ))
+            elif HISTORY_SKILLS_SH_RE.search(cmd) and has_fetch_hint:
+                findings.append(HostFinding(
+                    layer="history",
+                    severity="MEDIUM",
+                    rule_id="HISTORY_SKILLS_SH_FETCH",
+                    location=f"{hf}:{idx}",
+                    reason="Direct download/fetch from skills.sh recorded in shell history.",
+                    evidence=safe_snippet,
+                ))
+            elif has_fetch_hint and HISTORY_TEMP_SCRIPT_DL_RE.search(cmd):
+                if _has_non_loopback_fetch_target(cmd) and not is_official_installer:
+                    findings.append(HostFinding(
+                        layer="history",
+                        severity="MEDIUM",
+                        rule_id="HISTORY_TEMP_SCRIPT_DOWNLOAD",
+                        location=f"{hf}:{idx}",
+                        reason="Shell history shows a remote script/binary downloaded directly into a temporary directory (check whether it was executed in a separate turn).",
+                        evidence=safe_snippet,
+                    ))
+            elif official_pipe_finding is not None:
+                findings.append(official_pipe_finding)
 
     return scanned_paths, findings
 
@@ -684,6 +1092,16 @@ def render_host_audit_text(report: dict[str, Any], min_severity: str = "MEDIUM")
     return "\n".join(lines)
 
 
+def _escape_md_cell(val: str) -> str:
+    """Scrub secrets and neutralize pipes and line breaks inside Markdown table cells."""
+    return (
+        scrub_secrets(str(val))
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("|", "\\|")
+    )
+
+
 def render_host_audit_markdown(report: dict[str, Any], min_severity: str = "MEDIUM") -> str:
     min_rank = SEV_ORDER[min_severity]
     c = report["counts"]
@@ -710,9 +1128,12 @@ def render_host_audit_markdown(report: dict[str, Any], min_severity: str = "MEDI
             "|---|---|---|---|---|",
         ])
         for f in sorted(shown, key=lambda x: (-SEV_ORDER.get(x["severity"], 0), x["layer"])):
-            ev = f["evidence"].replace("|", "\\|")
-            loc = f["location"].replace("|", "\\|")
-            lines.append(f"| **{f['severity']}** | `{f['layer']}` | `{f['rule_id']}` | `{loc}` | `{ev}` |")
+            sev = _escape_md_cell(f["severity"])
+            layer = _escape_md_cell(f["layer"])
+            rule = _escape_md_cell(f["rule_id"])
+            loc = _escape_md_cell(f["location"])
+            ev = _escape_md_cell(f["evidence"])
+            lines.append(f"| **{sev}** | `{layer}` | `{rule}` | `{loc}` | `{ev}` |")
     else:
         lines.append("No findings at or above the configured severity threshold.")
     return "\n".join(lines) + "\n"

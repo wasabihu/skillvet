@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.2 (2026-12-25)
+
+Security, performance, and precision patch closing 24 reproduction-verified findings from an independent cold-start dual-agent audit of `v0.3.1`:
+
+- **Eliminated ReDoS, recursion crashes, and regex cache thrashing (`scanner.py`, `guard.py`)**:
+  - Replaced exponential $O(4^k)$ `PIPE_STAGE_INTERP_RE` (`k=12` reduced from `12.86s` to `<0.1ms`), quadratic `SCHEMELESS_EXTERNAL_URL_RE` (`3.63s` to `0.19ms`), and greedy `REMOTE_PIPE_EXEC_RE`/`LOCAL_SCRIPT_STDIN_EXEC_RE` (`14.28s` to `15ms`) with linear, non-overlapping patterns.
+  - Replaced quadratic `FETCH_SUBST_RE` (`5.3s` at 33 KB) with parsed command-substitution inspection (`op.subst_cmds`), rewrote `_mktemp_var_ref_hop` to a single precompiled regex + $O(1)$ dict lookup (`53.7s` at 13 KB to `<5ms`), and converted recursive `_read_balanced_paren` and `_resolve_py_expr_qname` into iterative loops so deeply nested `"$("` or chained `.a` attributes never hit `RecursionError` (fail-open).
+  - Expanded NUL-byte checks from `raw[:4096]` to full ≤1 MiB buffers and caught `(SyntaxError, ValueError, RecursionError)` on `ast.parse()` as `UNSCANNABLE_SCRIPT` (preventing unhandled `ValueError` crashes on Python 3.9/3.10).
+- **Symlink boundary & installer safety hardening (`scanner.py`, `safe_add.py`, `guard.py`)**:
+  - Stopped `discover_skill_roots()` from descending into or returning escaping symlink directories, added a depth-6 escaping-symlink sweep in `scan_plugin_root()`, and added lexical `posixpath.normpath` + post-copy `resolve().relative_to(dst_real)` verification in `scan_directory()` and `_copy_tree_safely()` (closing `backdoor_link -> ../repo` relative escapes and external directory copy-outs).
+  - Hardened `uninstall_antigravity_hook()` and `install_antigravity_hook()` to require `plugin.json` ownership (`"name": "skillvet-guard"`) and reject foreign or parent plugin directories before any deletion or overwrite.
+- **Runtime guard parser, wrapper, and loopback hardening (`guard.py`, `host_audit.py`)**:
+  - Removed pre-tokenization Windows backslash mutation so `echo .\" ; npx skills add ...` and `echo c:\" ; curl ... | sh` can no longer desynchronize quote parsing.
+  - Added `re.DOTALL` to `ENV_ASSIGN_RE`/`VAR_ASSIGN_RE`, fixed `$((cmd) | sh)` and nested `$(( $(cmd) ))` parsing, and decoded ANSI-C `$'...'` escapes (`\xHH`, `\ooo`, `\uHHHH`).
+  - Unwrapped `env -S`/`--split-string`, `builtin`, `osascript` (`do shell script` / JXA `doShellScript`), `zsh -0c..-9c`, BSD `xargs -J`, `npx -p skills add`, and `npm x`, raised `MAX_UNWRAP_DEPTH` to `16`, and wired `find -exec`/`xargs` into temp-exec and fetched-target checks.
+  - Eliminated loopback decoy short-circuits (`-e http://127.0.0.1` alongside schemeless external URLs or `# http://127.0.0.1` alongside `HTTPSConnection`) across `guard.py` and `host_audit.py`.
+  - Expanded `GUARD_SELF_TAMPER` to cover nested-paren `open(os.path.expanduser(...), 'w')`, `curl -o`/`wget -O` overwrites, `~/.gemini/config/config.json`, and `agy plugin disable/uninstall`; fixed `_extract_payload_cwd` (`dir_path`/`cwd`) and `--agent auto` JSON output on Antigravity fallback.
+  - Fixed 3 high-frequency developer false positives in `guard.py`: Markdown backticks inside single-quoted inline code, static literal local `subprocess` calls alongside `urlopen()`, and read-only `.read().replace(...)`.
+- **Static scanner, `host_audit`, `safe-add`, and CLI precision (`scanner.py`, `host_audit.py`, `safe_add.py`, `cli.py`)**:
+  - Changed Python AST `_build_py_import_aliases` to `dict[str, set[str]]` (preventing dead-code EOF re-imports from clobbering earlier aliases), added keyword args (`args=`/`cmd=`/`command=`), `__builtins__.*`, `os.getenv("HOME"|"USERPROFILE")`, and `ast.BitOr` (`os.environ | {}`).
+  - Added root `package.json`, `.windsurf/hooks.json`, and `.github/hooks/*.json` collection to `scan_plugin_root()`, fixed CommonMark 4-space fences / frontmatter / ATX inline-backtick desync, emitted `UNSCANNABLE_SCRIPT` on non-`SKILL.md` NUL/UTF-16/oversize text files, fixed `UPDATER_DETACHED_SPAWN_RE` multiline matching, and eliminated dev false positives on unrelated API `curl` + local `chmod +x` scripts, Playwright `.$eval`/`$$eval`, and typed TypeScript `eval(...): Type {}` methods.
+  - Fixed `host_audit.py` severity precedence (preventing `skills add`/`skills.sh` from downgrading `HIGH` pipe-to-shell), tight-quoted `python3 -c"..."`, `github_pat_` and URL `user:pass@` redaction, lockfile scrubbing, and Markdown cell escaping.
+  - Fixed `cli.py` single-file parent directory context (`hooks/custom.json`), `Path(".")` labels and SARIF URI normalization, `python3 -m skillvet.scanner` missing-target exit code and single-file support, `safe-add` `.git` stripping / missing local path errors / dotted directory names / root skill `--skill <name>` matching, and structured JSON output on `OSError`/`shutil.Error`.
+
 ## 0.3.1 (2026-12-25)
 
 Security and precision patch closing 30 reproduction-verified findings from a follow-up dual-track cold-start audit of `v0.3.0`:

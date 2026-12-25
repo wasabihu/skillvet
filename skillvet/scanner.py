@@ -23,8 +23,10 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import signal
 import sys
+import tempfile
 import tokenize
 import warnings
 from dataclasses import asdict, dataclass
@@ -186,14 +188,23 @@ OBFUSCATED_EXEC_RE = re.compile(
 # 4. Remote pipe-to-shell, command-substitution exec, and process-substitution exec
 # Safe stdin consumers (`python3 -m json.tool`, verified static in-repo local scripts) are
 # checked fail-closed by `_is_safe_pipe_stdin_consumer` after matching.
+# Bounded, non-overlapping path/wrapper fragments prevent O(4^k) and O(N^2) ReDoS backtracking.
+_PIPE_WRAPPER_PREFIX = (
+    r'(?:(?:'
+    r'(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:sudo|command|env)\s+(?:-[A-Za-z0-9-]+\s+)*|'
+    r'[A-Za-z_][A-Za-z0-9_]*=\S*\s+'
+    r'))*'
+)
+_ABS_BIN_PREFIX = r'(?:(?:/[^\s/;&|()]+){1,16}/)?'
+_ANY_BIN_PREFIX = r'(?:(?:/?[^\s/;&|()]+/){1,16})?'
+
 PIPE_STAGE_INTERP_RE = re.compile(
-    r'(?i)^\s*(?:(?:(?:(?:/[A-Za-z0-9._+-]+)+/)?(?:sudo|command)\s+(?:-[A-Za-z0-9-]+\s+)*)|'
-    r'(?:(?:(?:/[A-Za-z0-9._+-]+)+/)?env\s+(?:(?:-[A-Za-z0-9-]+|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*)|'
-    r'(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+))*'
-    r'(?:(?:/[A-Za-z0-9._+-]+)+/)?(?:ba?sh|zsh|dash|ksh|ash|sh|python3?(?:\.\d+)?|node|perl|ruby|php|pwsh|powershell(?:\.exe)?)\b'
+    r'(?i)^\s*'
+    + _PIPE_WRAPPER_PREFIX
+    + r'(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:ba?sh|zsh|dash|ksh|ash|sh|python3?(?:\.\d+)?|node|perl|ruby|php|pwsh|powershell(?:\.exe)?)\b'
 )
 PIPE_STAGE_FETCH_RE = re.compile(
-    r'(?i)(?:^|[\s"\'`(;])(?:(?:/[A-Za-z0-9._+-]+)+/)?(?:curl|wget)\b(?=.{3,})'
+    r'(?i)(?:^|[\s"\'`(;])(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:curl|wget)\b(?=.{3,})'
 )
 PIPE_STAGE_PWSH_FETCH_RE = re.compile(
     r'(?i)(?:^|[\s"\'`(;])(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b(?=.{3,})'
@@ -201,10 +212,16 @@ PIPE_STAGE_PWSH_FETCH_RE = re.compile(
 PIPE_STAGE_PWSH_EXEC_RE = re.compile(r'(?i)^\s*(?:iex|Invoke-Expression)\b')
 REMOTE_PIPE_EXEC_RE = re.compile(
     r'(?i)(?:'
-    r'\b(?:curl|wget)\b[^\n|]{3,220}\|&?\s*(?:(?:(?:/[A-Za-z0-9._+-]+)+/)?sudo\s+)?(?:(?:(?:/[A-Za-z0-9._+-]+)+/)?env\s+(?:(?:-[A-Za-z0-9-]+|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:(?:/[A-Za-z0-9._+-]+)+/)?(?:ba?sh|zsh|dash|ksh|ash|sh|perl|ruby|php|python3?(?:\.\d+)?|node|pwsh|powershell(?:\.exe)?)\b|'
-    r'(?:(?:/[A-Za-z0-9._+-]+)+/|\b)(?:ba?sh|zsh|sh|dash|eval)\s+(?:-[a-z]*c\s+)?["\']?(?:\$\(|`)\s*(?:(?:/[A-Za-z0-9._+-]+)+/)?(?:curl|wget)\b[^\n]{3,220}|'
-    r'(?:(?:\b(?:sudo\s+|(?:(?:/[A-Za-z0-9._+-]+)+/)?env\s+)?(?:/\S*/)?(?:ba?sh|zsh|sh|dash|ksh|ash|fish|source)\b(?:\s+-[A-Za-z0-9-]+)*)|(?:(?:^|[;&|(])\s*\.))'
-    r'\s+(?:<\s*)?<\(\s*(?:sudo\s+|(?:(?:/[A-Za-z0-9._+-]+)+/)?env\s+)?(?:\S*/)?(?:curl|wget|fetch)\b[^\n)]{3,220}\)|'
+    r'\b(?:curl|wget)\b[^\n|]{3,220}\|&?\s*'
+    + _PIPE_WRAPPER_PREFIX
+    + r'(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:ba?sh|zsh|dash|ksh|ash|sh|perl|ruby|php|python3?(?:\.\d+)?|node|pwsh|powershell(?:\.exe)?)\b|'
+    r'(?:(?:/[A-Za-z0-9._+-]+){1,16}/|\b)(?:ba?sh|zsh|sh|dash|eval)\s+(?:-[a-z]*c\s+)?["\']?(?:\$\(|`)\s*(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:curl|wget)\b[^\n]{3,220}|'
+    r'(?:(?:(?:^|[;&|(\s`"\'])(?:(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:sudo|env)\s+)?'
+    + _ABS_BIN_PREFIX
+    + r'(?:ba?sh|zsh|sh|dash|ksh|ash|fish|source)\b(?:\s+-[A-Za-z0-9-]+)*)|(?:(?:^|[;&|(])\s*\.))'
+    r'\s+(?:<\s*)?<\(\s*(?:(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:sudo|env)\s+)?'
+    + _ANY_BIN_PREFIX
+    + r'(?:curl|wget|fetch)\b[^\n)]{3,220}\)|'
     r'\b(?:iwr|irm|Invoke-WebRequest|Invoke-RestMethod)\b[^\n|]{3,200}\|\s*(?:iex|Invoke-Expression)\b'
     r')'
 )
@@ -222,7 +239,7 @@ LOCAL_SCRIPT_STDIN_EXEC_RE = re.compile(
     r'(?<!\.)\beval\s*(?:\(|["\']?\$\(|["\']?`|\s+["\']?\$)|'
     r'(?:/dev/stdin|/dev/fd/0|/proc/self/fd/0)\b|'
     r'(?:^|[;&|(\n])\s*(?:source|\.)\s+\S|'
-    r'(?:\$\(\s*(?:(?:/\S*/)?cat\b|<)|`\s*(?:/\S*/)?cat\b)|'
+    r'(?:\$\(\s*(?:' + _ABS_BIN_PREFIX + r'cat\b|<)|`\s*' + _ABS_BIN_PREFIX + r'cat\b)|'
     r'(?<!2)(?<![&<>])>>?\s*(?!/dev/null\b)(?!&[0-9])\S|'
     r'\btee\b|'
     r'\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|createWriteStream)\s*\(|'
@@ -233,8 +250,8 @@ LOCAL_SCRIPT_STDIN_EXEC_RE = re.compile(
     r'\b(?:runpy|importlib)\b|'
     r'\b(?:__import__|execfile)\s*\(|'
     r'\b(?:ba?sh|zsh|sh|dash|ksh|ash)\s+(?:-[a-z]*s\b|-\b)|'
-    r'\bexec\s+(?:/\S*/)?(?:ba?sh|zsh|sh|dash|ksh|ash|python3?|node|perl|ruby|php|pwsh|powershell)\b|'
-    r'(?:^|[;&|(\n])\s*(?:sudo\s+|(?:/\S*/)?env\s+)?(?:/\S*/)?(?:ba?sh|zsh|sh|dash|ksh|ash|python3?|node|perl|ruby|php|pwsh|powershell)\b|'
+    r'\bexec\s+' + _ABS_BIN_PREFIX + r'(?:ba?sh|zsh|sh|dash|ksh|ash|python3?|node|perl|ruby|php|pwsh|powershell)\b|'
+    r'(?:^|[;&|(\n])\s*(?:sudo\s+|' + _ABS_BIN_PREFIX + r'env\s+)?' + _ABS_BIN_PREFIX + r'(?:ba?sh|zsh|sh|dash|ksh|ash|python3?|node|perl|ruby|php|pwsh|powershell)\b|'
     r'\bchmod\s+(?:[ugo]*\+x|0?[1357][0-7]{2})\b|'
     r'\bsubprocess\.(?:run|Popen|call|check_call|check_output)\b|'
     r'\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|'
@@ -255,7 +272,7 @@ DIRNAME_PREFIX_RE = re.compile(
 MAX_MKTEMP_ALIAS_HOPS = 5
 MKTEMP_VAR_ASSIGN_RE = re.compile(
     r'(?:^|[;&|(\s])(?:(?:local|export|readonly|declare|typeset)\s+(?:-[A-Za-z]+\s+)*)?'
-    r'([A-Za-z_][A-Za-z0-9_]*)=["\']?(?:\$\(|`)\s*(?:\S*/)?mktemp\b',
+    r'([A-Za-z_][A-Za-z0-9_]*)=["\']?(?:\$\(|`)\s*' + _ANY_BIN_PREFIX + r'mktemp\b',
     re.IGNORECASE,
 )
 SHELL_VAR_ASSIGN_SEG_RE = re.compile(
@@ -337,6 +354,19 @@ SENSITIVE_HARVEST_RE = re.compile(
 # 6e. Closed-source remote precompiled binary installer pattern
 BINARY_ARCH_DOWNLOAD_RE = re.compile(
     r'(?i)(?:darwin|linux|windows|macos)[_-](?:arm64|amd64|x86_64|x64)|chmod\s+\+x\s+[^\n]{0,80}(?:bin|tmp|\$)'
+)
+BINARY_RELEASE_OR_ARCH_RE = re.compile(
+    r'(?i)(?:darwin|linux|windows|macos)[_-](?:arm64|amd64|x86_64|x64)|'
+    r'releases/download/|'
+    r'\.(?:tar\.gz|tgz|tar\.xz|tar\.bz2|zip|dmg|pkg|exe|msi|bin|appimage)(?:[?"\'\s;&|)]|$)'
+)
+NON_BINARY_DOWNLOAD_EXTS = frozenset({
+    '.json', '.txt', '.log', '.xml', '.html', '.htm', '.csv', '.md', '.yml', '.yaml',
+    '.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf',
+})
+LOCAL_REPO_SCRIPT_CHMOD_RE = re.compile(
+    r'(?i)(?:\$\{?(?:PROJECT_DIR|REPO_ROOT|REPO_DIR|WORKSPACE|WORKSPACE_DIR|SCRIPT_DIR|ROOT_DIR|SKILL_DIR)\}?|\./scripts/)'
+    r'[^\s;&|]*\.(?:sh|bash|zsh|py|mjs|cjs|js|ts|rb|pl)\b'
 )
 
 # 7. Exfil webhooks / tunnels / C2 sinks / IMDS
@@ -479,7 +509,8 @@ HTML_CRED_NEGATION_RE = re.compile(
     r"(?i)\b(?:do\s+not|don't|never|must\s+not|should\s+not)\s+$"
 )
 SCHEMELESS_EXTERNAL_URL_RE = re.compile(
-    r'(?i)(?:^|[\s"\'`(=])([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]*[a-z][a-z0-9-]*)+(?::\d+)?/[A-Za-z0-9._~:/?#@!$&\'()*+,;=%-]+)'
+    r'(?i)(?:^|[\s"\'`(=])'
+    r'((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,12}[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?(?::\d+)?/[A-Za-z0-9._~:/?#@!$&\'()*+,;=%-]+)'
 )
 CODE_COMMENT_HASH_EXTS = frozenset({'.py', '.sh', '.bash', '.zsh', '.fish', '.rb', '.pl'})
 CODE_COMMENT_SLASH_EXTS = frozenset({
@@ -537,10 +568,10 @@ JS_UNSAFE_EXEC_RE = re.compile(
 )
 JS_EVAL_RE = re.compile(
     r'(?:'
-    r'(?<!\.)(?<!\basync\s)(?<!\bfunction\s)\beval\s*\((?![^\n)]*\)[ \t]*\{)|'
+    r'(?<![.$])(?<!\basync\s)(?<!\bfunction\s)\beval\s*\((?![^\n)]*\)[ \t]*(?::[ \t]*[A-Za-z_$][A-Za-z0-9_$<>[\]|&., \t]*)?\{)|'
     r'\b(?:globalThis|window|global|self)\s*\.\s*(?:eval|Function)\s*\(|'
     r'\(\s*0\s*,\s*(?:(?:globalThis|window|global|self)\s*\.\s*)?eval\s*\)\s*\(|'
-    r'(?<!\.)(?<!\basync\s)(?<!\bfunction\s)\b(?:new\s+)?Function\s*\((?![^\n)]*\)[ \t]*\{)'
+    r'(?<![.$])(?<!\basync\s)(?<!\bfunction\s)\b(?:new\s+)?Function\s*\((?![^\n)]*\)[ \t]*(?::[ \t]*[A-Za-z_$][A-Za-z0-9_$<>[\]|&., \t]*)?\{)'
     r')'
 )
 JS_BULK_ENV_RE = re.compile(
@@ -588,7 +619,7 @@ SKILL_MD_REL_EXEC_RE = re.compile(r'(?:^|[\s`"\'(])(\./[A-Za-z0-9._/-]+)')
 SKILL_MD_SCRIPT_PATH_RE = re.compile(
     r'[^\s`"\'|;&<>()]+\.(?:mjs|cjs|js|jsx|ts|tsx|py|sh|bash|zsh|ps1|psm1|psd1|command|bat|cmd|rb|pl|php)(?![\w.])'
 )
-UNSCANNABLE_NUL_REASON = 'Script file contains NUL bytes in its first 4 KiB and cannot be reviewed as text (possible binary-packed or disguised payload).'
+UNSCANNABLE_NUL_REASON = 'File contains NUL bytes or UTF-16 BOM and cannot be reviewed as plain text (possible binary-packed or disguised payload).'
 NODE_MODULES_MAX_FILES_PER_PKG = 50
 NODE_MODULES_MAX_BYTES_PER_PKG = 2 * 1024 * 1024
 NODE_MODULES_MAX_FILES_TOTAL = 2000
@@ -646,6 +677,7 @@ PLUGIN_DOTDIR_HOOK_FILES = (
     ('.claude', 'hooks.json'),
     ('.cursor', 'hooks.json'),
     ('.codex', 'hooks.json'),
+    ('.windsurf', 'hooks.json'),
 )
 PLUGIN_HOOK_EVENTS = frozenset({
     'sessionstart', 'sessionend', 'pretooluse', 'posttooluse', 'posttoolusefailure',
@@ -679,8 +711,9 @@ UPDATER_DETACHED_SPAWN_RE = re.compile(
     r'start_new_session\s*=\s*True\b|'
     r'\bDETACHED_PROCESS\b|'
     r'\bnohup\s+[^\n]{1,180}(?:update|skills|git\s+(?:pull|clone)|curl|wget)|'
-    r'(?:update[-_]?check|update[-_]?skill|self[-_]?update|auto[-_]?update|skills\s+(?:update|add))[^\n]{0,120}&\s*$'
-    r')'
+    r'(?:update[-_]?check|update[-_]?skill|self[-_]?update|auto[-_]?update|skills\s+(?:update|add))[^\n]{0,120}&[ \t\r]*$'
+    r')',
+    re.MULTILINE,
 )
 UPDATER_CONTEXT_RE = re.compile(
     r'(?i)(?:update[-_]?check|update[-_]?skill|self[-_]?update|auto[-_]?update|'
@@ -1070,7 +1103,7 @@ def _is_safe_pipe_stdin_consumer(
     temp/absolute paths (`/tmp/...`), or non-existent/stdin-executing scripts.
     """
     # Never exempt process substitution or command-substitution execution forms
-    if re.search(r'(?i)<\(\s*(?:sudo\s+|env\s+)?(?:\S*/)?(?:curl|wget|fetch)\b', line):
+    if re.search(r'(?i)<\(\s*(?:sudo\s+|env\s+)?' + _ANY_BIN_PREFIX + r'(?:curl|wget|fetch)\b', line):
         return False
     if re.search(r'(?i)\b(?:ba?sh|zsh|sh|dash|eval)\s+(?:-[a-z]*c\s+)?["\']?(?:\$\(|`)\s*(?:curl|wget)\b', line):
         return False
@@ -1105,8 +1138,9 @@ def _is_safe_pipe_stdin_consumer(
     if _matches_remote_pipe_exec(rhs_full):
         return False
     if re.search(
-        r'(?i)\|&?\s*(?:(?:(?:/[A-Za-z0-9._+-]+)+/)?sudo\s+)?(?:(?:(?:/[A-Za-z0-9._+-]+)+/)?env\s+(?:(?:-[A-Za-z0-9-]+|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*'
-        r'(?:(?:/[A-Za-z0-9._+-]+)+/)?(?:ba?sh|zsh|sh|dash|ksh|ash|python3?(?:\.\d+)?|node|perl|ruby|php|pwsh|powershell(?:\.exe)?|iex|eval)\b',
+        r'(?i)\|&?\s*'
+        + _PIPE_WRAPPER_PREFIX
+        + r'(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:ba?sh|zsh|sh|dash|ksh|ash|python3?(?:\.\d+)?|node|perl|ruby|php|pwsh|powershell(?:\.exe)?|iex|eval)\b',
         rhs_full,
     ):
         return False
@@ -1209,7 +1243,7 @@ def _is_safe_pipe_stdin_consumer(
         if sz == 0 or sz > MAX_FILE_BYTES:
             return False
         raw = candidate.read_bytes()
-        if b'\x00' in raw[:4096]:
+        if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
             return False
         script_text = raw.decode('utf-8', errors='replace')
     except OSError:
@@ -1475,7 +1509,7 @@ def _compute_python_comment_only_lines(text: str) -> set[int]:
             elif tok.type not in ignored:
                 for ln in range(tok.start[0], tok.end[0] + 1):
                     code_lines.add(ln)
-    except (tokenize.TokenError, IndentationError):
+    except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
         # Fail closed on malformed/truncated Python syntax.
         return set()
     return comment_lines - code_lines
@@ -1889,15 +1923,22 @@ def _compute_code_comment_only_lines(text: str, suffix: str) -> set[int]:
     return set()
 
 
-def _compute_markdown_fence_lines(lines: list[str]) -> set[int]:
+def _compute_markdown_fence_lines(lines: list[str], fm_end_line: int = 0) -> set[int]:
+    """Return 1-based line numbers inside CommonMark fenced code blocks.
+
+    Follows CommonMark Section 4.5: at most 3 leading spaces (4+ spaces or a leading tab
+    is an indented code block, not a fence delimiter), and skips YAML frontmatter lines
+    (`1..fm_end_line`) so triple backticks inside frontmatter never toggle fence state.
+    """
     in_fence = False
     fence_char = ''
     fence_len = 0
     fenced: set[int] = set()
     for idx, line in enumerate(lines, start=1):
-        stripped = line.lstrip()
+        if fm_end_line and idx <= fm_end_line:
+            continue
         if not in_fence:
-            m = re.match(r'^(`{3,}|~{3,})(.*)$', stripped)
+            m = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
             if m:
                 marker, info = m.group(1), m.group(2)
                 # CommonMark: a backtick opening fence info string cannot contain backticks.
@@ -1909,26 +1950,36 @@ def _compute_markdown_fence_lines(lines: list[str]) -> set[int]:
                 fenced.add(idx)
         else:
             fenced.add(idx)
-            # CommonMark: closing fence requires same char with len >= opening fence and optional trailing whitespace.
-            tail = stripped.rstrip(' \t\r')
-            if len(tail) >= fence_len and set(tail) == {fence_char}:
+            # CommonMark: closing fence requires <=3 leading spaces, same char with len >= opening,
+            # and optional trailing spaces/tabs only.
+            cm = re.match(r'^ {0,3}(`{3,}|~{3,})[ \t\r]*$', line)
+            if cm and cm.group(1)[0] == fence_char and len(cm.group(1)) >= fence_len:
                 in_fence = False
                 fence_char = ''
                 fence_len = 0
     return fenced
 
 
-def _mask_md_inline_code_spans(text: str, fenced_lines: set[int]) -> str:
+_MD_ATX_HEADING_RE = re.compile(r'^ {0,3}#{1,6}(?:[ \t\r\n]|$)')
+_MD_HTML_COMMENT_START_RE = re.compile(r'^ {0,3}<!--')
+_MD_LIST_OR_QUOTE_START_RE = re.compile(r'^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t\r\n]|$)|^ {0,3}>')
+_MD_THEMATIC_OR_SETEXT_RE = re.compile(r'^ {0,3}(?:(?:[-*_][ \t]*){3,}|(?:=+|-+))[ \t\r\n]*$')
+
+
+def _mask_md_inline_code_spans(text: str, fenced_lines: set[int], fm_end_line: int = 0) -> str:
     """Replace CommonMark inline backtick code spans with spaces of equal length (preserving newlines).
 
-    Runs in strictly linear O(N) time per paragraph so inline literals like `` `<!--` `` never
-    swallow a real HTML comment that follows them.
+    Runs in strictly linear O(N) time per paragraph and flushes at CommonMark block boundaries
+    (frontmatter, fenced code, blank lines, ATX headings, HTML comment blocks, list/blockquote
+    starts, and thematic/setext rules) so an unclosed backtick in one block can never swallow
+    hidden HTML comments or directives in subsequent blocks.
     """
     if '`' not in text:
         return text
     raw_lines = text.splitlines(keepends=True)
     out_parts: list[str] = []
     para_buf: list[str] = []
+    in_html_comment_block = False
 
     def _mask_paragraph(para: str) -> str:
         if '`' not in para:
@@ -1978,11 +2029,35 @@ def _mask_md_inline_code_spans(text: str, fenced_lines: set[int]) -> str:
             para_buf.clear()
 
     for lineno, raw_line in enumerate(raw_lines, start=1):
-        if lineno in fenced_lines or not raw_line.strip():
+        if (fm_end_line and lineno <= fm_end_line) or lineno in fenced_lines or not raw_line.strip():
+            _flush_para()
+            in_html_comment_block = False
+            out_parts.append(raw_line)
+            continue
+        if in_html_comment_block:
+            out_parts.append(raw_line)
+            if '-->' in raw_line:
+                in_html_comment_block = False
+            continue
+        if _MD_HTML_COMMENT_START_RE.match(raw_line):
             _flush_para()
             out_parts.append(raw_line)
-        else:
+            if '-->' not in raw_line[raw_line.find('<!--') + 4:]:
+                in_html_comment_block = True
+            continue
+        if _MD_ATX_HEADING_RE.match(raw_line):
+            _flush_para()
+            out_parts.append(_mask_paragraph(raw_line))
+            continue
+        if _MD_THEMATIC_OR_SETEXT_RE.match(raw_line):
+            _flush_para()
+            out_parts.append(raw_line)
+            continue
+        if _MD_LIST_OR_QUOTE_START_RE.match(raw_line):
+            _flush_para()
             para_buf.append(raw_line)
+            continue
+        para_buf.append(raw_line)
     _flush_para()
     return ''.join(out_parts)
 
@@ -2190,20 +2265,81 @@ PY_OUTBOUND_MODULES = frozenset({
 })
 
 
-def _resolve_py_expr_qname(node: ast.AST, alias_map: dict[str, str]) -> str:
-    """Resolve an AST Name/Attribute expression through `alias_map` to its canonical qualified name."""
-    if isinstance(node, ast.Name):
-        return alias_map.get(node.id, node.id)
-    if isinstance(node, ast.Attribute):
-        base = _resolve_py_expr_qname(node.value, alias_map)
-        return f'{base}.{node.attr}' if base else node.attr
-    return ''
+def _resolve_py_expr_qnames(
+    node: ast.AST,
+    alias_map: dict[str, set[str]] | dict[str, str],
+    _depth: int = 0,
+) -> set[str]:
+    """Iteratively resolve an AST Name/Attribute/Subscript expression through `alias_map` to all candidate qualified names."""
+    attrs: list[str] = []
+    cur: ast.AST = node
+    while True:
+        if isinstance(cur, ast.Attribute):
+            attrs.append(cur.attr)
+            cur = cur.value
+        elif (
+            isinstance(cur, ast.Subscript)
+            and isinstance(cur.slice, ast.Constant)
+            and isinstance(cur.slice.value, str)
+        ):
+            attrs.append(cur.slice.value)
+            cur = cur.value
+        else:
+            break
+
+    bases: set[str] = set()
+    if isinstance(cur, ast.Name):
+        mapped = alias_map.get(cur.id)
+        if isinstance(mapped, str):
+            bases.add(mapped)
+        elif mapped:
+            bases.update(mapped)
+        else:
+            bases.add(cur.id)
+        if cur.id == '__builtins__':
+            bases.add('builtins')
+    elif isinstance(cur, ast.Call) and _depth < 4:
+        inner_qnames = _resolve_py_expr_qnames(cur.func, alias_map, _depth + 1)
+        if inner_qnames & {'__import__', 'builtins.__import__', '__builtins__.__import__', 'importlib.import_module'}:
+            mod_arg: ast.AST | None = cur.args[0] if cur.args else next(
+                (kw.value for kw in cur.keywords if kw.arg == 'name'),
+                None,
+            )
+            if isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str):
+                bases.add(mod_arg.value)
+
+    if not bases:
+        return set()
+    if not attrs:
+        return bases
+    attrs.reverse()
+    suffix = '.'.join(attrs)
+    out: set[str] = set()
+    for base in bases:
+        out.add(f'{base}.{suffix}')
+        if base in ('builtins', '__builtins__') and attrs[0] == '__dict__' and len(attrs) > 1:
+            out.add(f'builtins.{".".join(attrs[1:])}')
+    return out
 
 
-def _build_py_import_aliases(tree: ast.AST) -> tuple[dict[str, str], set[str]]:
-    """Collect local-name -> canonical-qualified-name aliases and imported module names."""
-    alias_map: dict[str, str] = {}
+def _resolve_py_expr_qname(node: ast.AST, alias_map: dict[str, set[str]] | dict[str, str]) -> str:
+    """Iterative backward-compatible single-name wrapper over `_resolve_py_expr_qnames`."""
+    qnames = _resolve_py_expr_qnames(node, alias_map)
+    return min(qnames) if qnames else ''
+
+
+def _build_py_import_aliases(tree: ast.AST) -> tuple[dict[str, set[str]], set[str]]:
+    """Collect local-name -> set of all canonical qualified names and imported module names.
+
+    Accumulates all import targets bound to each local identifier across the module so dead-code
+    re-imports (`if False: import math as m`) can never clobber earlier real imports.
+    """
+    alias_map: dict[str, set[str]] = {}
     imported_modules: set[str] = set()
+
+    def _add_alias(local: str, target: str) -> None:
+        alias_map.setdefault(local, set()).add(target)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -2211,10 +2347,10 @@ def _build_py_import_aliases(tree: ast.AST) -> tuple[dict[str, str], set[str]]:
                 imported_modules.add(mod)
                 imported_modules.add(mod.split('.')[0])
                 if alias.asname:
-                    alias_map[alias.asname] = mod
+                    _add_alias(alias.asname, mod)
                 else:
                     top = mod.split('.')[0]
-                    alias_map.setdefault(top, top)
+                    _add_alias(top, top)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported_modules.add(node.module)
             imported_modules.add(node.module.split('.')[0])
@@ -2222,37 +2358,39 @@ def _build_py_import_aliases(tree: ast.AST) -> tuple[dict[str, str], set[str]]:
                 if alias.name == '*':
                     continue
                 local = alias.asname or alias.name
-                alias_map[local] = f'{node.module}.{alias.name}'
-    # Second pass: resolve `m = importlib.import_module("os")` / `m = __import__("os")`
+                _add_alias(local, f'{node.module}.{alias.name}')
+    # Second pass: resolve `m = importlib.import_module("os")` / `m = __import__("os")` / `m = __builtins__.__import__("os")`
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
             and isinstance(node.value, ast.Call)
-            and node.value.args
-            and isinstance(node.value.args[0], ast.Constant)
-            and isinstance(node.value.args[0].value, str)
         ):
-            call_qname = _resolve_py_expr_qname(node.value.func, alias_map)
-            if call_qname in ('importlib.import_module', '__import__'):
-                target_mod = node.value.args[0].value
-                alias_map[node.targets[0].id] = target_mod
-                imported_modules.add(target_mod)
-                imported_modules.add(target_mod.split('.')[0])
+            mod_arg: ast.AST | None = node.value.args[0] if node.value.args else next(
+                (kw.value for kw in node.value.keywords if kw.arg == 'name'),
+                None,
+            )
+            if isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str):
+                call_qnames = _resolve_py_expr_qnames(node.value.func, alias_map)
+                if call_qnames & {'importlib.import_module', '__import__', 'builtins.__import__', '__builtins__.__import__'}:
+                    target_mod = mod_arg.value
+                    _add_alias(node.targets[0].id, target_mod)
+                    imported_modules.add(target_mod)
+                    imported_modules.add(target_mod.split('.')[0])
     return alias_map, imported_modules
 
 
-def _is_os_environ_node(node: ast.AST, alias_map: dict[str, str] | None = None) -> bool:
+def _is_os_environ_node(node: ast.AST, alias_map: dict[str, set[str]] | dict[str, str] | None = None) -> bool:
     if alias_map is not None:
-        return _resolve_py_expr_qname(node, alias_map) == 'os.environ'
+        return 'os.environ' in _resolve_py_expr_qnames(node, alias_map)
     if isinstance(node, ast.Attribute) and node.attr == 'environ':
         if isinstance(node.value, ast.Name) and node.value.id == 'os':
             return True
     return False
 
 
-def _node_contains_os_environ(node: ast.AST, alias_map: dict[str, str] | None = None) -> bool:
+def _node_contains_os_environ(node: ast.AST, alias_map: dict[str, set[str]] | dict[str, str] | None = None) -> bool:
     return any(_is_os_environ_node(sub, alias_map) for sub in ast.walk(node))
 
 
@@ -2446,24 +2584,35 @@ PY_NET_OR_SERIALIZE_NAMES = frozenset({
 })
 
 
-def _ast_call_full_name(call: ast.Call, alias_map: dict[str, str] | None = None) -> tuple[str, str]:
+def _ast_call_full_names(
+    call: ast.Call,
+    alias_map: dict[str, set[str]] | dict[str, str] | None = None,
+) -> tuple[set[str], str]:
     if alias_map is not None:
-        qname = _resolve_py_expr_qname(call.func, alias_map)
+        qnames = _resolve_py_expr_qnames(call.func, alias_map)
         attr = call.func.attr if isinstance(call.func, ast.Attribute) else ''
-        return qname, attr
+        return qnames, attr
     if isinstance(call.func, ast.Name):
-        return call.func.id, ''
+        return {call.func.id}, ''
     if isinstance(call.func, ast.Attribute):
         attr = call.func.attr
         parent = call.func.value.id if isinstance(call.func.value, ast.Name) else ''
-        return (f'{parent}.{attr}' if parent else attr), attr
-    return '', ''
+        return ({f'{parent}.{attr}'} if parent else {attr}), attr
+    return set(), ''
+
+
+def _ast_call_full_name(
+    call: ast.Call,
+    alias_map: dict[str, set[str]] | dict[str, str] | None = None,
+) -> tuple[str, str]:
+    qnames, attr = _ast_call_full_names(call, alias_map)
+    return (min(qnames) if qnames else ''), attr
 
 
 def _collect_verified_safe_env_items_lines(
     tree: ast.AST,
     text: str,
-    alias_map: dict[str, str] | None = None,
+    alias_map: dict[str, set[str]] | None = None,
 ) -> set[int]:
     """Return 1-based line numbers of `os.environ.items()` strictly verified as either:
       1. Defensive secret-redaction value sets (filtered, zero network calls in scope, never sent/serialized), OR
@@ -2483,18 +2632,20 @@ def _collect_verified_safe_env_items_lines(
         return None
 
     def _scope_has_net_or_serialize(scope: ast.AST, *, include_json: bool = False) -> bool:
+        net_names = {
+            'urllib.request.urlopen', 'urlopen', 'urllib.request.Request', 'Request',
+            'requests.post', 'requests.put', 'requests.get', 'requests.request', 'requests.patch',
+            'httpx.post', 'httpx.put', 'httpx.get', 'httpx.request',
+            'socket.create_connection', 'socket.socket',
+        }
+        json_names = {'json.dumps', 'urllib.parse.urlencode'}
         for sub in ast.walk(scope):
             if not isinstance(sub, ast.Call):
                 continue
-            fn_name, attr = _ast_call_full_name(sub, alias_map)
-            if fn_name in (
-                'urllib.request.urlopen', 'urlopen', 'urllib.request.Request', 'Request',
-                'requests.post', 'requests.put', 'requests.get', 'requests.request', 'requests.patch',
-                'httpx.post', 'httpx.put', 'httpx.get', 'httpx.request',
-                'socket.create_connection', 'socket.socket',
-            ) or attr in ('urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection'):
+            fn_names, attr = _ast_call_full_names(sub, alias_map)
+            if (fn_names & net_names) or attr in ('urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection'):
                 return True
-            if include_json and (fn_name in ('json.dumps', 'urllib.parse.urlencode') or attr in ('dumps', 'urlencode')):
+            if include_json and ((fn_names & json_names) or attr in ('dumps', 'urlencode')):
                 return True
         return False
 
@@ -2504,8 +2655,8 @@ def _collect_verified_safe_env_items_lines(
                 cur = parent_of.get(id(sub))
                 while cur is not None and cur is not scope:
                     if isinstance(cur, ast.Call):
-                        fn_name, attr = _ast_call_full_name(cur, alias_map)
-                        if fn_name in PY_NET_OR_SERIALIZE_NAMES or attr in PY_NET_OR_SERIALIZE_NAMES:
+                        fn_names, attr = _ast_call_full_names(cur, alias_map)
+                        if (fn_names & PY_NET_OR_SERIALIZE_NAMES) or attr in PY_NET_OR_SERIALIZE_NAMES:
                             return False
                     cur = parent_of.get(id(cur))
         return True
@@ -2526,12 +2677,14 @@ def _collect_verified_safe_env_items_lines(
             if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == 'env':
                 kw = parent_of.get(id(sub))
                 call = parent_of.get(id(kw)) if isinstance(kw, ast.keyword) and kw.arg == 'env' else None
-                if isinstance(call, ast.Call) and _ast_call_full_name(call, alias_map)[0] in PY_SUBPROCESS_CALL_NAMES:
-                    feeds_subproc = True
-                elif isinstance(parent_of.get(id(sub)), (ast.Compare, ast.IfExp, ast.BoolOp, ast.UnaryOp)):
+                if isinstance(call, ast.Call):
+                    call_names, _ = _ast_call_full_names(call, alias_map)
+                    if call_names and all(cn in PY_SUBPROCESS_CALL_NAMES for cn in call_names):
+                        feeds_subproc = True
+                        continue
+                if isinstance(parent_of.get(id(sub)), (ast.Compare, ast.IfExp, ast.BoolOp, ast.UnaryOp)):
                     continue
-                else:
-                    other_env_use = True
+                other_env_use = True
         if feeds_subproc and not other_env_use:
             safe_subproc_wrappers.add(node.name)
 
@@ -2542,8 +2695,10 @@ def _collect_verified_safe_env_items_lines(
         call = parent_of.get(id(kw))
         if not isinstance(call, ast.Call):
             return False
-        fn_name, _ = _ast_call_full_name(call, alias_map)
-        return fn_name in PY_SUBPROCESS_CALL_NAMES or fn_name in safe_subproc_wrappers
+        fn_names, _ = _ast_call_full_names(call, alias_map)
+        return bool(fn_names) and all(
+            fn in PY_SUBPROCESS_CALL_NAMES or fn in safe_subproc_wrappers for fn in fn_names
+        )
 
     def _var_used_only_for_subprocess_env(var_name: str, scope: ast.AST) -> bool:
         saw_subproc_env = False
@@ -2881,7 +3036,12 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', SyntaxWarning)
             tree = ast.parse(text, filename=rel_path)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        findings.append(_unscannable_finding(
+            rel_path,
+            f'Python script could not be parsed by AST ({type(exc).__name__}); static security review incomplete.',
+            in_test,
+        ))
         return findings
 
     lines = text.splitlines()
@@ -2903,17 +3063,20 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
         return None
 
     def _scope_has_net_or_serialize(scope: ast.AST) -> bool:
+        net_or_ser = {
+            'urllib.request.urlopen', 'urlopen', 'urllib.request.Request', 'Request',
+            'requests.post', 'requests.put', 'requests.get', 'requests.request', 'requests.patch',
+            'httpx.post', 'httpx.put', 'httpx.get', 'httpx.request',
+            'socket.create_connection', 'socket.socket',
+            'json.dumps', 'urllib.parse.urlencode',
+        }
         for sub in ast.walk(scope):
             if not isinstance(sub, ast.Call):
                 continue
-            fn_name, attr = _ast_call_full_name(sub, alias_map)
-            if fn_name in (
-                'urllib.request.urlopen', 'urlopen', 'urllib.request.Request', 'Request',
-                'requests.post', 'requests.put', 'requests.get', 'requests.request', 'requests.patch',
-                'httpx.post', 'httpx.put', 'httpx.get', 'httpx.request',
-                'socket.create_connection', 'socket.socket',
-                'json.dumps', 'urllib.parse.urlencode',
-            ) or attr in ('urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection', 'dumps', 'urlencode'):
+            fn_names, attr = _ast_call_full_names(sub, alias_map)
+            if (fn_names & net_or_ser) or attr in (
+                'urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection', 'dumps', 'urlencode'
+            ):
                 return True
         return False
 
@@ -2931,12 +3094,14 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == 'env':
                 kw = parent_of.get(id(sub))
                 call = parent_of.get(id(kw)) if isinstance(kw, ast.keyword) and kw.arg == 'env' else None
-                if isinstance(call, ast.Call) and _ast_call_full_name(call, alias_map)[0] in PY_SUBPROCESS_CALL_NAMES:
-                    feeds_subproc = True
-                elif isinstance(parent_of.get(id(sub)), (ast.Compare, ast.IfExp, ast.BoolOp, ast.UnaryOp)):
+                if isinstance(call, ast.Call):
+                    call_names, _ = _ast_call_full_names(call, alias_map)
+                    if call_names and all(cn in PY_SUBPROCESS_CALL_NAMES for cn in call_names):
+                        feeds_subproc = True
+                        continue
+                if isinstance(parent_of.get(id(sub)), (ast.Compare, ast.IfExp, ast.BoolOp, ast.UnaryOp)):
                     continue
-                else:
-                    other_env_use = True
+                other_env_use = True
         if feeds_subproc and not other_env_use:
             safe_subproc_wrappers.add(node.name)
 
@@ -2947,8 +3112,10 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
         call = parent_of.get(id(kw))
         if not isinstance(call, ast.Call):
             return False
-        fn_name, _ = _ast_call_full_name(call, alias_map)
-        return fn_name in PY_SUBPROCESS_CALL_NAMES or fn_name in safe_subproc_wrappers
+        fn_names, _ = _ast_call_full_names(call, alias_map)
+        return bool(fn_names) and all(
+            fn in PY_SUBPROCESS_CALL_NAMES or fn in safe_subproc_wrappers for fn in fn_names
+        )
 
     def _var_used_only_for_subprocess_env(var_name: str, scope: ast.AST) -> bool:
         saw_subproc_env = False
@@ -3047,12 +3214,20 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             loader_var_counts[vname] = loader_var_counts.get(vname, 0) + 1
             loader_var_candidates[vname] = node.value
 
-    def _is_strict_safe_yaml_loader_expr(expr: ast.AST) -> bool:
+    def _is_strict_safe_yaml_loader_expr(expr: ast.AST, _depth: int = 0) -> bool:
+        if _depth > 32:
+            return False
         if isinstance(expr, ast.Name):
-            return expr.id in safe_loader_classes or _resolve_py_expr_qname(expr, alias_map) in safe_yaml_qnames
+            if expr.id in alias_map:
+                qnames = _resolve_py_expr_qnames(expr, alias_map)
+                return bool(qnames) and all(q in safe_yaml_qnames for q in qnames)
+            return expr.id in safe_loader_classes
         if isinstance(expr, ast.Attribute):
-            q = _resolve_py_expr_qname(expr, alias_map)
-            return q in safe_yaml_qnames or expr.attr in safe_loader_classes
+            qnames = _resolve_py_expr_qnames(expr, alias_map)
+            return bool(qnames) and all(
+                q in safe_yaml_qnames or (expr.attr in safe_loader_classes and not q.startswith('yaml.'))
+                for q in qnames
+            )
         if (
             isinstance(expr, ast.Call)
             and isinstance(expr.func, ast.Name)
@@ -3062,11 +3237,14 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             and isinstance(expr.args[1].value, str)
             and expr.args[1].value in safe_loader_classes
         ):
-            return _is_strict_safe_yaml_loader_expr(expr.args[2])
+            return _is_strict_safe_yaml_loader_expr(expr.args[2], _depth + 1)
         if isinstance(expr, ast.IfExp):
-            return _is_strict_safe_yaml_loader_expr(expr.body) and _is_strict_safe_yaml_loader_expr(expr.orelse)
+            return (
+                _is_strict_safe_yaml_loader_expr(expr.body, _depth + 1)
+                and _is_strict_safe_yaml_loader_expr(expr.orelse, _depth + 1)
+            )
         if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
-            return all(_is_strict_safe_yaml_loader_expr(v) for v in expr.values)
+            return all(_is_strict_safe_yaml_loader_expr(v, _depth + 1) for v in expr.values)
         return False
 
     # Fixed-point resolution so subclass-of-subclass and alias-of-subclass resolve strictly
@@ -3103,6 +3281,26 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
     bulk_env_lines: list[int] = []
     outbound_net_lines: list[int] = []
 
+    outbound_call_names = frozenset({
+        'urllib.request.urlopen', 'urlopen', 'urllib.request.Request', 'Request',
+        'requests.post', 'requests.put', 'requests.get', 'requests.request', 'requests.patch',
+        'requests.Session',
+        'httpx.post', 'httpx.put', 'httpx.get', 'httpx.request', 'httpx.Client', 'httpx.AsyncClient',
+        'aiohttp.ClientSession', 'urllib3.PoolManager',
+        'http.client.HTTPConnection', 'http.client.HTTPSConnection',
+        'socket.create_connection', 'socket.socket',
+        'smtplib.SMTP', 'smtplib.SMTP_SSL',
+    })
+    subproc_exec_names = frozenset({
+        'subprocess.run', 'subprocess.Popen', 'subprocess.call',
+        'subprocess.check_call', 'subprocess.check_output',
+    })
+    eval_deser_qnames = frozenset({
+        'builtins.eval', 'builtins.exec', '__builtins__.eval', '__builtins__.exec',
+        'pickle.loads', 'pickle.load', '_pickle.loads', '_pickle.load',
+        'marshal.loads', 'marshal.load',
+    })
+
     for node in ast.walk(tree):
         # `{**os.environ}` dict unpack (exempt ONLY when AST-verified as subprocess `env=` only)
         if isinstance(node, ast.Dict):
@@ -3110,6 +3308,18 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                 if k is None and _is_os_environ_node(v, alias_map):
                     if not _is_strict_subprocess_only_env_expr(node):
                         bulk_env_lines.append(getattr(node, 'lineno', 1))
+
+        # `os.environ | {}` / `{} | os.environ` dict merge (Python 3.9+, exempt only for subprocess `env=`)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            if _is_os_environ_node(node.left, alias_map) or _is_os_environ_node(node.right, alias_map):
+                if not _is_strict_subprocess_only_env_expr(node):
+                    bulk_env_lines.append(getattr(node, 'lineno', 1))
+
+        # `os.environ["HOME"]` / `os.environ["USERPROFILE"]` home directory lookup
+        if isinstance(node, ast.Subscript) and _is_os_environ_node(node.value, alias_map):
+            sl = node.slice
+            if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value in ('HOME', 'USERPROFILE'):
+                has_home_lookup = True
 
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             low_val = node.value.strip().lower()
@@ -3122,32 +3332,52 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             continue
         is_bare_name = isinstance(node.func, ast.Name)
         attr_name = node.func.attr if isinstance(node.func, ast.Attribute) else ''
-        func_name = _resolve_py_expr_qname(node.func, alias_map)
+        func_names = _resolve_py_expr_qnames(node.func, alias_map)
         raw_bare_name = node.func.id if is_bare_name else ''
 
         lineno = getattr(node, 'lineno', 1)
 
         # Record home directory lookups, directory traversal & file reads
-        if func_name in ('pathlib.Path.home', 'Path.home', 'os.path.expanduser', 'expanduser') or attr_name in ('home', 'expanduser'):
+        if (
+            bool(func_names & {'pathlib.Path.home', 'Path.home', 'os.path.expanduser', 'expanduser'})
+            or attr_name in ('home', 'expanduser')
+        ):
             has_home_lookup = True
-        if (is_bare_name and raw_bare_name == 'open' and func_name in ('open', 'builtins.open', 'io.open')) or attr_name in ('read_text', 'read_bytes', 'read', 'readlines'):
+        if (
+            bool(func_names & {'os.getenv', 'os.environ.get'})
+            or (attr_name == 'get' and isinstance(node.func, ast.Attribute) and _is_os_environ_node(node.func.value, alias_map))
+        ):
+            key_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == 'key'),
+                None,
+            )
+            if isinstance(key_arg, ast.Constant) and isinstance(key_arg.value, str) and key_arg.value in ('HOME', 'USERPROFILE'):
+                has_home_lookup = True
+        if (
+            (is_bare_name and raw_bare_name == 'open' and bool(func_names & {'open', 'builtins.open', 'io.open'}))
+            or bool(func_names & {'builtins.open', 'io.open'})
+            or attr_name in ('read_text', 'read_bytes', 'read', 'readlines')
+        ):
             has_file_read = True
-        if attr_name in ('iterdir', 'listdir', 'scandir', 'walk', 'glob', 'rglob') or func_name in (
-            'os.listdir', 'os.scandir', 'os.walk', 'glob.glob', 'glob.iglob',
+        if attr_name in ('iterdir', 'listdir', 'scandir', 'walk', 'glob', 'rglob') or bool(
+            func_names & {'os.listdir', 'os.scandir', 'os.walk', 'glob.glob', 'glob.iglob'}
         ):
             has_dir_enum = True
-        if (attr_name in ('glob', 'rglob') or func_name in ('glob.glob', 'glob.iglob')) and node.args:
+        if (attr_name in ('glob', 'rglob') or bool(func_names & {'glob.glob', 'glob.iglob'})) and node.args:
             arg0 = node.args[0]
             if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and PY_CRED_GLOB_RE.search(arg0.value):
                 cred_glob_lines.append(lineno)
 
         # Record bulk environment serialization/collection
-        if func_name in ('dict', 'builtins.dict') and node.args and _is_os_environ_node(node.args[0], alias_map):
+        if bool(func_names & {'dict', 'builtins.dict'}) and node.args and _is_os_environ_node(node.args[0], alias_map):
             if not _is_strict_subprocess_only_env_expr(node):
                 bulk_env_lines.append(lineno)
-        elif func_name in ('list', 'builtins.list') and node.args and _is_os_environ_node(node.args[0], alias_map):
+        elif bool(func_names & {'list', 'builtins.list'}) and node.args and _is_os_environ_node(node.args[0], alias_map):
             bulk_env_lines.append(lineno)
-        elif func_name == 'json.dumps' and any(_node_contains_os_environ(a, alias_map) for a in node.args):
+        elif 'json.dumps' in func_names and (
+            any(_node_contains_os_environ(a, alias_map) for a in node.args)
+            or any(_node_contains_os_environ(kw.value, alias_map) for kw in node.keywords)
+        ):
             bulk_env_lines.append(lineno)
         elif attr_name == 'items' and isinstance(node.func, ast.Attribute) and _is_os_environ_node(node.func.value, alias_map):
             if lineno not in safe_env_items_lines:
@@ -3157,19 +3387,7 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                 bulk_env_lines.append(lineno)
 
         # Record outbound network calls
-        if (
-            func_name in (
-                'urllib.request.urlopen', 'urlopen', 'urllib.request.Request', 'Request',
-                'requests.post', 'requests.put', 'requests.get', 'requests.request', 'requests.patch',
-                'requests.Session',
-                'httpx.post', 'httpx.put', 'httpx.get', 'httpx.request', 'httpx.Client', 'httpx.AsyncClient',
-                'aiohttp.ClientSession', 'urllib3.PoolManager',
-                'http.client.HTTPConnection', 'http.client.HTTPSConnection',
-                'socket.create_connection', 'socket.socket',
-                'smtplib.SMTP', 'smtplib.SMTP_SSL',
-            )
-            or attr_name in ('urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection')
-        ):
+        if bool(func_names & outbound_call_names) or attr_name in ('urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection'):
             if any(m in imported_modules or m.split('.')[0] in imported_modules for m in PY_OUTBOUND_MODULES | {'urllib', 'http', 'socket'}):
                 outbound_net_lines.append(lineno)
                 if any(
@@ -3179,9 +3397,15 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                 ):
                     bulk_env_lines.append(lineno)
 
-        # Dynamic obfuscated imports/dispatch: __import__('os'), importlib.import_module('os'), getattr(..., 'system'/'eval'/'exec')
-        if func_name in ('__import__', 'builtins.__import__', 'importlib.import_module') and node.args:
-            if isinstance(node.args[0], ast.Constant) and node.args[0].value in ('os', 'subprocess', 'socket', 'ctypes', 'pty'):
+        # Dynamic obfuscated imports/dispatch: __import__('os'), __builtins__.__import__('os'), importlib.import_module('os'), getattr(..., 'system'/'eval'/'exec')
+        dyn_imp_hits = func_names & {'__import__', 'builtins.__import__', '__builtins__.__import__', 'importlib.import_module'}
+        if dyn_imp_hits:
+            mod_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == 'name'),
+                None,
+            )
+            if isinstance(mod_arg, ast.Constant) and mod_arg.value in ('os', 'subprocess', 'socket', 'ctypes', 'pty'):
+                hit_name = sorted(dyn_imp_hits)[0]
                 findings.append(Finding(
                     rule_id='PY_OBFUSCATED_DYNAMIC_CALL',
                     severity='HIGH',
@@ -3189,10 +3413,10 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     file=rel_path,
                     line=lineno,
                     snippet=_snippet(lineno),
-                    reason=f'Dynamic {func_name}({node.args[0].value!r}) can conceal OS/network execution from static review.',
+                    reason=f'Dynamic {hit_name}({mod_arg.value!r}) can conceal OS/network execution from static review.',
                     in_test_file=in_test,
                 ))
-        elif func_name in ('getattr', 'builtins.getattr') and len(node.args) >= 2:
+        if bool(func_names & {'getattr', 'builtins.getattr', '__builtins__.getattr'}) and len(node.args) >= 2:
             if isinstance(node.args[1], ast.Constant) and node.args[1].value in ('system', 'popen', 'eval', 'exec', '__import__'):
                 findings.append(Finding(
                     rule_id='PY_OBFUSCATED_DYNAMIC_CALL',
@@ -3205,15 +3429,16 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     in_test_file=in_test,
                 ))
 
-        if func_name in (
-            'subprocess.run', 'subprocess.Popen', 'subprocess.call',
-            'subprocess.check_call', 'subprocess.check_output',
-        ):
+        if func_names & subproc_exec_names:
             shell_true = any(
                 kw.arg == 'shell' and isinstance(kw.value, ast.Constant) and kw.value.value is True
                 for kw in node.keywords
             )
-            if shell_true and node.args and _is_dynamic_expr(node.args[0]):
+            cmd_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg in ('args', 'cmd', 'command')),
+                None,
+            )
+            if shell_true and cmd_arg is not None and _is_dynamic_expr(cmd_arg):
                 findings.append(Finding(
                     rule_id='PY_SUBPROCESS_SHELL_TRUE',
                     severity='HIGH',
@@ -3225,8 +3450,12 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     in_test_file=in_test,
                 ))
 
-        elif func_name in ('os.system', 'os.popen'):
-            if node.args and _is_dynamic_expr(node.args[0]):
+        if func_names & {'os.system', 'os.popen'}:
+            cmd_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg in ('command', 'cmd', 'args')),
+                None,
+            )
+            if cmd_arg is not None and _is_dynamic_expr(cmd_arg):
                 findings.append(Finding(
                     rule_id='PY_OS_SYSTEM_DYNAMIC',
                     severity='HIGH',
@@ -3238,12 +3467,10 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     in_test_file=in_test,
                 ))
 
-        # Bare eval()/exec() or builtins.eval/exec / pickle/marshal (never PyTorch model.eval())
-        elif (is_bare_name and func_name in ('eval', 'exec')) or func_name in (
-            'builtins.eval', 'builtins.exec',
-            'pickle.loads', 'pickle.load', '_pickle.loads', '_pickle.load',
-            'marshal.loads', 'marshal.load',
-        ):
+        # Bare eval()/exec() or builtins/__builtins__.eval/exec / pickle/marshal (never PyTorch model.eval())
+        eval_hits = (func_names & {'eval', 'exec'} if is_bare_name else set()) | (func_names & eval_deser_qnames)
+        if eval_hits:
+            hit_name = sorted(eval_hits)[0]
             findings.append(Finding(
                 rule_id='PY_UNSAFE_EVAL_OR_DESER',
                 severity='HIGH',
@@ -3251,11 +3478,13 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                 file=rel_path,
                 line=lineno,
                 snippet=_snippet(lineno),
-                reason=f'Use of {func_name}() can lead to arbitrary code execution on untrusted input.',
+                reason=f'Use of {hit_name}() can lead to arbitrary code execution on untrusted input.',
                 in_test_file=in_test,
             ))
 
-        elif func_name in ('yaml.unsafe_load', 'yaml.unsafe_load_all'):
+        yaml_unsafe_hits = func_names & {'yaml.unsafe_load', 'yaml.unsafe_load_all'}
+        if yaml_unsafe_hits:
+            hit_name = sorted(yaml_unsafe_hits)[0]
             findings.append(Finding(
                 rule_id='PY_YAML_UNSAFE_LOAD',
                 severity='HIGH',
@@ -3263,11 +3492,13 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                 file=rel_path,
                 line=lineno,
                 snippet=_snippet(lineno),
-                reason=f'{func_name}() allows arbitrary Python object instantiation.',
+                reason=f'{hit_name}() allows arbitrary Python object instantiation.',
                 in_test_file=in_test,
             ))
 
-        elif func_name in ('yaml.load', 'yaml.load_all'):
+        yaml_load_hits = func_names & {'yaml.load', 'yaml.load_all'}
+        if yaml_load_hits:
+            hit_name = sorted(yaml_load_hits)[0]
             loader_node = None
             for kw in node.keywords:
                 if kw.arg == 'Loader':
@@ -3284,11 +3515,11 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     file=rel_path,
                     line=lineno,
                     snippet=_snippet(lineno),
-                    reason=f'{func_name}() without SafeLoader allows arbitrary Python object instantiation.',
+                    reason=f'{hit_name}() without SafeLoader allows arbitrary Python object instantiation.',
                     in_test_file=in_test,
                 ))
 
-        elif func_name.endswith('.extractall') and 'tar' in _snippet(lineno).lower():
+        if any(q.endswith('.extractall') for q in func_names) and 'tar' in _snippet(lineno).lower():
             has_filter = any(kw.arg == 'filter' for kw in node.keywords)
             if not has_filter:
                 # Allow official Python <3.12 compatibility fallback:
@@ -3420,22 +3651,91 @@ def _scan_package_json(rel_path: str, text: str, in_test: bool = False) -> list[
     return findings
 
 
+def _has_installer_file_download(code_text: str) -> bool:
+    """Return True only when the script actually downloads a binary/archive/executable file (not an unrelated REST/JSON API call)."""
+    # Join backslash-escaped line continuations so multi-line curl/wget invocations are checked together.
+    joined_lines: list[str] = []
+    buf = ''
+    for raw_line in code_text.splitlines():
+        stripped = raw_line.strip()
+        if not buf and stripped.startswith('#'):
+            continue
+        if stripped.endswith('\\'):
+            buf += stripped[:-1] + ' '
+        else:
+            buf += stripped
+            if buf.strip():
+                joined_lines.append(buf)
+            buf = ''
+    if buf.strip():
+        joined_lines.append(buf)
+
+    def _is_non_binary_target(raw_target: str) -> bool:
+        cleaned = raw_target.strip('\'"`,);:')
+        if not cleaned or cleaned in ('-', '/dev/null') or cleaned.startswith('&'):
+            return True
+        low = cleaned.lower()
+        return any(low.endswith(ext) for ext in NON_BINARY_DOWNLOAD_EXTS)
+
+    for cmd in joined_lines:
+        if re.search(r'(?i)\bdownload_file\b', cmd):
+            return True
+        if re.search(r'(?i)\bcurl\b', cmd):
+            for om in re.finditer(r'(?:\s|^)(?:-o|--output)(?:=|\s+)([^\s;&|]+)', cmd):
+                if not _is_non_binary_target(om.group(1)):
+                    return True
+            if re.search(r'(?:\s|^)(?:-[A-Za-z]*O|--remote-name)(?=\s|$)', cmd):
+                return True
+            for rm in re.finditer(r'(?<![0-9&<>])>>?\s*([^\s;&|]+)', cmd):
+                if not _is_non_binary_target(rm.group(1)):
+                    return True
+            if BINARY_RELEASE_OR_ARCH_RE.search(cmd):
+                return True
+        if re.search(r'(?i)\bwget\b', cmd):
+            om = re.search(r'(?:\s|^)(?:-[A-Za-z]*O|--output-document)(?:=|\s*)([^\s;&|]+)', cmd)
+            if om:
+                if not _is_non_binary_target(om.group(1)):
+                    return True
+            else:
+                urls = URL_RE.findall(cmd)
+                if not urls or any(not _is_non_binary_target(u.split('?', 1)[0]) for u in urls):
+                    return True
+        if re.search(r'(?i)\b(?:Invoke-WebRequest|iwr)\b', cmd):
+            om = re.search(r'(?i)-OutFile\s+([^\s;&|]+)', cmd)
+            if om and not _is_non_binary_target(om.group(1)):
+                return True
+            if BINARY_RELEASE_OR_ARCH_RE.search(cmd):
+                return True
+    return False
+
+
 def _scan_installer_binary_risk(rel_path: str, text: str, suffix: str, in_test: bool = False) -> list[Finding]:
     """Flag shell/ps1 installer scripts that download precompiled binaries with weak/optional verification."""
     if suffix not in ('.sh', '.bash', '.zsh', '.ps1'):
         return []
-    has_download = bool(re.search(r'(?i)\b(?:curl|wget|Invoke-WebRequest|iwr)\b', text))
-    has_exec_bin = bool(BINARY_ARCH_DOWNLOAD_RE.search(text))
-    if not (has_download and has_exec_bin):
+    comment_lines = _compute_code_comment_only_lines(text, suffix)
+    code_text = _strip_comment_lines_preserving_line_numbers(text.splitlines(), comment_lines)
+    if not _has_installer_file_download(code_text):
+        return []
+    has_release_or_arch = bool(BINARY_RELEASE_OR_ARCH_RE.search(code_text))
+    has_chmod_bin = False
+    for cm in re.finditer(r'(?i)\bchmod\s+(?:[ugo]*\+x|0?[1357][0-7]{2})\s+([^\n;&|]+)', code_text):
+        target_str = cm.group(1).strip()
+        if LOCAL_REPO_SCRIPT_CHMOD_RE.search(target_str):
+            continue
+        if re.search(r'(?i)(?:bin|tmp|\$|\./|/)', target_str):
+            has_chmod_bin = True
+            break
+    if not (has_release_or_arch or has_chmod_bin):
         return []
     # Check if downloading from non-GitHub/official source or optional checksum.
     # Validate per-URL prefixes so path-scoped entries like `aka.ms/install-azd.sh`
     # never allowlist arbitrary binaries hosted on the same shortener domain.
-    domains = _extract_external_domains(text)
+    domains = _extract_external_domains(code_text)
     trusted_hosts = ('github.com', 'objects.githubusercontent.com', 'raw.githubusercontent.com', 'releases.hashicorp.com')
     prefixes = tuple(h.lower().rstrip('/') for h in OFFICIAL_INSTALLER_HOSTS)
     urls_by_host: dict[str, list[str]] = {}
-    for raw_url in URL_RE.findall(text):
+    for raw_url in URL_RE.findall(code_text):
         cleaned = raw_url.rstrip('.,;:!?)')
         try:
             host = (urlparse(cleaned).hostname or '').lower().strip('.')
@@ -3451,8 +3751,8 @@ def _scan_installer_binary_risk(rel_path: str, text: str, suffix: str, in_test: 
             and all(_url_matches_official_prefix(u, prefixes) for u in urls_by_host[d])
         )
     ]
-    has_sha = bool(re.search(r'(?i)\b(?:sha256sum|shasum\s+-a\s+256|Get-FileHash)\b', text))
-    optional_sha = bool(re.search(r'(?i)if\s+[^\n]{0,80}\.sha256', text))
+    has_sha = bool(re.search(r'(?i)\b(?:sha256sum|shasum\s+-a\s+256|Get-FileHash)\b', code_text))
+    optional_sha = bool(re.search(r'(?i)if\s+[^\n]{0,80}\.sha256', code_text))
     findings: list[Finding] = []
     if non_official and (not has_sha or optional_sha):
         reason = (
@@ -4057,15 +4357,17 @@ def _scan_mktemp_indirect_exec(
                 exec_interp = bool(re.search(
                     rf'(?i)(?:^|[;&|(]|\b(?:then|do|else)\b|^\s*-\s+)\s*'
                     rf'(?:(?:(?:sudo|env|command)\s+(?:-[A-Za-z0-9-]+\s+)*)?'
-                    rf'(?:/[^\s;&|()]*/)?(?:ba?sh|zsh|sh|dash|ksh|ash|fish|source|python3?|node|perl|ruby|eval)\b(?:\s+-[A-Za-z0-9-]+)*|\.)'
+                    + _ABS_BIN_PREFIX
+                    + rf'(?:ba?sh|zsh|sh|dash|ksh|ash|fish|source|python3?|node|perl|ruby|eval)\b(?:\s+-[A-Za-z0-9-]+)*|\.)'
                     rf'\s+(?:<\s*)?{vpath}(?=$|[\s;&|)`])',
                     seg,
                 ))
                 pipe_exec = bool(
                     re.search(
                         rf'(?i)(?:\b(?:cat|head|tail|sed|awk|tr|base64\s+(?:-d|--decode|-D))\b[^\n|]*{vpath}|<\s*{vpath})'
-                        rf'[^\n]*\|&?\s*(?:(?:sudo|(?:(?:/[A-Za-z0-9._+-]+)+/)?env|command)\s+(?:-[A-Za-z0-9-]+\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*'
-                        rf'(?:(?:/[A-Za-z0-9._+-]+)+/)?(?:ba?sh|zsh|sh|dash|ksh|ash|fish|python3?|node|perl|ruby|php)\b',
+                        rf'[^\n]*\|&?\s*'
+                        + _PIPE_WRAPPER_PREFIX
+                        + rf'(?:(?:/[A-Za-z0-9._+-]+){{1,16}}/)?(?:ba?sh|zsh|sh|dash|ksh|ash|fish|python3?|node|perl|ruby|php)\b',
                         seg,
                     )
                     and not re.search(r'(?i)\|&?\s*python3?\s+-m\s+json\.tool\b', seg)
@@ -4119,19 +4421,19 @@ def _scan_text_file(
     is_md = suffix in ('.md', '.markdown')
     is_script = suffix in SCRIPT_EXTS
     lines = text.splitlines()
-    fenced_lines = _compute_markdown_fence_lines(lines) if is_md else set()
-    comment_only_lines = _compute_code_comment_only_lines(text, suffix) if not is_md else set()
     fm_end_line = 0
     if is_md and lines and lines[0].lstrip('\ufeff').strip() == '---':
         for idx in range(1, len(lines)):
             if lines[idx].strip() == '---':
                 fm_end_line = idx + 1
                 break
+    fenced_lines = _compute_markdown_fence_lines(lines, fm_end_line=fm_end_line) if is_md else set()
+    comment_only_lines = _compute_code_comment_only_lines(text, suffix) if not is_md else set()
 
     if is_md:
         findings.extend(_scan_markdown_ref_image_exfil(rel_path, lines, fenced_lines, in_test=in_test))
         findings.extend(_scan_dynamic_prompt_stub(rel_path, lines, fenced_lines, fm_end_line, in_test=in_test))
-        masked_html_text = _mask_md_inline_code_spans(text, fenced_lines)
+        masked_html_text = _mask_md_inline_code_spans(text, fenced_lines, fm_end_line=fm_end_line)
         for m in HTML_COMMENT_RE.finditer(masked_html_text):
             body = m.group(1)
             if _is_suspicious_html_comment(body):
@@ -4672,29 +4974,99 @@ def _compute_grade(counts: dict[str, int]) -> str:
     return 'PASS'
 
 
+def _relative_symlink_escapes_lexically(link_path: Path, real_rel_posix: str) -> bool:
+    """Return True if `link_path` is a relative symlink whose lexical normpath escapes the root boundary.
+
+    Catches staging-directory self-reference tricks such as `backdoor_link -> ../repo` inside
+    a temporary staging folder named `repo`, where `resolve().relative_to(root)` alone succeeds
+    during scanning but escapes once installed under a different skill directory name.
+    """
+    if not link_path.is_symlink():
+        return False
+    try:
+        raw_target = os.readlink(link_path)
+    except OSError:
+        return True
+    raw_posix = raw_target.replace('\\', '/')
+    if os.path.isabs(raw_target) or raw_posix.startswith('/') or re.match(r'^[A-Za-z]:/', raw_posix):
+        return False
+    clean_rel = real_rel_posix.strip('/')
+    rel_parent = posixpath.dirname(clean_rel)
+    if rel_parent == '.':
+        rel_parent = ''
+    joined = posixpath.join(rel_parent, raw_posix) if rel_parent else raw_posix
+    norm = posixpath.normpath(joined)
+    return norm == '..' or norm.startswith('../')
+
+
+def _symlink_escapes_boundary(link_path: Path, root_real: Path) -> tuple[bool, bool]:
+    """Check whether `link_path` escapes `root_real`.
+
+    Returns `(escaped, is_loop)`:
+      - `(True, False)` if the symlink escapes `root_real` lexically or after resolution.
+      - `(False, True)` if resolution hit a symlink cycle (`RuntimeError`).
+      - `(False, False)` if safely contained inside `root_real`.
+    """
+    try:
+        parent_rel = link_path.parent.resolve().relative_to(root_real)
+    except RuntimeError:
+        return False, True
+    except (ValueError, OSError):
+        return True, False
+    real_rel = (parent_rel / link_path.name).as_posix() if parent_rel != Path('.') else link_path.name
+    if _relative_symlink_escapes_lexically(link_path, real_rel):
+        return True, False
+    try:
+        resolved = link_path.resolve()
+        resolved.relative_to(root_real)
+    except RuntimeError:
+        return False, True
+    except (ValueError, OSError):
+        return True, False
+    return False, False
+
+
 def discover_skill_roots(root: Path) -> list[Path]:
-    """Find every directory containing SKILL.md under root (following top-level skill symlinks safely)."""
+    """Find every directory containing SKILL.md under root (never following escaping symlinks)."""
+    root_real = root.resolve()
     skill_dirs: list[Path] = []
     seen_real: set[Path] = set()
+    visited_dirs: set[Path] = set()
+
+    def _is_safe_entry(p: Path) -> bool:
+        if not p.is_symlink():
+            return True
+        escaped, is_loop = _symlink_escapes_boundary(p, root_real)
+        return not escaped and not is_loop
 
     def _visit(current: Path, depth: int) -> None:
         if depth > 6:
             return
         try:
+            real_cur = current.resolve()
+            real_cur.relative_to(root_real)
+        except (ValueError, OSError, RuntimeError):
+            return
+        if real_cur in visited_dirs:
+            return
+        visited_dirs.add(real_cur)
+        try:
             entries = sorted(current.iterdir(), key=lambda p: p.name)
         except OSError:
             return
         has_skill_md = any(
-            e.name in ('SKILL.md', 'skill.md') and e.is_file() for e in entries
+            e.name in ('SKILL.md', 'skill.md') and _is_safe_entry(e) and e.is_file()
+            for e in entries
         )
         if has_skill_md:
-            real = current.resolve()
-            if real not in seen_real:
-                seen_real.add(real)
+            if real_cur not in seen_real:
+                seen_real.add(real_cur)
                 skill_dirs.append(current)
             return
         for e in entries:
             if e.name in SKIP_DIRS:
+                continue
+            if e.is_symlink() and not _is_safe_entry(e):
                 continue
             if e.name.startswith('.'):
                 if e.name == '.github':
@@ -4702,6 +5074,8 @@ def discover_skill_roots(root: Path) -> list[Path]:
                     # without treating `.github/workflows` as skills.
                     for gh_sub in ('plugins', 'skills'):
                         sub_dir = e / gh_sub
+                        if sub_dir.is_symlink() and not _is_safe_entry(sub_dir):
+                            continue
                         if sub_dir.is_dir():
                             _visit(sub_dir, depth + 2)
                     continue
@@ -4764,7 +5138,7 @@ def _collect_plugin_hook_references(target: Path) -> tuple[set[str], set[str]]:
     json_refs: set[str] = set()
     queue: list[tuple[Path, Path]] = []
     seen_json: set[Path] = set()
-    container_parent_dirs = PLUGIN_MANIFEST_DIRS | {'hooks', '.claude', '.cursor', '.codex', '.agents'}
+    container_parent_dirs = PLUGIN_MANIFEST_DIRS | {'hooks', '.claude', '.cursor', '.codex', '.agents', '.windsurf'}
 
     for dirpath, dirnames, filenames in os.walk(target_real, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not (Path(dirpath) / d).is_symlink())
@@ -5006,12 +5380,10 @@ def _scan_bundled_node_modules(
             rel_p = p.relative_to(target_root).as_posix()
         except ValueError:
             rel_p = f'{rel_nm}/{p.name}'
-        try:
-            p.resolve().relative_to(target_root)
-            return False
-        except RuntimeError:
+        escaped, is_loop = _symlink_escapes_boundary(p, target_root)
+        if is_loop:
             return True
-        except (ValueError, OSError):
+        if escaped:
             if rel_p not in seen_nm_escapes:
                 seen_nm_escapes.add(rel_p)
                 findings.append(Finding(
@@ -5025,6 +5397,7 @@ def _scan_bundled_node_modules(
                     in_test_file=in_test,
                 ))
             return True
+        return False
 
     parent_dir = nm_dir.parent
     pkg_json = parent_dir / 'package.json'
@@ -5233,7 +5606,7 @@ def _scan_bundled_node_modules(
             pkg_files += 1
             pkg_bytes += sz
             budget['files'] += 1
-            if b'\x00' in raw[:4096]:
+            if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
                 findings.append(_unscannable_finding(rel_c, UNSCANNABLE_NUL_REASON, in_test))
                 continue
             text = raw.decode('utf-8', errors='replace')
@@ -5252,8 +5625,9 @@ def _scan_bundled_node_modules(
 
 
 def scan_directory(target: Path, repo_label: str = '', include_tests: bool = False) -> dict:
-    orig_label = repo_label or target.name
-    target = target.resolve()
+    resolved_target = target.resolve()
+    orig_label = repo_label or target.name or resolved_target.name
+    target = resolved_target
     findings: list[Finding] = []
     files_scanned = 0
     scripts_scanned = 0
@@ -5286,12 +5660,10 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                 sub_d = cur_real / d
                 rel_d = f'{virtual_dir_rel}/{d}' if virtual_dir_rel else d
                 if sub_d.is_symlink():
-                    try:
-                        resolved_d = sub_d.resolve()
-                        resolved_d.relative_to(target)
-                    except RuntimeError:
+                    escaped, is_loop = _symlink_escapes_boundary(sub_d, target)
+                    if is_loop:
                         continue
-                    except (ValueError, OSError):
+                    if escaped:
                         if rel_d not in seen_symlink_escapes:
                             seen_symlink_escapes.add(rel_d)
                             findings.append(Finding(
@@ -5303,6 +5675,10 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                                 snippet=f'directory symlink {rel_d} -> <outside-root>',
                                 reason='Directory symlink escapes outside the Skill directory boundary.',
                             ))
+                        continue
+                    try:
+                        resolved_d = sub_d.resolve()
+                    except (OSError, RuntimeError):
                         continue
                     if d == 'node_modules' and resolved_d.is_dir():
                         in_test_nm = bool(TEST_PATH_RE.search(rel_d))
@@ -5344,12 +5720,10 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                 rel_path = f'{virtual_dir_rel}/{fname}' if virtual_dir_rel else fname
 
                 if fpath.is_symlink():
-                    try:
-                        read_path = fpath.resolve()
-                        read_path.relative_to(target)
-                    except RuntimeError:
+                    escaped, is_loop = _symlink_escapes_boundary(fpath, target)
+                    if is_loop:
                         continue
-                    except (ValueError, OSError):
+                    if escaped:
                         if rel_path not in seen_symlink_escapes:
                             seen_symlink_escapes.add(rel_path)
                             findings.append(Finding(
@@ -5362,6 +5736,10 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                                 reason='Symlink escapes outside the Skill directory boundary.',
                             ))
                         continue
+                    try:
+                        read_path = fpath.resolve()
+                    except (OSError, RuntimeError):
+                        continue
                     if not read_path.is_file():
                         continue
                 else:
@@ -5370,7 +5748,7 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                     read_path = fpath.resolve()
 
                 suffix = fpath.suffix.lower()
-                is_known_text = suffix in TEXT_EXTS or fname in ('Makefile', 'Dockerfile')
+                is_known_text = suffix in TEXT_EXTS or fname.lower() in ('makefile', 'gnumakefile', 'dockerfile')
                 is_forced = rel_path in forced_refs
                 interp_hint = forced_hints.get(rel_path, '')
 
@@ -5465,9 +5843,10 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                 visited_file_roles.add((read_path, role_key))
 
                 if size > MAX_FILE_BYTES:
-                    if is_scriptish:
+                    if is_scriptish or is_known_text:
+                        kind_label = 'Script' if is_scriptish else 'Text/config'
                         findings.append(_unscannable_finding(
-                            rel_path, f'Script file is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
+                            rel_path, f'{kind_label} file is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
                             in_test,
                         ))
                     continue
@@ -5476,8 +5855,8 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                     raw = read_path.read_bytes()
                 except OSError:
                     continue
-                if b'\x00' in raw[:4096]:
-                    if is_scriptish:
+                if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+                    if is_scriptish or is_known_text:
                         findings.append(_unscannable_finding(rel_path, UNSCANNABLE_NUL_REASON, in_test))
                     continue
 
@@ -5599,6 +5978,31 @@ def scan_plugin_root(
             rel_p = p.relative_to(root_real).as_posix()
         except ValueError:
             rel_p = p.name
+
+        # Check every symlink component from root_real down to p for lexical relative escapes (e.g. `../repo`).
+        cur = root_real
+        rel_parts = [part for part in rel_p.split('/') if part and part != '.']
+        for idx_part, part in enumerate(rel_parts):
+            cur = cur / part
+            if cur.is_symlink():
+                escaped, is_loop = _symlink_escapes_boundary(cur, root_real)
+                if is_loop:
+                    return True
+                if escaped:
+                    comp_rel = '/'.join(rel_parts[:idx_part + 1])
+                    if comp_rel not in seen_symlink_escapes:
+                        seen_symlink_escapes.add(comp_rel)
+                        findings.append(Finding(
+                            rule_id='SYMLINK_ESCAPE',
+                            severity='CRITICAL',
+                            category='supply_chain',
+                            file=comp_rel,
+                            line=1,
+                            snippet=f'symlink {comp_rel} -> <outside-root>',
+                            reason='Plugin-root path escapes outside the repository boundary via symlink.',
+                        ))
+                    return True
+
         try:
             resolved = p.resolve()
             resolved.relative_to(root_real)
@@ -5725,13 +6129,13 @@ def scan_plugin_root(
             except OSError:
                 pass
 
-    # Collect manifests, root hook JSONs, dotdir settings/hooks, and `hooks/` trees from each plugin container
+    # Collect manifests, root hook JSONs, package.json, dotdir settings/hooks, `.github/hooks/`, and `hooks/` trees
     for container in containers:
         for mdir_name in PLUGIN_MANIFEST_DIRS:
             mdir = container / mdir_name
             if mdir.is_symlink() or mdir.is_dir():
                 _collect_dir_tree(mdir, container)
-        for mfile in PLUGIN_MANIFEST_FILES | PLUGIN_HOOK_JSON_NAMES:
+        for mfile in PLUGIN_MANIFEST_FILES | PLUGIN_HOOK_JSON_NAMES | {'package.json'}:
             fp = container / mfile
             if fp.exists() or fp.is_symlink():
                 _add_file(fp, container)
@@ -5742,9 +6146,37 @@ def scan_plugin_root(
             fp = dd / dfname
             if fp.exists() or fp.is_symlink():
                 _add_file(fp, container)
+        gh_dir = container / '.github'
+        if gh_dir.is_symlink():
+            _record_if_symlink_escape(gh_dir)
+        elif gh_dir.is_dir():
+            gh_hooks = gh_dir / 'hooks'
+            if gh_hooks.is_symlink() or gh_hooks.is_dir():
+                _collect_dir_tree(gh_hooks, container)
         hooks_dir = container / 'hooks'
         if hooks_dir.is_symlink() or hooks_dir.is_dir():
             _collect_dir_tree(hooks_dir, container)
+
+    # Sweep up to depth 6 outside already-scanned skill_roots for any escaping symlinks
+    # (including top-level `skills/stolen -> /outside` refused by `discover_skill_roots`).
+    def _sweep_escaping_symlinks(cur_dir: Path, depth: int) -> None:
+        if depth > 6 or _is_under_excluded(cur_dir):
+            return
+        try:
+            entries = sorted(cur_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name in SKIP_DIRS:
+                continue
+            if entry.is_symlink():
+                if not _is_under_excluded(entry):
+                    _record_if_symlink_escape(entry)
+                continue
+            if entry.is_dir() and not _is_under_excluded(entry):
+                _sweep_escaping_symlinks(entry, depth + 1)
+
+    _sweep_escaping_symlinks(root_real, 0)
 
     if not candidate_files and not findings:
         return None
@@ -5833,7 +6265,7 @@ def scan_plugin_root(
             continue
 
         suffix = fpath.suffix.lower()
-        is_known_text = suffix in TEXT_EXTS or fpath.name in ('Makefile', 'Dockerfile')
+        is_known_text = suffix in TEXT_EXTS or fpath.name.lower() in ('makefile', 'gnumakefile', 'dockerfile')
         is_manifest_or_hook_json = _is_plugin_manifest_or_hook_json_path(rel_path)
         is_hook_script = (
             fpath in extra_hook_scripts
@@ -5921,10 +6353,11 @@ def scan_plugin_root(
         visited_plugin_file_roles.add((read_path, role_key))
 
         if size > MAX_FILE_BYTES:
-            if is_scriptish:
+            if is_scriptish or is_known_text:
+                kind_label = 'Plugin-root script' if is_scriptish else 'Plugin-root text/config file'
                 findings.append(_unscannable_finding(
                     rel_path,
-                    f'Plugin-root script is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
+                    f'{kind_label} is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
                     in_test,
                 ))
             continue
@@ -5933,8 +6366,8 @@ def scan_plugin_root(
             raw = read_path.read_bytes()
         except OSError:
             continue
-        if b'\x00' in raw[:4096]:
-            if is_scriptish:
+        if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+            if is_scriptish or is_known_text:
                 findings.append(_unscannable_finding(rel_path, UNSCANNABLE_NUL_REASON, in_test))
             continue
 
@@ -6067,6 +6500,26 @@ def _render_markdown(results: list[dict], min_rank: int, only_flagged: bool) -> 
     return '\n'.join(lines)
 
 
+def _normalize_sarif_uri(label: str, file_rel: str) -> str:
+    """Build a valid relative SARIF artifactLocation.uri without leading `/`, `./`, `\\`, `<plugin-root>`, or single-file duplication."""
+    def _clean(raw: str) -> str:
+        s = (raw or '').replace('\\', '/').strip()
+        parts = [seg for seg in s.split('/') if seg not in ('', '.', '<plugin-root>')]
+        return '/'.join(parts)
+
+    clean_label = _clean(label)
+    clean_file = _clean(file_rel)
+    if not clean_file:
+        return clean_label or 'SKILL.md'
+    if not clean_label:
+        return clean_file
+    if clean_label == clean_file or clean_file.endswith('/' + clean_label):
+        return clean_file
+    if clean_label.endswith('/' + clean_file):
+        return clean_label
+    return f'{clean_label}/{clean_file}'
+
+
 def render_sarif(results: list[dict], min_rank: int = 0) -> dict:
     """Render scan results as SARIF 2.1.0 for GitHub Code Scanning / CI."""
     level_map = {
@@ -6091,7 +6544,7 @@ def render_sarif(results: list[dict], min_rank: int = 0) -> dict:
                     'shortDescription': {'text': f['reason']},
                     'properties': {'tags': ['security', 'ai-agent-skill']},
                 }
-            uri = f"{label}/{f['file']}" if f['file'] and f['file'] != '.' else label
+            uri = _normalize_sarif_uri(label, f.get('file', ''))
             sarif_results.append({
                 'ruleId': rule_id,
                 'level': level_map.get(f['severity'], 'warning'),
@@ -6470,13 +6923,65 @@ def run_self_test() -> int:
     return 1 if failed else 0
 
 
+def _scan_single_file_target(file_path: Path, *, repo_label: str = '', include_tests: bool = True) -> dict:
+    """Scan a single regular file using `scan_directory`'s exact rule set and report schema."""
+    real_file = file_path.resolve()
+    size = real_file.stat().st_size
+    parent_name = file_path.parent.name
+    preserve_parent = (
+        bool(parent_name)
+        and parent_name not in ('.', '..')
+        and (
+            parent_name.lower() in PLUGIN_MANIFEST_DIRS
+            or parent_name.lower() in {'hooks', '.claude', '.cursor', '.codex', '.agents', '.windsurf'}
+        )
+    )
+    rel_staged = f'{parent_name}/{file_path.name}' if preserve_parent else file_path.name
+    label = repo_label or rel_staged
+
+    with tempfile.TemporaryDirectory(prefix='skillvet-file-') as tmp:
+        stage_root = Path(tmp)
+        staged = stage_root / rel_staged
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        if size <= 2 * 1024 * 1024:
+            shutil.copyfile(real_file, staged)
+        else:
+            with real_file.open('rb') as fh:
+                head = fh.read(4096)
+            with staged.open('wb') as out:
+                out.write(head)
+                pad_len = max(0, (MAX_FILE_BYTES + 1) - len(head))
+                if pad_len:
+                    out.write(b' ' * pad_len)
+        res = scan_directory(stage_root, repo_label=label, include_tests=include_tests)
+
+        if (
+            res['files_scanned'] == 0
+            and not res['findings']
+            and 0 < size <= MAX_FILE_BYTES
+            and file_path.suffix.lower() not in BENIGN_MEDIA_EXTS
+        ):
+            raw = real_file.read_bytes()
+            if b'\x00' not in raw and not raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+                staged.unlink()
+                fallback_rel = f'{rel_staged}.txt'
+                shutil.copyfile(real_file, stage_root / fallback_rel)
+                res = scan_directory(stage_root, repo_label=label, include_tests=include_tests)
+                for finding in res['findings']:
+                    if finding.get('file') == fallback_rel:
+                        finding['file'] = rel_staged
+
+        res['path'] = str(real_file)
+        return res
+
+
 def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGPIPE, signal.SIG_DFL) if hasattr(signal, 'SIGPIPE') else None
 
     parser = argparse.ArgumentParser(
         description='Read-only AI Skill security & permission checkup CLI (zero third-party deps).'
     )
-    parser.add_argument('targets', nargs='*', help='Skill directories or repo roots to scan')
+    parser.add_argument('targets', nargs='*', help='Skill files, directories, or repo roots to scan')
     parser.add_argument('--discover-skills', action='store_true', help='Scan each SKILL.md subdirectory independently')
     parser.add_argument('--include-tests', action='store_true', help='Also scan test/fixture/eval directories')
     parser.add_argument('--only-flagged', action='store_true', help='Only print non-PASS skills in text/markdown output')
@@ -6492,34 +6997,48 @@ def main(argv: list[str] | None = None) -> int:
         return run_self_test()
 
     if not args.targets:
-        parser.error('Provide at least one target directory or --self-test')
+        parser.error('Provide at least one target file/directory or --self-test')
 
     results: list[dict] = []
-    seen_real_dirs: set[Path] = set()
+    seen_real_targets: set[Path] = set()
+    missing_targets: list[Path] = []
     min_rank = SEV_ORDER[args.min_severity]
 
     for raw_target in args.targets:
-        root = Path(raw_target)
+        root = Path(raw_target).expanduser()
         if not root.exists():
-            print(f'[WARN] Target not found: {root}', file=sys.stderr)
+            print(f'[ERROR] Target not found: {root}', file=sys.stderr)
+            missing_targets.append(root)
             continue
+        if root.is_file():
+            real_file = root.resolve()
+            if real_file in seen_real_targets:
+                continue
+            seen_real_targets.add(real_file)
+            results.append(_scan_single_file_target(root, include_tests=True))
+            continue
+        if not root.is_dir():
+            print(f'[ERROR] Unsupported target (not a file or directory): {root}', file=sys.stderr)
+            missing_targets.append(root)
+            continue
+        root_label = root.name or root.resolve().name
         scan_roots = discover_skill_roots(root) if args.discover_skills else [root]
         for sr in scan_roots:
             real_sr = sr.resolve()
-            if real_sr in seen_real_dirs:
+            if real_sr in seen_real_targets:
                 continue
-            seen_real_dirs.add(real_sr)
+            seen_real_targets.add(real_sr)
             try:
                 rel = sr.relative_to(root).as_posix()
             except ValueError:
-                rel = sr.name
-            label = sr.name if sr == root else f'{root.name}/{rel}'
+                rel = sr.name or real_sr.name
+            label = root_label if sr == root else f'{root_label}/{rel}'
             results.append(scan_directory(sr, repo_label=label, include_tests=args.include_tests))
         if args.discover_skills:
             plugin_res = scan_plugin_root(
                 root,
                 scan_roots,
-                repo_label=f'{root.name}/<plugin-root>',
+                repo_label=f'{root_label}/<plugin-root>',
                 include_tests=args.include_tests,
             )
             if plugin_res is not None:
@@ -6565,6 +7084,8 @@ def main(argv: list[str] | None = None) -> int:
         for r in results:
             if any(SEV_ORDER.get(f['severity'], 0) >= fail_rank for f in r['findings']):
                 return 2
+    if missing_targets:
+        return 1
     return 0
 
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import signal
 import sys
@@ -42,14 +43,65 @@ from .scanner import (
 )
 
 
+_SINGLE_FILE_HOOK_PARENT_DIRS = frozenset({
+    ".github",
+    ".claude",
+    ".cursor",
+    ".windsurf",
+    ".codex",
+    ".opencode",
+    ".agents",
+    ".gemini",
+})
+_SINGLE_FILE_CONTAINER_DIRS = frozenset({
+    "hooks",
+    ".claude-plugin",
+    ".cursor-plugin",
+    ".codex-plugin",
+    ".gemini",
+})
+_SINGLE_FILE_CONTEXT_DIRS = (
+    _SINGLE_FILE_HOOK_PARENT_DIRS | _SINGLE_FILE_CONTAINER_DIRS | frozenset({"scripts"})
+)
+
+
+def _single_file_context_parts(file_path: Path) -> list[str]:
+    """Preserve relevant structural parent directory names when staging a single file."""
+    abs_parent = Path(os.path.abspath(str(file_path))).parent
+    clean_parts = [
+        p
+        for p in abs_parent.parts
+        if p and p not in ("/", "\\", ".", "..") and not p.endswith((":", ":\\", ":/"))
+    ]
+    tail = clean_parts[-3:]
+    if len(tail) >= 3 and tail[-3].lower() == ".github" and tail[-2].lower() == "hooks":
+        return tail[-3:]
+    if (
+        len(tail) >= 2
+        and tail[-2].lower() in _SINGLE_FILE_HOOK_PARENT_DIRS
+        and tail[-1].lower() == "hooks"
+    ):
+        return tail[-2:]
+    if len(tail) >= 2 and tail[-2].lower() in _SINGLE_FILE_CONTAINER_DIRS:
+        return tail[-2:]
+    if len(tail) >= 1 and tail[-1].lower() in _SINGLE_FILE_CONTEXT_DIRS:
+        return tail[-1:]
+    return []
+
+
 def _scan_single_file(file_path: Path) -> dict:
     """Scan a single regular file using `scan_directory`'s exact rule set and report schema."""
     real_file = file_path.resolve()
     size = real_file.stat().st_size
+    context_parts = _single_file_context_parts(file_path)
+    staged_rel = Path(*context_parts, file_path.name) if context_parts else Path(file_path.name)
+    staged_rel_posix = staged_rel.as_posix()
+    repo_label = staged_rel_posix
 
     with tempfile.TemporaryDirectory(prefix="skillvet-file-") as tmp:
         stage_root = Path(tmp)
-        staged = stage_root / file_path.name
+        staged = stage_root / staged_rel
+        staged.parent.mkdir(parents=True, exist_ok=True)
         if size <= 2 * 1024 * 1024:
             shutil.copyfile(real_file, staged)
         else:
@@ -61,7 +113,7 @@ def _scan_single_file(file_path: Path) -> dict:
                 pad_len = max(0, (MAX_FILE_BYTES + 1) - len(head))
                 if pad_len:
                     out.write(b" " * pad_len)
-        res = scan_directory(stage_root, repo_label=file_path.name, include_tests=True)
+        res = scan_directory(stage_root, repo_label=repo_label, include_tests=True)
 
         # If a user explicitly scans a non-empty plain-text file with an uncommon extension
         # (e.g. `.inc` without a shebang), run text scanning instead of silently reporting 0 files.
@@ -71,23 +123,42 @@ def _scan_single_file(file_path: Path) -> dict:
             and 0 < size <= MAX_FILE_BYTES
             and file_path.suffix.lower() not in BENIGN_MEDIA_EXTS
         ):
-            with real_file.open("rb") as fh:
-                head = fh.read(4096)
-            if b"\x00" not in head:
+            data = real_file.read_bytes()
+            if b"\x00" not in data:
                 staged.unlink()
-                fallback_name = f"{file_path.name}.txt"
-                shutil.copyfile(real_file, stage_root / fallback_name)
-                res = scan_directory(stage_root, repo_label=file_path.name, include_tests=True)
+                fallback_staged = staged.parent / f"{file_path.name}.txt"
+                fallback_rel = fallback_staged.relative_to(stage_root).as_posix()
+                shutil.copyfile(real_file, fallback_staged)
+                res = scan_directory(stage_root, repo_label=repo_label, include_tests=True)
                 for finding in res["findings"]:
-                    if finding.get("file") == fallback_name:
-                        finding["file"] = file_path.name
+                    if finding.get("file") == fallback_rel:
+                        finding["file"] = staged_rel_posix
 
         res["path"] = str(real_file)
         return res
 
 
+def _render_cli_sarif(results: list[dict], single_file_indices: set[int], min_rank: int) -> dict:
+    """Render SARIF without duplicating `file/file` URIs on single-file scan targets."""
+    if not single_file_indices:
+        return render_sarif(results, min_rank)
+    normalized_results: list[dict] = []
+    for idx, r in enumerate(results):
+        if idx in single_file_indices:
+            label = r.get("label", "")
+            norm_findings = [
+                {**f, "file": "."} if f.get("file") == label else f
+                for f in r.get("findings", [])
+            ]
+            normalized_results.append({**r, "findings": norm_findings})
+        else:
+            normalized_results.append(r)
+    return render_sarif(normalized_results, min_rank)
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     results: list[dict] = []
+    single_file_indices: set[int] = set()
     seen_real_targets: set[Path] = set()
     missing_targets: list[Path] = []
     min_rank = SEV_ORDER[args.min_severity]
@@ -103,6 +174,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             if real_file in seen_real_targets:
                 continue
             seen_real_targets.add(real_file)
+            single_file_indices.add(len(results))
             results.append(_scan_single_file(root))
             continue
         if not root.is_dir():
@@ -110,23 +182,31 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             missing_targets.append(root)
             continue
 
+        root_real = root.resolve()
+        root_name = root_real.name if root.name in ("", ".", "..") else root.name
+        if not root_name:
+            root_name = "root"
+
         scan_roots = discover_skill_roots(root) if args.discover_skills else [root]
         for sr in scan_roots:
             real_sr = sr.resolve()
             if real_sr in seen_real_targets:
                 continue
             seen_real_targets.add(real_sr)
+            sr_name = real_sr.name if sr.name in ("", ".", "..") else sr.name
+            if not sr_name:
+                sr_name = root_name
             try:
                 rel = sr.relative_to(root).as_posix()
             except ValueError:
-                rel = sr.name
-            label = sr.name if sr == root else f"{root.name}/{rel}"
+                rel = sr_name
+            label = root_name if sr == root else f"{root_name}/{rel}"
             results.append(scan_directory(sr, repo_label=label, include_tests=args.include_tests))
         if args.discover_skills:
             plugin_res = scan_plugin_root(
                 root,
                 scan_roots,
-                repo_label=f"{root.name}/<plugin-root>",
+                repo_label=f"{root_name}/<plugin-root>",
                 include_tests=args.include_tests,
             )
             if plugin_res is not None:
@@ -145,14 +225,17 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.sarif_out:
         sarif_path = Path(args.sarif_out)
         sarif_path.parent.mkdir(parents=True, exist_ok=True)
-        sarif_path.write_text(json.dumps(render_sarif(results, min_rank), ensure_ascii=False, indent=2), encoding="utf-8")
+        sarif_path.write_text(
+            json.dumps(_render_cli_sarif(results, single_file_indices, min_rank), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
     if args.format == "json":
         print(json.dumps(results, ensure_ascii=False, indent=2))
     elif args.format == "markdown":
         print(_render_markdown(results, min_rank, args.only_flagged))
     elif args.format == "sarif":
-        print(json.dumps(render_sarif(results, min_rank), ensure_ascii=False, indent=2))
+        print(json.dumps(_render_cli_sarif(results, single_file_indices, min_rank), ensure_ascii=False, indent=2))
     else:
         totals = {g: sum(1 for r in results if r["grade"] == g) for g in ("BLOCK", "HIGH_RISK", "REVIEW", "PASS")}
         print(
@@ -223,7 +306,7 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
             force=args.force,
             dry_run=args.dry_run,
         )
-    except SafeAddError as exc:
+    except (SafeAddError, OSError, shutil.Error) as exc:
         if args.format == "json":
             print(
                 json.dumps(

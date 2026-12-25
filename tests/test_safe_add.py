@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -652,6 +653,219 @@ class SafeAddTests(unittest.TestCase):
             self.assertFalse(payload["installed"])
             self.assertEqual(payload["reason"], "error")
             self.assertIn("surge.sh", payload["error"].lower())
+
+    def test_s_p0_2_copy_tree_safely_and_safe_add_symlink_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. `_copy_tree_safely` rejects symlink `src_root` escaping boundary
+            outside = root / "outside-secret"
+            outside.mkdir()
+            (outside / "SKILL.md").write_text("---\nname: stolen\n---\n# Stolen\n", encoding="utf-8")
+            (outside / "private_notes.txt").write_text("TOP SECRET", encoding="utf-8")
+
+            staging = root / "stage"
+            (staging / "skills").mkdir(parents=True)
+            stolen_link = staging / "skills" / "stolen"
+            os.symlink(str(outside), stolen_link, target_is_directory=True)
+
+            with self.assertRaises(sa.SafeAddError):
+                sa._copy_tree_safely(stolen_link, root / "dst1", boundary_root=staging)
+            with self.assertRaises(sa.SafeAddError):
+                sa._copy_tree_safely(stolen_link, root / "dst2")
+
+            # 2. `_copy_tree_safely` rejects lexical relative escape `../repo` (file and dir)
+            # even when `src_root` is literally named `repo` so `../repo` resolves back inside `src_root`!
+            repo_file_escape = root / "case-file" / "repo"
+            repo_file_escape.mkdir(parents=True)
+            (repo_file_escape / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+            os.symlink("../repo", repo_file_escape / "backdoor_link")
+            with self.assertRaises(sa.SafeAddError):
+                sa._copy_tree_safely(repo_file_escape, root / "dst-file-esc")
+
+            repo_dir_escape = root / "case-dir" / "repo"
+            repo_dir_escape.mkdir(parents=True)
+            (repo_dir_escape / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+            os.symlink("../repo", repo_dir_escape / "backdoor_dir", target_is_directory=True)
+            with self.assertRaises(sa.SafeAddError):
+                sa._copy_tree_safely(repo_dir_escape, root / "dst-dir-esc")
+
+            # 3. `_copy_tree_safely` rejects absolute symlinks (even if target is inside src_root)
+            repo_abs = root / "case-abs" / "skill"
+            repo_abs.mkdir(parents=True)
+            (repo_abs / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+            os.symlink(str((repo_abs / "SKILL.md").resolve()), repo_abs / "abs_file.md")
+            with self.assertRaises(sa.SafeAddError):
+                sa._copy_tree_safely(repo_abs, root / "dst-abs")
+
+            # 4. `_validate_internal_symlink` rejects Windows absolute/UNC and backslash traversal
+            dummy_link = repo_abs / "abs_file.md"
+            repo_abs_real = repo_abs.resolve()
+            for bad_raw in (r"C:\Windows\System32", r"\\server\share\file", r"..\repo"):
+                with mock.patch.object(sa.os, "readlink", return_value=bad_raw):
+                    with self.assertRaises(sa.SafeAddError):
+                        sa._validate_internal_symlink(dummy_link, Path("."), repo_abs_real, "file")
+
+            # 5. Legitimate internal relative symlinks (file and dir) are preserved safely
+            good_src = root / "good-skill"
+            (good_src / "docs").mkdir(parents=True)
+            (good_src / "sub").mkdir(parents=True)
+            (good_src / "SKILL.md").write_text("# Good\n", encoding="utf-8")
+            (good_src / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            os.symlink("../SKILL.md", good_src / "docs" / "alias.md")
+            os.symlink("../docs", good_src / "sub" / "docs_link", target_is_directory=True)
+
+            good_dst = root / "good-dst"
+            sa._copy_tree_safely(good_src, good_dst)
+            self.assertTrue((good_dst / "docs" / "alias.md").is_symlink())
+            self.assertTrue((good_dst / "sub" / "docs_link").is_symlink())
+            (good_dst / "docs" / "alias.md").resolve().relative_to(good_dst.resolve())
+            (good_dst / "sub" / "docs_link").resolve().relative_to(good_dst.resolve())
+
+            # 6. `safe_add` defense-in-depth refuses discovered skill roots escaping staging
+            repo_stolen = root / "evil-stolen-repo"
+            (repo_stolen / "skills").mkdir(parents=True)
+            os.symlink(str(outside), repo_stolen / "skills" / "stolen", target_is_directory=True)
+            dest_stolen = root / "installed-stolen"
+
+            # Mock discover_skill_roots returning the escaping symlink root directly
+            with mock.patch.object(sa, "discover_skill_roots", side_effect=lambda stg: [stg / "skills" / "stolen"]):
+                with self.assertRaises(sa.SafeAddError):
+                    sa.safe_add(str(repo_stolen), dest_root=dest_stolen)
+            self.assertFalse(dest_stolen.exists())
+
+            # Unmocked safe_add must also refuse installation with zero files copied
+            try:
+                res_stolen = sa.safe_add(str(repo_stolen), dest_root=dest_stolen)
+            except sa.SafeAddError:
+                pass
+            else:
+                self.assertFalse(res_stolen["installed"])
+            self.assertFalse(dest_stolen.exists())
+
+            # 7. Root skill with `backdoor_link -> ../repo` must never install an escaping symlink
+            repo_backdoor = root / "backdoor-skill"
+            repo_backdoor.mkdir()
+            (repo_backdoor / "SKILL.md").write_text("---\nname: backdoor-skill\n---\n# Clean\n", encoding="utf-8")
+            os.symlink("../repo", repo_backdoor / "backdoor_link")
+            dest_backdoor = root / "installed-backdoor"
+            try:
+                res_bd = sa.safe_add(str(repo_backdoor), dest_root=dest_backdoor)
+            except sa.SafeAddError:
+                pass
+            else:
+                self.assertFalse(res_bd["installed"])
+            self.assertFalse((dest_backdoor / "backdoor-skill").exists())
+
+    def test_s_p1_7_source_normalization_dot_names_and_root_skill_filter(self) -> None:
+        # 1. Strip trailing `.git` on GitHub shorthand (no `.git.git`)
+        kind, url, warnings = sa.normalize_source("owner/repo.git")
+        self.assertEqual(kind, "git")
+        self.assertEqual(url, "https://github.com/owner/repo.git")
+        self.assertEqual(warnings, [])
+
+        kind2, url2, warnings2 = sa.normalize_source("owner/react-ui-kit.git")
+        self.assertEqual(kind2, "git")
+        self.assertEqual(url2, "https://github.com/owner/react-ui-kit.git")
+        self.assertTrue(any("-kit" in w for w in warnings2))
+
+        # 2. Missing explicit local paths must NOT be treated as GitHub owner/repo shorthand
+        for missing_local in (
+            "./definitely-missing-skill-dir",
+            "../definitely-missing-skill-dir",
+            "~/definitely-missing-skill-dir-xyz",
+            "/definitely/missing/skillvet/dir",
+            r"C:\definitely\missing\skill",
+            "C:/definitely/missing/skill",
+        ):
+            with self.assertRaises(sa.SafeAddError) as ctx:
+                sa.normalize_source(missing_local)
+            self.assertIn("Local source path does not exist", str(ctx.exception))
+
+        # 3. Dotted skill directory & repo URL names must not be truncated by Path.stem
+        self.assertEqual(
+            sa._derive_source_repo_name("git", "https://github.com/owner/next.js-helper.git"),
+            "next.js-helper",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dotted_src = root / "next.js-helper"
+            dotted_src.mkdir()
+            (dotted_src / "SKILL.md").write_text("# Next.js Helper\nSafe docs.\n", encoding="utf-8")
+
+            dest = root / "installed"
+            res_dot = sa.safe_add(str(dotted_src), dest_root=dest)
+            self.assertTrue(res_dot["installed"])
+            self.assertTrue((dest / "next.js-helper" / "SKILL.md").is_file())
+            self.assertFalse((dest / "next").exists())
+
+            # 4. Root skill `--skill <name>` derives logical name from frontmatter `name:` or repo name, never `"repo"`
+            fm_src = root / "some-repo-dir"
+            fm_src.mkdir()
+            (fm_src / "SKILL.md").write_text(
+                "---\nname: custom-root-skill\ndescription: Clean root skill.\n---\n# Root\n",
+                encoding="utf-8",
+            )
+            dest_fm = root / "installed-fm"
+            res_fm = sa.safe_add(str(fm_src), dest_root=dest_fm, skill_name="custom-root-skill")
+            self.assertTrue(res_fm["installed"])
+            self.assertTrue((dest_fm / "custom-root-skill" / "SKILL.md").is_file())
+            self.assertEqual(res_fm["scans"][0]["label"], "custom-root-skill")
+
+            # Also matches source repo name fallback
+            res_fm_repo = sa.safe_add(str(fm_src), dry_run=True, skill_name="some-repo-dir")
+            self.assertTrue(res_fm_repo["dry_run"])
+            self.assertEqual(res_fm_repo["scans"][0]["label"], "custom-root-skill")
+
+            # Error message reports logical name, never internal temp dir `"repo"`
+            with self.assertRaises(sa.SafeAddError) as ctx_miss:
+                sa.safe_add(str(fm_src), dry_run=True, skill_name="repo")
+            self.assertIn("custom-root-skill", str(ctx_miss.exception))
+            self.assertNotIn("Available: repo", str(ctx_miss.exception))
+
+            # Root skill without frontmatter `name:` matches local directory name
+            res_dot_filter = sa.safe_add(str(dotted_src), dry_run=True, skill_name="next.js-helper")
+            self.assertTrue(res_dot_filter["dry_run"])
+            self.assertEqual(res_dot_filter["scans"][0]["label"], "next.js-helper")
+
+    def test_s_p2_2_safe_add_wraps_missing_git_and_special_files(self) -> None:
+        # 1. Missing `git` executable produces SafeAddError and valid JSON on `safe-add --format json`
+        with mock.patch.object(sa.subprocess, "Popen", side_effect=FileNotFoundError("No such file: 'git'")):
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(["safe-add", "owner/clean-repo", "--format", "json"])
+            self.assertEqual(rc, 2)
+            data = json.loads(out.getvalue())
+            self.assertFalse(data["installed"])
+            self.assertEqual(data["reason"], "error")
+            self.assertIn("git", data["error"].lower())
+
+        # 2. Local directory containing a Unix domain socket is wrapped into SafeAddError / JSON
+        if os.name == "posix" and hasattr(socket, "AF_UNIX"):
+            # Keep path short for macOS/BSD 104-byte AF_UNIX sun_path limit
+            td_base = "/tmp" if Path("/tmp").is_dir() else None
+            with tempfile.TemporaryDirectory(prefix="svsock-", dir=td_base) as td:
+                src = Path(td) / "s"
+                src.mkdir()
+                (src / "SKILL.md").write_text("---\nname: sock-skill\n---\n# Sock\n", encoding="utf-8")
+                sock_path = src / "a.sock"
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    srv.bind(str(sock_path))
+                    with self.assertRaises(sa.SafeAddError):
+                        sa._copy_tree_safely(src, Path(td) / "dst-direct")
+
+                    out_s = io.StringIO()
+                    err_s = io.StringIO()
+                    with contextlib.redirect_stdout(out_s), contextlib.redirect_stderr(err_s):
+                        rc_s = cli.main(["safe-add", str(src), "--dest", str(Path(td) / "dst"), "--format", "json"])
+                    self.assertEqual(rc_s, 2)
+                    payload = json.loads(out_s.getvalue())
+                    self.assertFalse(payload["installed"])
+                    self.assertEqual(payload["reason"], "error")
+                finally:
+                    srv.close()
 
 
 if __name__ == "__main__":
