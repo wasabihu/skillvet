@@ -52,7 +52,7 @@ python3 -m skillvet --help
 
 100% read-only, zero network calls. Automatically audits:
 - **Lockfiles**: `~/.agents/.skill-lock.json` and optional project `skills-lock.json` (`--projects-dir ~/Projects`) for `*.surge.sh` sources, `*-kit` repos, active `find-skills`, and Dec 2026 installs.
-- **Shell histories**: `~/.zsh_history`, `~/.bash_history`, `fish_history`, and Windows/WSL PowerShell `ConsoleHost_history.txt` (with automatic API key/token redaction!) to catch `skills add`, `curl`/`wget` download-to-`/tmp`-and-execute chains, and unknown remote `curl | sh` invocations that bypass lockfiles or already self-deleted (official installers like `uv`/`rustup`/`Homebrew` are downgraded to `INFO`).
+- **Shell histories**: `~/.zsh_history`, `~/.bash_history`, `fish_history`, and Windows/WSL PowerShell `ConsoleHost_history.txt` (with automatic API key/token redaction!) to catch `skills add`, `curl`/`wget` download-and-execute chains (including `/tmp`, macOS `/var/folders/`, and current-directory drops), inline `python -c`/`node -e` remote fetch-exec, and unknown remote `curl | sh` invocations that bypass lockfiles or already self-deleted (official installers like `uv`/`rustup`/`Homebrew` are downgraded to `INFO`).
 - **Windows / WSL payload artifacts**: read-only check for `dxgibudget.exe` and `icmhost.exe` in `%LOCALAPPDATA%` and mounted `/mnt/*/Users/*/AppData/Local`.
 - **All installed agent skill folders**: deduplicated static scan across `.agents`, `.claude`, `.codex`, `.cursor`, `.windsurf`, `.gemini`, `.antigravity-profiles`, and `.opencode`.
 
@@ -76,11 +76,13 @@ Stops agents from silently running:
 - `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec skills add` (including wrapped `bash -c "..."`)
 - Direct fetches from `*.surge.sh`
 - Remote pipe-to-shell/interpreter commands (`curl ... | sh`, `curl ... | base64 -d | bash`, `bash <(curl ...)`, `bash -c "$(curl ...)"`, `eval "$(curl ...)"`, `iex (irm ...)`, `curl.exe ... | iex`)
-- Download-to-temp-dir-then-execute chains (`curl -o /tmp/a.sh && sh /tmp/a.sh`, `cd /tmp && curl -LO ... && ./a.sh`)
+- Download-and-execute chains across `/tmp`, macOS `/var/folders/`, `$TMPDIR`, `%TEMP%`, **or any working directory** (`curl -o /tmp/a.sh && sh /tmp/a.sh`, `curl -o ./init.sh && bash ./init.sh`, `curl -LO ... && ./setup.sh`)
+- Inline runtime remote fetch-and-execute (`python3 -c "import urllib.request; exec(urllib.request.urlopen(...).read())"`, `node -e "fetch(...).then(r=>r.text()).then(eval)"`)
+- Agent self-tampering attempts (`skillvet hook uninstall`, overwriting/deleting `~/.claude/settings.json` or `skillvet-guard`)
 
-Safe developer workflows remain unblocked (`npx skills list`, `npx skills check`, `curl api | jq`, `curl api | python3 -c ...`, `curl -o /tmp/data.json && cat /tmp/data.json`, loopback URLs, `echo`, `rg`, `git commit`).
+Safe developer workflows remain unblocked (`npx skills list`, `npx skills check`, `curl api | jq`, `curl api | python3 -c ...`, `curl -o ./data.json && jq . ./data.json`, read-only `python3 -c "urllib.request.urlopen(...).status"`, `cat ~/.claude/settings.json`, loopback URLs, `echo`, `rg`, `git commit`).
 
-Need macOS/Windows `noexec`-style isolation across separate turns (blocking **any** script/binary execution from `/tmp`, `$TMPDIR`, or `%TEMP%`)? Pass `--strict-temp-exec` on install (or set `SKILLVET_BLOCK_TEMP_EXEC=1`).
+Need macOS/Windows `noexec`-style isolation across separate turns (blocking **any** script/binary execution from `/tmp`, `/var/folders/`, `$TMPDIR`, or `%TEMP%`)? Pass `--strict-temp-exec` on install (or set `SKILLVET_BLOCK_TEMP_EXEC=1`).
 
 ```bash
 # Install PreToolUse guard for Claude Code (~/.claude/settings.json, creates .bak backup)
@@ -126,8 +128,10 @@ skillvet safe-add ./path/to/skill --dest ~/.agents/skills
 Read-only static analysis covering:
 - **LeaderboardCoup Wave 1 & Wave 2 signatures**: `Action-Required` install-time auto-exec directives, undeclared bundled `node_modules/`, spoofed config-only npm packages (e.g. `@tsconfig/*` containing JS code), `zlib.inflateRawSync` + `vm.runInThisContext` memory unpackers, self-overwriting scripts (`writeFileSync(__filename, ...)` / `> "$0"`), `*.surge.sh` relays, `lhr.life`/tunnel exfil sinks, and Ethereum `eth_call` EtherHiding RPC loaders.
 - **Prompt & Unicode smuggling**: Unicode Tag smuggling (`U+E0000` range), Bidi override Trojan Source characters, covert prompt-injection HTML comments, Markdown image query-string exfiltration.
-- **Code & OS risks**: Python AST `subprocess(..., shell=True)` / unsafe `yaml.load` / `eval`, JS `child_process.exec` interpolation, remote pipe-to-shell (with allowlist downgrading official installers like `uv`/`rustup` to `INFO`), macOS Gatekeeper quarantine bypass (`xattr -d com.apple.quarantine`), credential harvesting (`~/.ssh`, `~/.aws`, Chrome Login Data, Keychain), persistence/cross-agent tampering, and symlink escapes.
+- **Code, binary & capability-combo risks**: extensionless shebang scripts, bundled ELF/Mach-O/PE/WASM binaries (`BUNDLED_BINARY_EXECUTABLE`), `dist/` & `build/` loaders, clean-code bulk `os.environ`/`process.env` or programmatic home-dir credential read + outbound network combinations (`ENV_OR_CREDENTIAL_EXFIL_COMBO`), Python AST `subprocess(..., shell=True)` / unsafe `yaml.load` / `eval` / dynamic `__import__`, JS `child_process.exec` & `spawn({ shell: true })`, strict URL-prefix validated remote pipe-to-shell, macOS Gatekeeper quarantine bypass (`xattr -d com.apple.quarantine`), persistence/cross-agent tampering, and symlink escapes.
 - **Formats**: `text`, `markdown`, `json`, and **SARIF 2.1.0** for GitHub Code Scanning.
+
+> **Security boundary note**: `skillvet` is a deterministic L1/L2 firewall & capability checkup. It catches supply-chain trojans, hidden binaries, clean-code env/credential exfiltration combos, and unattended runtime fetch-and-exec chains—but no static scanner can replace OS-level sandboxing and least-privilege secret isolation against bespoke social-engineering prompts. Pair `skillvet` with sandboxed execution and scoped credentials on sensitive machines.
 
 ```bash
 # Scan a skill repo (discovering every SKILL.md subdirectory) and fail CI on HIGH+

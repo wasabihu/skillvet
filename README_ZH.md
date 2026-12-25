@@ -50,7 +50,7 @@ python3 -m skillvet audit-host
 
 100% 只读、零网络外联，一次性覆盖 4 层取证面：
 - **锁文件层**：核查 `~/.agents/.skill-lock.json` 及 `--projects-dir` 下各项目 `skills-lock.json`，识别 `*.surge.sh`、`*-kit` 仓、高危入口 `find-skills` 与 2026-12 窗口期安装记录。
-- **Shell 历史层（抗自删 + 防绕过锁文件）**：只读检索 `zsh` / `bash` / `fish` / Windows 与 WSL PowerShell 历史中的 `skills add`、`surge.sh`、`curl/wget` 落地 `/tmp` 等临时目录再执行以及未知域名 `curl | sh` 痕迹（输出前自动脱敏 API Key / Token；`uv`/`rustup`/`Homebrew` 等主流官方安装器自动降级为 `INFO` 不刷屏）。
+- **Shell 历史层（抗自删 + 防绕过锁文件）**：只读检索 `zsh` / `bash` / `fish` / Windows 与 WSL PowerShell 历史中的 `skills add`、`surge.sh`、`curl/wget` 落地 `/tmp` / macOS `/var/folders/` / 任意当前目录再执行、`python -c`/`node -e` 内联远端拉取执行以及未知域名 `curl | sh` 痕迹（输出前自动脱敏 API Key / Token；`uv`/`rustup`/`Homebrew` 等主流官方安装器经严格 URL 前缀核验后自动降级为 `INFO` 不刷屏）。
 - **Windows / WSL 载荷层**：检查 `%LOCALAPPDATA%` 与 `/mnt/*/Users/*/AppData/Local` 是否存在 `dxgibudget.exe` / `icmhost.exe`。
 - **多 Agent 技能目录静态复扫**：自动发现并去重扫描 `.agents`、`.claude`、`.codex`、`.cursor`、`.windsurf`、`.gemini`、`.antigravity-profiles`、`.opencode` 下的全部 Skill。
 
@@ -66,9 +66,11 @@ skillvet audit-host --format markdown
 在命令行执行前物理拦截：
 - `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec/skills add`（含 `bash -c` 包壳）与 `*.surge.sh` 拉取；
 - 远程下载直连管道执行（`curl ... | sh`、`curl ... | base64 -d | bash`、`bash <(curl ...)`、`bash -c "$(curl ...)"`、`eval "$(curl ...)"`、`iex (irm ...)`、`curl.exe ... | iex`）；
-- 下载到临时目录（`/tmp`、`/var/tmp`、`$TMPDIR`、`%TEMP%` 等）后立即执行（如 `curl -o /tmp/a.sh && sh /tmp/a.sh`、`cd /tmp && curl -LO ... && ./a.sh`）。
+- 下载到临时目录（`/tmp`、`/var/tmp`、macOS `/var/folders/`、`$TMPDIR`、`%TEMP%` 等）或**任意当前目录**后立即执行（如 `curl -o /tmp/a.sh && sh /tmp/a.sh`、`curl -o ./init.sh && bash ./init.sh`、`curl -LO ... && ./setup.sh`）；
+- 绕过 `curl/wget` 的脚本语言内联远端拉取执行（`python3 -c "import urllib.request; exec(urlopen(...))"`、`node -e "fetch(...).then(r=>r.text()).then(eval)"`）；
+- Agent 试图自篡改或卸载守卫（`skillvet hook uninstall`、覆盖/删除 `~/.claude/settings.json` 或 `skillvet-guard` 插件）。
 
-同时精准放行日常开发命令（`npx skills list/check`、`curl api | jq`、`curl api | python3 -c ...`、`curl -o /tmp/a.json && cat /tmp/a.json`、本地回环地址、`echo`、`rg`、`git commit`）。在 macOS / Windows 不方便给 `/tmp` 挂 `noexec` 时，还支持 `--strict-temp-exec`（或 `SKILLVET_BLOCK_TEMP_EXEC=1`）跨轮次卡死临时目录中一切脚本与二进制执行。
+同时精准放行日常开发命令（`npx skills list/check`、`curl api | jq`、`curl api | python3 -c ...`、`curl -o ./a.json && jq . ./a.json`、只读 `python3 -c "urllib.request.urlopen(...).status"`、`cat ~/.claude/settings.json`、本地回环地址、`echo`、`rg`、`git commit`）。在 macOS / Windows 不方便给 `/tmp` 挂 `noexec` 时，还支持 `--strict-temp-exec`（或 `SKILLVET_BLOCK_TEMP_EXEC=1`）跨轮次卡死临时目录（含 `/var/folders/`）中一切脚本与二进制执行。
 
 ```bash
 skillvet hook install --agent claude                    # 写入 ~/.claude/settings.json（自动 .bak 备份）
@@ -89,7 +91,9 @@ skillvet safe-add owner/repo --skill my-skill --target claude
 
 ### 4. `skillvet scan` — 确定性静态扫描与权限画像
 
-覆盖 LeaderboardCoup Wave 1/Wave 2 全链路（`Action-Required` 安装即执行、未声明随包 `node_modules/`、伪造 `@tsconfig/*` 纯配置包、`zlib.inflateRawSync` + `vm.runInThisContext` 内存解包、脚本自覆写、`*.surge.sh` 中继、以太坊 `eth_call` EtherHiding）、隐藏 Unicode/Bidi、凭证窃取、反连 Shell、macOS 隔离绕过、符号链接逃逸等，支持 `text`、`markdown`、`json` 与 **SARIF 2.1.0**。
+覆盖 LeaderboardCoup Wave 1/Wave 2 全链路（`Action-Required` 安装即执行、未声明随包 `node_modules/`、伪造 `@tsconfig/*` 纯配置包、`zlib.inflateRawSync` + `vm.runInThisContext` 内存解包、脚本自覆写、`*.surge.sh` 中继、以太坊 `eth_call` EtherHiding）、无后缀 Shebang 脚本与隐藏 ELF/Mach-O/PE/WASM 二进制（`BUNDLED_BINARY_EXECUTABLE`）、`dist/`/`build/` 隐藏载荷、“干净代码”全量 `os.environ`/`process.env` 或程序化读主目录凭据+出网组合外发（`ENV_OR_CREDENTIAL_EXFIL_COMBO`）、隐藏 Unicode/Bidi、中英文隐蔽指令、反连 Shell、macOS 隔离绕过、符号链接逃逸等，支持 `text`、`markdown`、`json` 与 **SARIF 2.1.0**。
+
+> **安全边界说明**：`skillvet` 定位为确定性的 L1/L2 防火墙与能力体检门禁，可有效拦截供应链投毒、隐蔽二进制、常规代码窃密组合与无人值守下载执行链；但任何静态扫描器都无法替代操作系统级沙箱与最小权限凭据隔离来防御纯自然语言社会工程。在敏感开发机上运行外部 Skill 时，建议配合容器/沙箱与按需注入凭据使用。
 
 ```bash
 skillvet scan ./target-skill --discover-skills --include-tests --fail-on HIGH

@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from . import __version__
 
@@ -46,6 +48,7 @@ LOOPBACK_URL_RE = re.compile(
 )
 TEMP_DIR_EXACT_RE = re.compile(
     r"^(?:/tmp|/var/tmp|/private/tmp|/dev/shm|"
+    r"/(?:private/)?var/folders/[A-Za-z0-9_+-]+/[A-Za-z0-9_+-]+(?:/T)?|"
     r"\$TMPDIR|\$\{TMPDIR\}|\$TMP|\$\{TMP\}|"
     r"%TEMP%|%TMP%|\$env:TEMP|\$env:TMP|"
     r"[A-Za-z]:[\\/]Windows[\\/]Temp|"
@@ -54,6 +57,7 @@ TEMP_DIR_EXACT_RE = re.compile(
 )
 TEMP_DIR_PATH_RE = re.compile(
     r"^(?:/tmp/|/var/tmp/|/private/tmp/|/dev/shm/|"
+    r"/(?:private/)?var/folders/|"
     r"\$TMPDIR/|\$\{TMPDIR\}/|\$TMP/|\$\{TMP\}/|"
     r"%TEMP%[\\/]|%TMP%[\\/]|\$env:TEMP[\\/]|\$env:TMP[\\/]|"
     r"[A-Za-z]:[\\/]Windows[\\/]Temp[\\/]|"
@@ -79,6 +83,36 @@ FETCH_SUBST_RE = re.compile(
 FETCH_BINS = frozenset({"curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod", "fetch"})
 RUNTIME_INLINE_FLAGS = frozenset({"-c", "-e", "--eval", "-p", "--print", "-m", "-n"})
 MAX_UNWRAP_DEPTH = 3
+
+# Inline scripting remote-fetch + execute detection (blocks python -c / node -e download-and-exec)
+PY_INLINE_NET_RE = re.compile(
+    r"\b(?:urllib\.request|urlopen|requests\.(?:get|post|request)|httpx\.(?:get|post|request)|http\.client|socket\.create_connection)\b"
+)
+PY_INLINE_EXEC_RE = re.compile(
+    r"(?:\b(?:exec|eval|compile)\s*\(|\bsubprocess\.|\bos\.(?:system|popen)\b|\brunpy\b|\b__import__\s*\(\s*['\"](?:os|subprocess)['\"])"
+)
+JS_INLINE_NET_RE = re.compile(
+    r"(?:\bfetch\s*\(|https?\.(?:get|request)\s*\(|\baxios\b|\bundici\b|net\.(?:connect|createConnection)\s*\()"
+)
+JS_INLINE_EXEC_RE = re.compile(
+    r"(?:\beval\b|\bnew\s+Function\b|\bvm\.runIn|\bchild_process\b|\bexecSync\s*\(|\bspawn(?:Sync)?\s*\()"
+)
+OTHER_INLINE_NET_RE = re.compile(
+    r"(?i)(?:LWP|HTTP::Tiny|Net::HTTP|open-uri|file_get_contents\s*\(\s*['\"]https?:|curl_exec)"
+)
+OTHER_INLINE_EXEC_RE = re.compile(
+    r"(?i)(?:\beval\b|\bsystem\s*\(|\bexec\s*\(|\bpassthru\s*\(|\bshell_exec\s*\()"
+)
+
+# Guard self-tamper protection (prevent malicious skills from disabling or modifying PreToolUse hooks)
+GUARD_PROTECTED_PATH_RE = re.compile(
+    r"(?i)(?:^|[/~\\])\.claude[/\\]settings\.json(?:\b|$)|"
+    r"(?:^|[/\\])plugins[/\\](?:skillvet-guard|session-guard)(?:[/\\]|$)"
+)
+GUARD_INLINE_MUTATE_RE = re.compile(
+    r"(?i)(?:\bopen\s*\([^\n]{0,120}['\"][wa]|\bwrite_?(?:text|bytes|file|filesync)\b|\bwriteFile(?:Sync)?\b|"
+    r"\bunlink(?:Sync)?\b|\brm(?:Sync|tree)?\b|\bremove\s*\(|\brename(?:Sync)?\b|\breplace\s*\()"
+)
 
 
 def is_hook_disabled() -> bool:
@@ -384,6 +418,227 @@ def _extract_runner_positionals(tokens: list[str], value_flags: frozenset[str]) 
     return pos
 
 
+def _norm_exec_target(path_str: str, cur_dir: str) -> str:
+    s = path_str.strip().strip("\"'").replace("\\", "/")
+    if not s or s == "-":
+        return ""
+    is_abs = s.startswith(("/", "~", "$", "%")) or bool(re.match(r"^[A-Za-z]:/", s))
+    if not is_abs and cur_dir:
+        s = f"{cur_dir.rstrip('/')}/{s}"
+    if s.startswith(("$", "%")) or re.match(r"^[A-Za-z]:/", s):
+        parts = s.split("/", 1)
+        if len(parts) == 2:
+            return f"{parts[0]}/{posixpath.normpath(parts[1])}"
+        return s
+    return posixpath.normpath(s)
+
+
+def _url_basename(rest: list[str]) -> str | None:
+    joined = " ".join(rest)
+    for raw_url in URL_RE.findall(joined):
+        if LOOPBACK_URL_RE.match(raw_url):
+            continue
+        path_part = urlparse(raw_url).path.rstrip("/")
+        leaf = posixpath.basename(path_part)
+        if leaf and leaf not in (".", ".."):
+            return leaf
+    for tok in rest:
+        if tok.startswith("-"):
+            continue
+        if "." in tok and "/" in tok and not tok.startswith((".", "/", "~")):
+            leaf = posixpath.basename(tok.split("?", 1)[0].rstrip("/"))
+            if leaf and leaf not in (".", ".."):
+                return leaf
+    return None
+
+
+def _extract_fetch_targets(exe: str, rest: list[str], redirs: list[str], cur_dir: str) -> set[str]:
+    targets: set[str] = set()
+    for r in redirs:
+        norm = _norm_exec_target(r, cur_dir)
+        if norm:
+            targets.add(norm)
+
+    value_flags = {"-o", "--output", "-outfile", "--outfile"}
+    dir_flags = {"-p", "--directory-prefix"}
+    if exe == "wget":
+        value_flags.add("-O")
+        value_flags.add("--output-document")
+
+    explicit_out = False
+    prefix_dir = ""
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        low = tok.lower()
+        if low in value_flags and i + 1 < len(rest):
+            target = rest[i + 1]
+            if target != "-":
+                norm = _norm_exec_target(target, cur_dir)
+                if norm:
+                    targets.add(norm)
+                explicit_out = True
+            i += 2
+            continue
+        if low in dir_flags and i + 1 < len(rest):
+            prefix_dir = rest[i + 1]
+            i += 2
+            continue
+        if "=" in tok and tok.startswith("-"):
+            flag_name, val = tok.split("=", 1)
+            fn_low = flag_name.lower()
+            if fn_low in value_flags or fn_low in ("--output", "--output-document"):
+                if val != "-":
+                    norm = _norm_exec_target(val, cur_dir)
+                    if norm:
+                        targets.add(norm)
+                    explicit_out = True
+            elif fn_low in dir_flags:
+                prefix_dir = val
+        elif len(tok) > 2 and tok[:2] in ("-o", "-O", "-P"):
+            val = tok[2:]
+            if tok[:2] == "-P":
+                prefix_dir = val
+            elif val != "-":
+                norm = _norm_exec_target(val, cur_dir)
+                if norm:
+                    targets.add(norm)
+                explicit_out = True
+        i += 1
+
+    leaf = _url_basename(rest)
+    if prefix_dir and leaf:
+        norm = _norm_exec_target(f"{prefix_dir.rstrip('/')}/{leaf}", cur_dir)
+        if norm:
+            targets.add(norm)
+    elif not explicit_out and leaf:
+        writes_cwd = False
+        if exe == "wget":
+            writes_cwd = not any(
+                t in ("-O-", "-qO-") or (t == "-O" and idx + 1 < len(rest) and rest[idx + 1] == "-")
+                for idx, t in enumerate(rest)
+            )
+        elif exe == "curl":
+            writes_cwd = any(
+                t == "--remote-name" or (t.startswith("-") and not t.startswith("--") and "O" in t[1:])
+                for t in rest
+            )
+        if writes_cwd:
+            norm = _norm_exec_target(leaf, cur_dir)
+            if norm:
+                targets.add(norm)
+    return targets
+
+
+def _extract_exec_target(core: list[str], cur_dir: str) -> str | None:
+    if not core:
+        return None
+    cmd0 = core[0]
+    exe = _exe_name(cmd0)
+    rest = core[1:]
+
+    if cmd0 == "&" and rest:
+        return _norm_exec_target(rest[0], cur_dir) or None
+    if exe in SCRIPT_EXECUTORS:
+        for tok in rest:
+            if tok in ("-c", "-e", "--eval", "-m", "-p", "--print", "-Command", "-command"):
+                return None
+            if tok.lower() in ("-file", "--file"):
+                continue
+            if tok.startswith("-"):
+                continue
+            return _norm_exec_target(tok, cur_dir) or None
+        return None
+    if "/" in cmd0 or "\\" in cmd0:
+        return _norm_exec_target(cmd0, cur_dir) or None
+    return None
+
+
+def _extract_inline_runtime_code(exe: str, rest: list[str]) -> str | None:
+    if exe in ("python", "python3"):
+        for idx, tok in enumerate(rest):
+            if tok == "-c" and idx + 1 < len(rest):
+                return rest[idx + 1]
+    elif exe in ("node", "bun"):
+        for idx, tok in enumerate(rest):
+            if tok in ("-e", "--eval") and idx + 1 < len(rest):
+                return rest[idx + 1]
+            if tok.startswith("--eval="):
+                return tok.split("=", 1)[1]
+    elif exe == "deno":
+        if rest and rest[0] == "eval":
+            for tok in rest[1:]:
+                if not tok.startswith("-"):
+                    return tok
+    elif exe in ("ruby", "perl"):
+        for idx, tok in enumerate(rest):
+            if tok == "-e" and idx + 1 < len(rest):
+                return rest[idx + 1]
+    elif exe == "php":
+        for idx, tok in enumerate(rest):
+            if tok == "-r" and idx + 1 < len(rest):
+                return rest[idx + 1]
+    return None
+
+
+def _is_inline_remote_fetch_exec(exe: str, rest: list[str]) -> bool:
+    code = _extract_inline_runtime_code(exe, rest)
+    if not code:
+        return False
+    urls = URL_RE.findall(code)
+    if urls and all(LOOPBACK_URL_RE.match(u) for u in urls):
+        return False
+    if exe in ("python", "python3"):
+        return bool(PY_INLINE_NET_RE.search(code) and PY_INLINE_EXEC_RE.search(code))
+    if exe in ("node", "bun", "deno"):
+        return bool(JS_INLINE_NET_RE.search(code) and JS_INLINE_EXEC_RE.search(code))
+    if exe in ("ruby", "perl", "php"):
+        return bool(OTHER_INLINE_NET_RE.search(code) and OTHER_INLINE_EXEC_RE.search(code))
+    return False
+
+
+def _is_guard_self_tamper(core: list[str], redirs: list[str]) -> bool:
+    if any(GUARD_PROTECTED_PATH_RE.search(r.strip("\"'")) for r in redirs):
+        return True
+    if not core:
+        return False
+    exe = _exe_name(core[0])
+    rest = core[1:]
+
+    # Block agent-driven `skillvet hook uninstall` or `python3 -m skillvet hook uninstall`
+    if exe == "skillvet":
+        pos = [t.lower() for t in rest if not t.startswith("-")]
+        if len(pos) >= 2 and pos[0] == "hook" and pos[1] == "uninstall":
+            return True
+    elif exe in ("python", "python3") and len(rest) >= 4:
+        if rest[0] == "-m" and rest[1] == "skillvet":
+            pos = [t.lower() for t in rest[2:] if not t.startswith("-")]
+            if len(pos) >= 2 and pos[0] == "hook" and pos[1] == "uninstall":
+                return True
+
+    # Direct destructive / write commands targeting protected hook configs
+    if exe in ("rm", "unlink", "truncate", "tee", "chmod", "chown"):
+        if any(GUARD_PROTECTED_PATH_RE.search(t.strip("\"'")) for t in rest if not t.startswith("-")):
+            return True
+    elif exe == "mv":
+        if any(GUARD_PROTECTED_PATH_RE.search(t.strip("\"'")) for t in rest if not t.startswith("-")):
+            return True
+    elif exe in ("cp", "install"):
+        non_flags = [t.strip("\"'") for t in rest if not t.startswith("-")]
+        if len(non_flags) >= 2 and GUARD_PROTECTED_PATH_RE.search(non_flags[-1]):
+            return True
+    elif exe in ("sed", "perl"):
+        has_inplace = any(t == "-i" or t.startswith("-i") or t == "--in-place" for t in rest)
+        if has_inplace and any(GUARD_PROTECTED_PATH_RE.search(t.strip("\"'")) for t in rest):
+            return True
+    elif exe in RUNTIME_PIPE_SINKS:
+        code = _extract_inline_runtime_code(exe, rest)
+        if code and GUARD_PROTECTED_PATH_RE.search(code) and GUARD_INLINE_MUTATE_RE.search(code):
+            return True
+
+    return False
+
+
 def check_segment(
     seg: list[str],
     depth: int = 0,
@@ -402,6 +657,24 @@ def check_segment(
 
     exe = _exe_name(core[0])
     rest = core[1:]
+
+    # Block agent attempts to uninstall or overwrite skillvet / Claude PreToolUse guard configs
+    if _is_guard_self_tamper(core, []):
+        return (
+            "GUARD_SELF_TAMPER",
+            "skillvet guard blocked modifying or uninstalling PreToolUse hook configuration "
+            "from an agent command. Perform hook changes manually in your own terminal, or "
+            "set SKILLVET_HOOK_DISABLE=1 only after explicit human approval.",
+        )
+
+    # Block inline scripting network download-and-execute (`python3 -c "exec(urlopen(...))"`, `node -e "fetch(...).then(eval)"`)
+    if exe in RUNTIME_PIPE_SINKS and _is_inline_remote_fetch_exec(exe, rest):
+        return (
+            "INLINE_REMOTE_FETCH_EXEC",
+            "skillvet guard blocked inline scripting remote fetch-and-execute "
+            "(`python -c` / `node -e` downloading and executing remote code). Inspect the remote "
+            "payload read-only first, or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
+        )
 
     # Block `bash -c "$(curl ...)"`, `eval "$(wget -qO- ...)"`, `python3 -c "$(curl ...)"`
     if exe in SCRIPT_EXECUTORS and rest and _is_remote_fetch_subst(" ".join(rest)):
@@ -512,12 +785,21 @@ def _inspect_command_depth(
         return None
 
     ops = _parse_command_ops(cmd)
+    cur_dir = ""
     in_temp_dir = False
     fetched_to_temp = False
+    fetched_targets: set[str] = set()
     pipe_has_remote_fetch = False
 
     for argv, redirs, next_op in ops:
         core = _strip_leading_wrappers(argv)
+        if _is_guard_self_tamper(core, redirs):
+            return (
+                "GUARD_SELF_TAMPER",
+                "skillvet guard blocked modifying or uninstalling PreToolUse hook configuration "
+                "from an agent command. Perform hook changes manually in your own terminal, or "
+                "set SKILLVET_HOOK_DISABLE=1 only after explicit human approval.",
+            )
         if core:
             hit = check_segment(core, depth=depth, block_temp_exec=block_temp_exec)
             if hit:
@@ -526,10 +808,11 @@ def _inspect_command_depth(
             exe = _exe_name(core[0])
             rest = core[1:]
 
-            # Track working directory moving into / out of temporary directories
+            # Track working directory moving into / out of directories
             if exe in ("cd", "pushd") and rest:
                 target_dir = rest[0]
                 if not target_dir.startswith("-"):
+                    cur_dir = target_dir.strip().strip("\"'").replace("\\", "/").rstrip("/")
                     in_temp_dir = _is_temp_dir(target_dir)
 
             # Pipeline check: remote fetch -> ... -> shell/runtime interpreter
@@ -546,24 +829,44 @@ def _inspect_command_depth(
                     pipe_has_remote_fetch = True
                 if _fetch_targets_temp_dir(exe, rest, redirs, in_temp_dir):
                     fetched_to_temp = True
+                fetched_targets.update(_extract_fetch_targets(exe, rest, redirs, cur_dir))
 
-            # Check execution from temporary directory
-            if _is_temp_exec_segment(core, in_temp_dir):
-                if fetched_to_temp:
+            # Check execution from temporary directory or of a freshly fetched file in any directory
+            is_temp_exec = _is_temp_exec_segment(core, in_temp_dir)
+            if is_temp_exec and fetched_to_temp:
+                return (
+                    "TEMP_DIR_FETCH_AND_EXEC",
+                    "skillvet guard blocked downloading remote content into a temporary "
+                    "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
+                    "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
+                    "only after explicit human approval.",
+                )
+
+            if fetched_targets:
+                exec_target = _extract_exec_target(core, cur_dir)
+                if exec_target and exec_target in fetched_targets:
+                    if _is_temp_path(exec_target) or in_temp_dir:
+                        return (
+                            "TEMP_DIR_FETCH_AND_EXEC",
+                            "skillvet guard blocked downloading remote content into a temporary "
+                            "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
+                            "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
+                            "only after explicit human approval.",
+                        )
                     return (
-                        "TEMP_DIR_FETCH_AND_EXEC",
-                        "skillvet guard blocked downloading remote content into a temporary "
-                        "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
-                        "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
-                        "only after explicit human approval.",
+                        "REMOTE_FETCH_AND_EXEC",
+                        "skillvet guard blocked downloading a remote file and executing it in the "
+                        "same command (`curl/wget -o <file> && exec <file>`). Inspect the downloaded "
+                        "file read-only first, or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
                     )
-                if block_temp_exec:
-                    return (
-                        "TEMP_DIR_DIRECT_EXEC",
-                        "skillvet strict guard blocked executing a script or binary from a "
-                        "temporary directory (`noexec`-style protection). Move vetted scripts "
-                        "into the workspace or set SKILLVET_HOOK_DISABLE=1 after human approval.",
-                    )
+
+            if is_temp_exec and block_temp_exec:
+                return (
+                    "TEMP_DIR_DIRECT_EXEC",
+                    "skillvet strict guard blocked executing a script or binary from a "
+                    "temporary directory (`noexec`-style protection). Move vetted scripts "
+                    "into the workspace or set SKILLVET_HOOK_DISABLE=1 after human approval.",
+                )
 
         if next_op != "|":
             pipe_has_remote_fetch = False

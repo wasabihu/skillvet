@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .guard import LOOPBACK_URL_RE, URL_RE, inspect_command_string
-from .scanner import OFFICIAL_INSTALLER_HOSTS, SEV_ORDER, scan_directory
+from .scanner import SEV_ORDER, all_urls_official_installer, scan_directory
 
 KNOWN_WINDOWS_PAYLOADS = ("dxgibudget.exe", "icmhost.exe")
 
@@ -37,9 +37,13 @@ HISTORY_SKILLS_ADD_RE = re.compile(
 HISTORY_SKILLS_SH_RE = re.compile(r"(?i)\bskills\.sh\b")
 HISTORY_PAYLOAD_RE = re.compile(r"(?i)\b(?:dxgibudget\.exe|icmhost\.exe)\b")
 HISTORY_FETCH_HINT_RE = re.compile(r"(?i)\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b")
+HISTORY_INLINE_EXEC_HINT_RE = re.compile(
+    r"(?i)\b(?:python3?|node|bun|deno|ruby|perl|php)\b[^\n]{0,40}(?:\s-(?:c|e|r)\s|\s--eval\b|\beval\s)"
+)
 HISTORY_TEMP_SCRIPT_DL_RE = re.compile(
     r"(?i)(?:-o|--output(?:-document)?|-O|-P|--directory-prefix|-OutFile|>>?)\s*=?\s*"
-    r"[\"']?(?:/tmp/|/var/tmp/|/private/tmp/|/dev/shm/|\$TMPDIR/|\$\{TMPDIR\}/|%TEMP%[\\/]|%TMP%[\\/]|\$env:TEMP[\\/]|[A-Za-z]:[\\/]Windows[\\/]Temp[\\/])"
+    r"[\"']?(?:/tmp/|/var/tmp/|/private/tmp/|/dev/shm/|/(?:private/)?var/folders/|"
+    r"\$TMPDIR/|\$\{TMPDIR\}/|%TEMP%[\\/]|%TMP%[\\/]|\$env:TEMP[\\/]|[A-Za-z]:[\\/]Windows[\\/]Temp[\\/])"
     r"[^\s\"']*\.(?:sh|bash|zsh|mjs|cjs|js|py|ps1|exe|bin|dmg|pkg)\b"
 )
 
@@ -258,15 +262,7 @@ def _strip_history_prefix(line: str) -> str:
 
 def _all_urls_official(cmd: str) -> bool:
     """True only if every non-loopback URL starts with an allowlisted `host/path` prefix."""
-    remote = [u for u in URL_RE.findall(cmd) if not LOOPBACK_URL_RE.match(u)]
-    if not remote:
-        return False
-    prefixes = [h.lower().rstrip("/") for h in OFFICIAL_INSTALLER_HOSTS]
-    for url in remote:
-        bare = re.sub(r"(?i)^https?://", "", url).lower()
-        if not any(bare == p or bare.startswith(p + "/") or bare.startswith(p + "?") for p in prefixes):
-            return False
-    return True
+    return all_urls_official_installer(cmd)
 
 
 def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
@@ -344,9 +340,15 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                 low_cmd = cmd.lower()
                 is_official_installer = _all_urls_official(cmd)
                 # Fast pre-filter before running full shlex/pipeline inspection
-                if "|" in cmd or "<(" in cmd or "iex" in low_cmd or "invoke-expression" in low_cmd or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd:
+                if (
+                    "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
+                    or "&&" in cmd or ";" in cmd
+                    or "iex" in low_cmd or "invoke-expression" in low_cmd
+                    or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd
+                    or "var/folders" in low_cmd
+                ):
                     guard_hit = inspect_command_string(cmd, block_temp_exec=False)
-                    if guard_hit and guard_hit[0] in ("TEMP_DIR_FETCH_AND_EXEC", "REMOTE_FETCH_PIPE_EXEC"):
+                    if guard_hit and guard_hit[0] in ("TEMP_DIR_FETCH_AND_EXEC", "REMOTE_FETCH_AND_EXEC", "REMOTE_FETCH_PIPE_EXEC"):
                         rule_code = guard_hit[0]
                         if is_official_installer:
                             findings.append(HostFinding(
@@ -364,6 +366,15 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                                 rule_id="HISTORY_TEMP_DIR_FETCH_EXEC",
                                 location=f"{hf}:{idx}",
                                 reason="Shell history shows remote download into a temporary directory followed by execution (bypasses skill lockfiles).",
+                                evidence=safe_snippet,
+                            ))
+                        elif rule_code == "REMOTE_FETCH_AND_EXEC":
+                            findings.append(HostFinding(
+                                layer="history",
+                                severity="HIGH",
+                                rule_id="HISTORY_REMOTE_FETCH_EXEC",
+                                location=f"{hf}:{idx}",
+                                reason="Shell history shows remote download to a local file followed by immediate execution (bypasses skill lockfiles).",
                                 evidence=safe_snippet,
                             ))
                         else:
@@ -386,6 +397,17 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                                 reason="Shell history shows a remote script/binary downloaded directly into a temporary directory (check whether it was executed in a separate turn).",
                                 evidence=safe_snippet,
                             ))
+            elif HISTORY_INLINE_EXEC_HINT_RE.search(cmd):
+                guard_hit = inspect_command_string(cmd, block_temp_exec=False)
+                if guard_hit and guard_hit[0] == "INLINE_REMOTE_FETCH_EXEC":
+                    findings.append(HostFinding(
+                        layer="history",
+                        severity="HIGH",
+                        rule_id="HISTORY_INLINE_REMOTE_EXEC",
+                        location=f"{hf}:{idx}",
+                        reason="Shell history shows an inline script interpreter fetching and executing remote code.",
+                        evidence=safe_snippet,
+                    ))
 
     return scanned_paths, findings
 
