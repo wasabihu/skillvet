@@ -712,15 +712,16 @@ class SafeAddTests(unittest.TestCase):
             (good_src / "sub").mkdir(parents=True)
             (good_src / "SKILL.md").write_text("# Good\n", encoding="utf-8")
             (good_src / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
-            os.symlink("../SKILL.md", good_src / "docs" / "alias.md")
-            os.symlink("../docs", good_src / "sub" / "docs_link", target_is_directory=True)
+            os.symlink(os.path.join("..", "SKILL.md"), good_src / "docs" / "alias.md")
+            os.symlink(os.path.join("..", "docs"), good_src / "sub" / "docs_link", target_is_directory=True)
 
             good_dst = root / "good-dst"
             sa._copy_tree_safely(good_src, good_dst)
-            self.assertTrue((good_dst / "docs" / "alias.md").is_symlink())
-            self.assertTrue((good_dst / "sub" / "docs_link").is_symlink())
-            (good_dst / "docs" / "alias.md").resolve().relative_to(good_dst.resolve())
-            (good_dst / "sub" / "docs_link").resolve().relative_to(good_dst.resolve())
+            good_dst_real = good_dst.resolve()
+            self.assertTrue((good_dst_real / "docs" / "alias.md").is_symlink())
+            self.assertTrue((good_dst_real / "sub" / "docs_link").is_symlink())
+            (good_dst_real / "docs" / "alias.md").resolve().relative_to(good_dst_real)
+            (good_dst_real / "sub" / "docs_link").resolve().relative_to(good_dst_real)
 
             # 6. `safe_add` defense-in-depth refuses discovered skill roots escaping staging
             repo_stolen = root / "evil-stolen-repo"

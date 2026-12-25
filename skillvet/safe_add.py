@@ -234,6 +234,23 @@ def _sanitize_install_name(raw_name: str) -> str:
     return cleaned
 
 
+def _resolve_anchored_symlink_target(
+    link_path: Path,
+    rel_dir: Path,
+    root_real: Path,
+    raw_link: str,
+) -> Path:
+    """Resolve `link_path` anchored under `root_real` so Windows 8.3 short paths match long paths."""
+    anchored = (root_real / rel_dir / link_path.name) if rel_dir != Path(".") else (root_real / link_path.name)
+    target = anchored.resolve()
+    if os.name == "nt" and "/" in raw_link:
+        try:
+            target.relative_to(root_real)
+        except ValueError:
+            target = (anchored.parent / raw_link.replace("/", os.sep)).resolve()
+    return target
+
+
 def _validate_internal_symlink(
     link_path: Path,
     rel_dir: Path,
@@ -264,7 +281,7 @@ def _validate_internal_symlink(
         )
 
     try:
-        target = link_path.resolve()
+        target = _resolve_anchored_symlink_target(link_path, rel_dir, src_real, raw_link)
         target.relative_to(src_real)
     except (ValueError, OSError, RuntimeError) as exc:
         raise SafeAddError(
@@ -341,7 +358,7 @@ def _copy_tree_safely(
     except OSError as exc:
         raise SafeAddError(f"Failed to prepare destination directory `{dst_root}`: {exc}") from exc
 
-    created_symlinks: list[Path] = []
+    created_symlinks: list[tuple[Path, Path, str]] = []
     for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
         cur = Path(dirpath)
         rel_dir = cur.relative_to(src_root)
@@ -350,7 +367,7 @@ def _copy_tree_safely(
 
         for dname in list(dirnames):
             dp = cur / dname
-            out_dp = dst_root / rel_dir / dname
+            out_dp = dst_real / rel_dir / dname
             if dp.is_symlink():
                 raw_link = _validate_internal_symlink(dp, rel_dir, src_real, "directory")
                 dirnames.remove(dname)
@@ -360,7 +377,7 @@ def _copy_tree_safely(
                 except OSError as exc:
                     raise SafeAddError(f"Failed to create symlink directory `{out_dp}`: {exc}") from exc
                 try:
-                    out_dp.resolve().relative_to(dst_real)
+                    _resolve_anchored_symlink_target(out_dp, rel_dir, dst_real, raw_link).relative_to(dst_real)
                 except (ValueError, OSError, RuntimeError) as exc:
                     try:
                         out_dp.unlink()
@@ -369,7 +386,7 @@ def _copy_tree_safely(
                     raise SafeAddError(
                         f"Refusing symlink directory escaping destination root: {out_dp}"
                     ) from exc
-                created_symlinks.append(out_dp)
+                created_symlinks.append((out_dp, rel_dir, raw_link))
             else:
                 try:
                     out_dp.mkdir(parents=True, exist_ok=True)
@@ -378,7 +395,7 @@ def _copy_tree_safely(
 
         for fname in filenames:
             fp = cur / fname
-            out_fp = dst_root / rel_dir / fname
+            out_fp = dst_real / rel_dir / fname
             try:
                 out_fp.parent.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -390,7 +407,7 @@ def _copy_tree_safely(
                 except OSError as exc:
                     raise SafeAddError(f"Failed to create symlink file `{out_fp}`: {exc}") from exc
                 try:
-                    out_fp.resolve().relative_to(dst_real)
+                    _resolve_anchored_symlink_target(out_fp, rel_dir, dst_real, raw_link).relative_to(dst_real)
                 except (ValueError, OSError, RuntimeError) as exc:
                     try:
                         out_fp.unlink()
@@ -399,7 +416,7 @@ def _copy_tree_safely(
                     raise SafeAddError(
                         f"Refusing symlink file escaping destination root: {out_fp}"
                     ) from exc
-                created_symlinks.append(out_fp)
+                created_symlinks.append((out_fp, rel_dir, raw_link))
             else:
                 try:
                     st = os.lstat(fp)
@@ -413,9 +430,9 @@ def _copy_tree_safely(
                     raise SafeAddError(f"Failed to copy file `{fp}` -> `{out_fp}`: {exc}") from exc
 
     # Final post-copy pass in case chained symlinks depended on later entries
-    for out_link in created_symlinks:
+    for out_link, out_rel_dir, out_raw_link in created_symlinks:
         try:
-            out_link.resolve().relative_to(dst_real)
+            _resolve_anchored_symlink_target(out_link, out_rel_dir, dst_real, out_raw_link).relative_to(dst_real)
         except (ValueError, OSError, RuntimeError) as exc:
             try:
                 out_link.unlink()

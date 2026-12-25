@@ -215,7 +215,7 @@ REMOTE_PIPE_EXEC_RE = re.compile(
     r'\b(?:curl|wget)\b[^\n|]{3,220}\|&?\s*'
     + _PIPE_WRAPPER_PREFIX
     + r'(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:ba?sh|zsh|dash|ksh|ash|sh|perl|ruby|php|python3?(?:\.\d+)?|node|pwsh|powershell(?:\.exe)?)\b|'
-    r'(?:(?:/[A-Za-z0-9._+-]+){1,16}/|\b)(?:ba?sh|zsh|sh|dash|eval)\s+(?:-[a-z]*c\s+)?["\']?(?:\$\(|`)\s*(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:curl|wget)\b[^\n]{3,220}|'
+    r'(?:(?<![^\s;&|(\'"`])(?:/[A-Za-z0-9._+-]+){1,16}/|\b)(?:ba?sh|zsh|sh|dash|eval)\s+(?:-[a-z]*c\s+)?["\']?(?:\$\(|`)\s*(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:curl|wget)\b[^\n]{3,220}|'
     r'(?:(?:(?:^|[;&|(\s`"\'])(?:(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:sudo|env)\s+)?'
     + _ABS_BIN_PREFIX
     + r'(?:ba?sh|zsh|sh|dash|ksh|ash|fish|source)\b(?:\s+-[A-Za-z0-9-]+)*)|(?:(?:^|[;&|(])\s*\.))'
@@ -5016,12 +5016,29 @@ def _symlink_escapes_boundary(link_path: Path, root_real: Path) -> tuple[bool, b
     real_rel = (parent_rel / link_path.name).as_posix() if parent_rel != Path('.') else link_path.name
     if _relative_symlink_escapes_lexically(link_path, real_rel):
         return True, False
+    anchored = (root_real / parent_rel / link_path.name) if parent_rel != Path('.') else (root_real / link_path.name)
     try:
-        resolved = link_path.resolve()
+        resolved = anchored.resolve()
         resolved.relative_to(root_real)
     except RuntimeError:
         return False, True
-    except (ValueError, OSError):
+    except ValueError:
+        if os.name == 'nt':
+            try:
+                raw_target = os.readlink(link_path)
+            except OSError:
+                return True, False
+            if '/' in raw_target and not os.path.isabs(raw_target) and not raw_target.startswith(('/', '\\')):
+                try:
+                    alt = (anchored.parent / raw_target.replace('/', os.sep)).resolve()
+                    alt.relative_to(root_real)
+                    return False, False
+                except RuntimeError:
+                    return False, True
+                except (ValueError, OSError):
+                    return True, False
+        return True, False
+    except OSError:
         return True, False
     return False, False
 

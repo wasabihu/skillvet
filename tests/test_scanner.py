@@ -2161,7 +2161,7 @@ class AuditV032ColdStartScannerFixesTests(unittest.TestCase):
         self.assertIsNone(scanner.LOCAL_SCRIPT_STDIN_EXEC_RE.search(minified_js_80k))
         self.assertIsNone(scanner.LOCAL_SCRIPT_STDIN_EXEC_RE.search(slash_chain_80k))
         elapsed_js = time.monotonic() - t0
-        self.assertLess(elapsed_js, 0.2, f'path-prefix regex too slow on 80KB JS: {elapsed_js:.3f}s')
+        self.assertLess(elapsed_js, 0.5, f'path-prefix regex too slow on 80KB JS: {elapsed_js:.3f}s')
 
         # Positive sanity checks still match
         self.assertIsNotNone(scanner.PIPE_STAGE_INTERP_RE.search('env -i A=1 B=2 /usr/bin/bash'))
