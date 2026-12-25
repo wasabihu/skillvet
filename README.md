@@ -75,7 +75,7 @@ skillvet audit-host --format markdown
 Stops agents from silently running:
 - `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec skills add` (including wrapped `bash -c "..."`)
 - Direct fetches from `*.surge.sh`
-- Remote pipe-to-shell/interpreter commands (`curl ... | sh`, `curl ... | base64 -d | bash`, `bash <(curl ...)`, `iex (irm ...)`)
+- Remote pipe-to-shell/interpreter commands (`curl ... | sh`, `curl ... | base64 -d | bash`, `bash <(curl ...)`, `bash -c "$(curl ...)"`, `eval "$(curl ...)"`, `iex (irm ...)`, `curl.exe ... | iex`)
 - Download-to-temp-dir-then-execute chains (`curl -o /tmp/a.sh && sh /tmp/a.sh`, `cd /tmp && curl -LO ... && ./a.sh`)
 
 Safe developer workflows remain unblocked (`npx skills list`, `npx skills check`, `curl api | jq`, `curl api | python3 -c ...`, `curl -o /tmp/data.json && cat /tmp/data.json`, loopback URLs, `echo`, `rg`, `git commit`).

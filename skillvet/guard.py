@@ -69,7 +69,13 @@ DLX_RUNNERS = frozenset({"npx", "bunx", "pnpx"})
 SUBSHELL_BINS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "pwsh", "powershell", "powershell.exe"})
 SHELL_PIPE_SINKS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "pwsh", "powershell", "powershell.exe", "iex", "invoke-expression"})
 RUNTIME_PIPE_SINKS = frozenset({"python", "python3", "node", "deno", "bun", "perl", "ruby", "php"})
-SCRIPT_EXECUTORS = SHELL_PIPE_SINKS | RUNTIME_PIPE_SINKS | frozenset({"source", ".", "exec"})
+SCRIPT_EXECUTORS = SHELL_PIPE_SINKS | RUNTIME_PIPE_SINKS | frozenset({"source", ".", "exec", "eval"})
+# `$(curl ...)` / `` `wget ...` `` command substitution feeding an executor (e.g. `bash -c "$(curl ...)"`)
+FETCH_SUBST_RE = re.compile(
+    r"(?:\$\(|`)\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:sudo\s+|command\s+|env\s+)*"
+    r"(?:\S*[\\/])?(?:curl|wget|fetch|irm|iwr|invoke-webrequest|invoke-restmethod)(?:\.exe)?\b",
+    re.IGNORECASE,
+)
 FETCH_BINS = frozenset({"curl", "wget", "iwr", "irm", "invoke-webrequest", "invoke-restmethod", "fetch"})
 RUNTIME_INLINE_FLAGS = frozenset({"-c", "-e", "--eval", "-p", "--print", "-m", "-n"})
 MAX_UNWRAP_DEPTH = 3
@@ -80,6 +86,20 @@ def is_hook_disabled() -> bool:
     return val in ("1", "true", "yes", "on")
 
 
+def _exe_name(tok: str) -> str:
+    """Normalize a command token to a bare lowercase name (`/usr/bin/curl.exe` -> `curl`)."""
+    base = re.split(r"[\\/]", tok)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def _is_remote_fetch_subst(text: str) -> bool:
+    """True if text contains `$(curl|wget ...)` substitution targeting a non-loopback URL."""
+    if not FETCH_SUBST_RE.search(text):
+        return False
+    urls = URL_RE.findall(text)
+    return not urls or any(not LOOPBACK_URL_RE.match(u) for u in urls)
+
+
 def is_strict_temp_exec_enabled() -> bool:
     val = os.environ.get("SKILLVET_BLOCK_TEMP_EXEC", "").strip().lower()
     return val in ("1", "true", "yes", "on")
@@ -88,6 +108,8 @@ def is_strict_temp_exec_enabled() -> bool:
 def _normalize_win_temp_paths(cmd: str) -> str:
     """Convert Windows temp/relative backslashes to forward slashes before POSIX shlex."""
     out = WIN_PATH_BSLASH_RE.sub(lambda m: m.group(0).replace("\\", "/"), cmd)
+    # Drive-absolute paths at token start (`C:\Windows\System32\curl.exe`) lose backslashes in POSIX shlex
+    out = re.sub(r"(?:(?<=^)|(?<=[\s;&|(]))[A-Za-z]:\\[^\s;&|\"'()]*", lambda m: m.group(0).replace("\\", "/"), out)
     if out.startswith(".\\"):
         out = "./" + out[2:]
     return out
@@ -278,7 +300,7 @@ def _is_temp_exec_segment(core: list[str], in_temp_dir: bool) -> bool:
     if not core:
         return False
     cmd0 = core[0]
-    exe = os.path.basename(cmd0).lower()
+    exe = _exe_name(cmd0)
     rest = core[1:]
 
     # Direct invocation: `/tmp/drop.sh`, `$TMPDIR/run`, `%TEMP%\payload.exe`
@@ -308,7 +330,8 @@ def _is_temp_exec_segment(core: list[str], in_temp_dir: bool) -> bool:
                 continue
             if _is_temp_path(tok):
                 return True
-            if in_temp_dir and tok not in ("-",):
+            # Inside a temp CWD only relative paths resolve into the temp dir
+            if in_temp_dir and tok != "-" and not re.match(r"^(?:[/~$%]|[A-Za-z]:[\\/])", tok):
                 return True
             break
 
@@ -322,7 +345,7 @@ def _strip_leading_wrappers(seg: list[str]) -> list[str]:
         if ENV_ASSIGN_RE.match(tok):
             i += 1
             continue
-        base = os.path.basename(tok).lower()
+        base = _exe_name(tok)
         if base in ("env", "command", "nohup", "sudo", "nice"):
             i += 1
             while i < len(seg) and seg[i].startswith("-"):
@@ -377,8 +400,17 @@ def check_segment(
     if not core:
         return None
 
-    exe = os.path.basename(core[0]).lower()
+    exe = _exe_name(core[0])
     rest = core[1:]
+
+    # Block `bash -c "$(curl ...)"`, `eval "$(wget -qO- ...)"`, `python3 -c "$(curl ...)"`
+    if exe in SCRIPT_EXECUTORS and rest and _is_remote_fetch_subst(" ".join(rest)):
+        return (
+            "REMOTE_FETCH_PIPE_EXEC",
+            "skillvet guard blocked executing remotely fetched code via command substitution "
+            "(`bash -c \"$(curl ...)\"` / `eval \"$(curl ...)\"`). Download and inspect the script "
+            "read-only first, or set SKILLVET_HOOK_DISABLE=1 only after explicit human approval.",
+        )
 
     # Unwrap `sh -c "..."`, `bash -lc "..."`, `pwsh -Command "..."`
     if exe in SUBSHELL_BINS and rest:
@@ -491,7 +523,7 @@ def _inspect_command_depth(
             if hit:
                 return hit
 
-            exe = os.path.basename(core[0]).lower()
+            exe = _exe_name(core[0])
             rest = core[1:]
 
             # Track working directory moving into / out of temporary directories

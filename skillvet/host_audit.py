@@ -256,6 +256,19 @@ def _strip_history_prefix(line: str) -> str:
     return line
 
 
+def _all_urls_official(cmd: str) -> bool:
+    """True only if every non-loopback URL starts with an allowlisted `host/path` prefix."""
+    remote = [u for u in URL_RE.findall(cmd) if not LOOPBACK_URL_RE.match(u)]
+    if not remote:
+        return False
+    prefixes = [h.lower().rstrip("/") for h in OFFICIAL_INSTALLER_HOSTS]
+    for url in remote:
+        bare = re.sub(r"(?i)^https?://", "", url).lower()
+        if not any(bare == p or bare.startswith(p + "/") or bare.startswith(p + "?") for p in prefixes):
+            return False
+    return True
+
+
 def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
     files = _discover_history_files(home)
     findings: list[HostFinding] = []
@@ -329,7 +342,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                 ))
             elif HISTORY_FETCH_HINT_RE.search(cmd):
                 low_cmd = cmd.lower()
-                is_official_installer = any(host.lower() in low_cmd for host in OFFICIAL_INSTALLER_HOSTS)
+                is_official_installer = _all_urls_official(cmd)
                 # Fast pre-filter before running full shlex/pipeline inspection
                 if "|" in cmd or "<(" in cmd or "iex" in low_cmd or "invoke-expression" in low_cmd or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd:
                     guard_hit = inspect_command_string(cmd, block_temp_exec=False)

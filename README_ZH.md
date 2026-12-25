@@ -65,7 +65,7 @@ skillvet audit-host --format markdown
 
 在命令行执行前物理拦截：
 - `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec/skills add`（含 `bash -c` 包壳）与 `*.surge.sh` 拉取；
-- 远程下载直连管道执行（`curl ... | sh`、`curl ... | base64 -d | bash`、`bash <(curl ...)`、`iex (irm ...)`）；
+- 远程下载直连管道执行（`curl ... | sh`、`curl ... | base64 -d | bash`、`bash <(curl ...)`、`bash -c "$(curl ...)"`、`eval "$(curl ...)"`、`iex (irm ...)`、`curl.exe ... | iex`）；
 - 下载到临时目录（`/tmp`、`/var/tmp`、`$TMPDIR`、`%TEMP%` 等）后立即执行（如 `curl -o /tmp/a.sh && sh /tmp/a.sh`、`cd /tmp && curl -LO ... && ./a.sh`）。
 
 同时精准放行日常开发命令（`npx skills list/check`、`curl api | jq`、`curl api | python3 -c ...`、`curl -o /tmp/a.json && cat /tmp/a.json`、本地回环地址、`echo`、`rg`、`git commit`）。在 macOS / Windows 不方便给 `/tmp` 挂 `noexec` 时，还支持 `--strict-temp-exec`（或 `SKILLVET_BLOCK_TEMP_EXEC=1`）跨轮次卡死临时目录中一切脚本与二进制执行。
