@@ -180,7 +180,8 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
 
 def _cmd_hook(args: argparse.Namespace) -> int:
     if args.hook_action == "run":
-        return run_hook_stdin(requested_agent=args.agent)
+        block_temp = True if args.block_temp_exec else None
+        return run_hook_stdin(requested_agent=args.agent, block_temp_exec=block_temp)
 
     if args.hook_action == "status":
         st = hook_status(
@@ -196,12 +197,14 @@ def _cmd_hook(args: argparse.Namespace) -> int:
                 settings_path=Path(args.settings) if args.settings else None,
                 dry_run=args.dry_run,
                 use_python_module=args.python_module,
+                strict_temp_exec=args.strict_temp_exec,
             )
         else:
             out = install_antigravity_hook(
                 plugin_dir=Path(args.plugin_dir) if args.plugin_dir else None,
                 dry_run=args.dry_run,
                 use_python_module=args.python_module,
+                strict_temp_exec=args.strict_temp_exec,
             )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
@@ -288,6 +291,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_hrun = h_sub.add_parser("run", help="Read PreToolUse JSON on stdin and emit allow/deny JSON on stdout")
     p_hrun.add_argument("--agent", default="auto", choices=["auto", "claude", "antigravity"])
+    p_hrun.add_argument(
+        "--block-temp-exec",
+        action="store_true",
+        help="Strict noexec-style mode: also block executing any script/binary directly out of /tmp, $TMPDIR, or %%TEMP%%",
+    )
     p_hrun.set_defaults(func=_cmd_hook)
 
     p_hinst = h_sub.add_parser("install", help="Install PreToolUse guard hook (with automatic .bak backup)")
@@ -295,6 +303,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hinst.add_argument("--settings", help="Custom Claude Code settings.json path")
     p_hinst.add_argument("--plugin-dir", help="Custom Antigravity plugin directory path")
     p_hinst.add_argument("--python-module", action="store_true", help="Invoke via `python3 -m skillvet` instead of `skillvet` binary")
+    p_hinst.add_argument(
+        "--strict-temp-exec",
+        action="store_true",
+        help="Enable strict noexec-style blocking for all temporary-directory script/binary executions",
+    )
     p_hinst.add_argument("--dry-run", action="store_true", help="Show planned changes without modifying disk")
     p_hinst.set_defaults(func=_cmd_hook)
 

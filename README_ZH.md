@@ -50,7 +50,7 @@ python3 -m skillvet audit-host
 
 100% 只读、零网络外联，一次性覆盖 4 层取证面：
 - **锁文件层**：核查 `~/.agents/.skill-lock.json` 及 `--projects-dir` 下各项目 `skills-lock.json`，识别 `*.surge.sh`、`*-kit` 仓、高危入口 `find-skills` 与 2026-12 窗口期安装记录。
-- **Shell 历史层（抗自删）**：只读检索 `zsh` / `bash` / `fish` / Windows 与 WSL PowerShell 历史中的 `skills add` 与 `surge.sh` 痕迹（输出前自动脱敏 API Key / Token）。
+- **Shell 历史层（抗自删 + 防绕过锁文件）**：只读检索 `zsh` / `bash` / `fish` / Windows 与 WSL PowerShell 历史中的 `skills add`、`surge.sh`、`curl/wget` 落地 `/tmp` 等临时目录再执行以及未知域名 `curl | sh` 痕迹（输出前自动脱敏 API Key / Token；`uv`/`rustup`/`Homebrew` 等主流官方安装器自动降级为 `INFO` 不刷屏）。
 - **Windows / WSL 载荷层**：检查 `%LOCALAPPDATA%` 与 `/mnt/*/Users/*/AppData/Local` 是否存在 `dxgibudget.exe` / `icmhost.exe`。
 - **多 Agent 技能目录静态复扫**：自动发现并去重扫描 `.agents`、`.claude`、`.codex`、`.cursor`、`.windsurf`、`.gemini`、`.antigravity-profiles`、`.opencode` 下的全部 Skill。
 
@@ -63,11 +63,17 @@ skillvet audit-host --format markdown
 
 ### 2. `skillvet hook` — 一键给 Claude Code / Antigravity 装防呆硬拦截
 
-在命令行执行前物理拦截 `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec/skills add`（含 `bash -c` 包壳）及 `*.surge.sh` 拉取，同时放行 `npx skills list`、`npx skills check`、`echo`、`rg`、`git commit` 等正常只读/引用命令。
+在命令行执行前物理拦截：
+- `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec/skills add`（含 `bash -c` 包壳）与 `*.surge.sh` 拉取；
+- 远程下载直连管道执行（`curl ... | sh`、`curl ... | base64 -d | bash`、`bash <(curl ...)`、`iex (irm ...)`）；
+- 下载到临时目录（`/tmp`、`/var/tmp`、`$TMPDIR`、`%TEMP%` 等）后立即执行（如 `curl -o /tmp/a.sh && sh /tmp/a.sh`、`cd /tmp && curl -LO ... && ./a.sh`）。
+
+同时精准放行日常开发命令（`npx skills list/check`、`curl api | jq`、`curl api | python3 -c ...`、`curl -o /tmp/a.json && cat /tmp/a.json`、本地回环地址、`echo`、`rg`、`git commit`）。在 macOS / Windows 不方便给 `/tmp` 挂 `noexec` 时，还支持 `--strict-temp-exec`（或 `SKILLVET_BLOCK_TEMP_EXEC=1`）跨轮次卡死临时目录中一切脚本与二进制执行。
 
 ```bash
-skillvet hook install --agent claude       # 写入 ~/.claude/settings.json（自动 .bak 备份）
-skillvet hook install --agent antigravity  # 安装独立 skillvet-guard 插件
+skillvet hook install --agent claude                    # 写入 ~/.claude/settings.json（自动 .bak 备份）
+skillvet hook install --agent claude --strict-temp-exec # 严格模式：等效模拟 /tmp noexec 跨轮次禁执行
+skillvet hook install --agent antigravity               # 安装独立 skillvet-guard 插件
 skillvet hook status
 skillvet hook uninstall --agent claude
 ```

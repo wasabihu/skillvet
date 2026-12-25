@@ -22,7 +22,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .scanner import SEV_ORDER, scan_directory
+from .guard import LOOPBACK_URL_RE, URL_RE, inspect_command_string
+from .scanner import OFFICIAL_INSTALLER_HOSTS, SEV_ORDER, scan_directory
 
 KNOWN_WINDOWS_PAYLOADS = ("dxgibudget.exe", "icmhost.exe")
 
@@ -35,6 +36,12 @@ HISTORY_SKILLS_ADD_RE = re.compile(
 )
 HISTORY_SKILLS_SH_RE = re.compile(r"(?i)\bskills\.sh\b")
 HISTORY_PAYLOAD_RE = re.compile(r"(?i)\b(?:dxgibudget\.exe|icmhost\.exe)\b")
+HISTORY_FETCH_HINT_RE = re.compile(r"(?i)\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b")
+HISTORY_TEMP_SCRIPT_DL_RE = re.compile(
+    r"(?i)(?:-o|--output(?:-document)?|-O|-P|--directory-prefix|-OutFile|>>?)\s*=?\s*"
+    r"[\"']?(?:/tmp/|/var/tmp/|/private/tmp/|/dev/shm/|\$TMPDIR/|\$\{TMPDIR\}/|%TEMP%[\\/]|%TMP%[\\/]|\$env:TEMP[\\/]|[A-Za-z]:[\\/]Windows[\\/]Temp[\\/])"
+    r"[^\s\"']*\.(?:sh|bash|zsh|mjs|cjs|js|py|ps1|exe|bin|dmg|pkg)\b"
+)
 
 # Scrub secrets before ever echoing a shell history line.
 SECRET_SCRUB_PATTERNS = (
@@ -320,6 +327,52 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     reason="Direct download/fetch from skills.sh recorded in shell history.",
                     evidence=safe_snippet,
                 ))
+            elif HISTORY_FETCH_HINT_RE.search(cmd):
+                low_cmd = cmd.lower()
+                is_official_installer = any(host.lower() in low_cmd for host in OFFICIAL_INSTALLER_HOSTS)
+                # Fast pre-filter before running full shlex/pipeline inspection
+                if "|" in cmd or "<(" in cmd or "iex" in low_cmd or "invoke-expression" in low_cmd or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd:
+                    guard_hit = inspect_command_string(cmd, block_temp_exec=False)
+                    if guard_hit and guard_hit[0] in ("TEMP_DIR_FETCH_AND_EXEC", "REMOTE_FETCH_PIPE_EXEC"):
+                        rule_code = guard_hit[0]
+                        if is_official_installer:
+                            findings.append(HostFinding(
+                                layer="history",
+                                severity="INFO",
+                                rule_id="HISTORY_KNOWN_INSTALLER_PIPE",
+                                location=f"{hf}:{idx}",
+                                reason="Shell history shows an official upstream installer invocation (downgraded to INFO).",
+                                evidence=safe_snippet,
+                            ))
+                        elif rule_code == "TEMP_DIR_FETCH_AND_EXEC":
+                            findings.append(HostFinding(
+                                layer="history",
+                                severity="HIGH",
+                                rule_id="HISTORY_TEMP_DIR_FETCH_EXEC",
+                                location=f"{hf}:{idx}",
+                                reason="Shell history shows remote download into a temporary directory followed by execution (bypasses skill lockfiles).",
+                                evidence=safe_snippet,
+                            ))
+                        else:
+                            findings.append(HostFinding(
+                                layer="history",
+                                severity="HIGH",
+                                rule_id="HISTORY_REMOTE_PIPE_EXEC",
+                                location=f"{hf}:{idx}",
+                                reason="Shell history shows remote download piped directly into a script interpreter (bypasses skill lockfiles).",
+                                evidence=safe_snippet,
+                            ))
+                    elif HISTORY_TEMP_SCRIPT_DL_RE.search(cmd):
+                        urls = URL_RE.findall(cmd)
+                        if (not urls or any(not LOOPBACK_URL_RE.match(u) for u in urls)) and not is_official_installer:
+                            findings.append(HostFinding(
+                                layer="history",
+                                severity="MEDIUM",
+                                rule_id="HISTORY_TEMP_SCRIPT_DOWNLOAD",
+                                location=f"{hf}:{idx}",
+                                reason="Shell history shows a remote script/binary downloaded directly into a temporary directory (check whether it was executed in a separate turn).",
+                                evidence=safe_snippet,
+                            ))
 
     return scanned_paths, findings
 

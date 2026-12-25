@@ -52,7 +52,7 @@ python3 -m skillvet --help
 
 100% read-only, zero network calls. Automatically audits:
 - **Lockfiles**: `~/.agents/.skill-lock.json` and optional project `skills-lock.json` (`--projects-dir ~/Projects`) for `*.surge.sh` sources, `*-kit` repos, active `find-skills`, and Dec 2026 installs.
-- **Shell histories**: `~/.zsh_history`, `~/.bash_history`, `fish_history`, and Windows/WSL PowerShell `ConsoleHost_history.txt` (with automatic API key/token redaction!) to catch `skills add` commands whose payloads already self-deleted.
+- **Shell histories**: `~/.zsh_history`, `~/.bash_history`, `fish_history`, and Windows/WSL PowerShell `ConsoleHost_history.txt` (with automatic API key/token redaction!) to catch `skills add`, `curl`/`wget` download-to-`/tmp`-and-execute chains, and unknown remote `curl | sh` invocations that bypass lockfiles or already self-deleted (official installers like `uv`/`rustup`/`Homebrew` are downgraded to `INFO`).
 - **Windows / WSL payload artifacts**: read-only check for `dxgibudget.exe` and `icmhost.exe` in `%LOCALAPPDATA%` and mounted `/mnt/*/Users/*/AppData/Local`.
 - **All installed agent skill folders**: deduplicated static scan across `.agents`, `.claude`, `.codex`, `.cursor`, `.windsurf`, `.gemini`, `.antigravity-profiles`, and `.opencode`.
 
@@ -70,13 +70,24 @@ skillvet audit-host --fast
 skillvet audit-host --format markdown
 ```
 
-### 2. `skillvet hook` — Hard-block unattended `npx skills add` in Claude Code & Antigravity
+### 2. `skillvet hook` — Hard-block unattended `skills add` & `/tmp` fetch-and-exec in Claude Code & Antigravity
 
-Stops agents from silently running `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec skills add` (including wrapped `bash -c "..."`) or fetching `*.surge.sh` payloads, while allowing read-only commands (`npx skills list`, `npx skills check`, `echo`, `rg`, `git commit`).
+Stops agents from silently running:
+- `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec skills add` (including wrapped `bash -c "..."`)
+- Direct fetches from `*.surge.sh`
+- Remote pipe-to-shell/interpreter commands (`curl ... | sh`, `curl ... | base64 -d | bash`, `bash <(curl ...)`, `iex (irm ...)`)
+- Download-to-temp-dir-then-execute chains (`curl -o /tmp/a.sh && sh /tmp/a.sh`, `cd /tmp && curl -LO ... && ./a.sh`)
+
+Safe developer workflows remain unblocked (`npx skills list`, `npx skills check`, `curl api | jq`, `curl api | python3 -c ...`, `curl -o /tmp/data.json && cat /tmp/data.json`, loopback URLs, `echo`, `rg`, `git commit`).
+
+Need macOS/Windows `noexec`-style isolation across separate turns (blocking **any** script/binary execution from `/tmp`, `$TMPDIR`, or `%TEMP%`)? Pass `--strict-temp-exec` on install (or set `SKILLVET_BLOCK_TEMP_EXEC=1`).
 
 ```bash
 # Install PreToolUse guard for Claude Code (~/.claude/settings.json, creates .bak backup)
 skillvet hook install --agent claude
+
+# Strict mode: also emulate /tmp noexec across turns
+skillvet hook install --agent claude --strict-temp-exec
 
 # Install standalone PreToolUse plugin for Antigravity
 skillvet hook install --agent antigravity
