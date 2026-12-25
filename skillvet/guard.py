@@ -3288,7 +3288,12 @@ def uninstall_antigravity_hook(plugin_dir: Path | None = None, *, dry_run: bool 
     if not target_dir.exists() and not target_dir.is_symlink():
         return {"agent": "antigravity", "action": "not_installed", "path": str(target_dir)}
     if not dry_run:
-        if target_dir.is_symlink() or not target_dir.is_dir():
+        if target_dir.is_symlink():
+            if os.name == "nt" and target_dir.is_dir():
+                os.rmdir(target_dir)
+            else:
+                target_dir.unlink()
+        elif not target_dir.is_dir():
             target_dir.unlink()
         else:
             shutil.rmtree(target_dir)

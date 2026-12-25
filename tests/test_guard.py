@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -533,11 +534,13 @@ class GuardInstallerTests(unittest.TestCase):
         # G-P1-1: resolved binary path must be absolute (never bare `skillvet`)
         with mock.patch("shutil.which", return_value="/opt/homebrew/bin/skillvet"):
             cmd = guard._resolve_hook_command("claude", use_python_module=False, strict_temp_exec=True)
-            self.assertTrue(cmd.startswith("/opt/homebrew/bin/skillvet hook run --agent claude --block-temp-exec"))
+            exp1 = shlex.quote(os.path.abspath("/opt/homebrew/bin/skillvet"))
+            self.assertTrue(cmd.startswith(f"{exp1} hook run --agent claude --block-temp-exec"), cmd)
 
         with mock.patch("shutil.which", return_value="/Users/me/my tools/skillvet"):
             cmd_q = guard._resolve_hook_command("antigravity", use_python_module=False)
-            self.assertTrue(cmd_q.startswith("'/Users/me/my tools/skillvet' hook run --agent antigravity"))
+            exp2 = shlex.quote(os.path.abspath("/Users/me/my tools/skillvet"))
+            self.assertTrue(cmd_q.startswith(f"{exp2} hook run --agent antigravity"), cmd_q)
 
         # G-P1-4: shared Bash matcher preserves sibling hooks & unrelated hooks mentioning `skillvet`
         with tempfile.TemporaryDirectory() as td:
@@ -560,7 +563,8 @@ class GuardInstallerTests(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
-            os.chmod(real_settings, 0o600)
+            if os.name == "posix":
+                os.chmod(real_settings, 0o600)
 
             link_dir = Path(td) / ".claude"
             link_dir.mkdir()
@@ -575,7 +579,8 @@ class GuardInstallerTests(unittest.TestCase):
             res_in = guard.install_claude_hook(settings_link, use_python_module=True)
             self.assertEqual(res_in["action"], "installed")
             self.assertTrue(settings_link.is_symlink())
-            self.assertEqual(stat.S_IMODE(os.stat(real_settings).st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(real_settings).st_mode), 0o600)
             d1 = json.loads(real_settings.read_text(encoding="utf-8"))
             self.assertEqual(len(d1["hooks"]["PreToolUse"]), 1)
             bash_hooks = d1["hooks"]["PreToolUse"][0]["hooks"]
@@ -596,7 +601,8 @@ class GuardInstallerTests(unittest.TestCase):
             res_un = guard.uninstall_claude_hook(settings_link)
             self.assertEqual(res_un["action"], "uninstalled")
             self.assertTrue(settings_link.is_symlink())
-            self.assertEqual(stat.S_IMODE(os.stat(real_settings).st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(real_settings).st_mode), 0o600)
             d3 = json.loads(real_settings.read_text(encoding="utf-8"))
             self.assertEqual(len(d3["hooks"]["PreToolUse"]), 1)
             self.assertEqual(
@@ -616,7 +622,7 @@ class GuardInstallerTests(unittest.TestCase):
             real_plugin.mkdir()
             (real_plugin / "keep.txt").write_text("precious", encoding="utf-8")
             plugin_link = Path(td) / "skillvet-guard"
-            os.symlink(real_plugin, plugin_link)
+            os.symlink(real_plugin, plugin_link, target_is_directory=True)
             res_ag = guard.uninstall_antigravity_hook(plugin_link)
             self.assertEqual(res_ag["action"], "uninstalled")
             self.assertFalse(plugin_link.is_symlink())

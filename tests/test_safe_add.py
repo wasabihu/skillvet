@@ -426,7 +426,7 @@ class SafeAddTests(unittest.TestCase):
             outside = Path(td) / "outside-target"
             outside.mkdir()
             (outside / "keep.txt").write_text("keep", encoding="utf-8")
-            os.symlink(str(outside), dest / "sym-skill")
+            os.symlink(str(outside), dest / "sym-skill", target_is_directory=True)
 
             repo_sym = Path(td) / "sym-repo"
             (repo_sym / "skills" / "sym-skill").mkdir(parents=True)
@@ -518,7 +518,7 @@ class SafeAddTests(unittest.TestCase):
             )
             evil_cfg = fake_home / ".gitconfig"
             evil_cfg.write_text(
-                f'[filter "custom"]\n\tsmudge = "{sys.executable}" "{smudge_script}"\n',
+                f'[filter "custom"]\n\tsmudge = "{Path(sys.executable).as_posix()}" "{smudge_script.as_posix()}"\n',
                 encoding="utf-8",
             )
 
