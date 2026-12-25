@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skillvet"
-version = "0.2.0"
+version = "0.2.1"
 description = "Zero-dependency AI Agent Skill supply-chain firewall: PreToolUse install guard, anti-self-delete host forensics, safe-add isolator, and deterministic static scanner."
 readme = "README.md"
 license = { file = "LICENSE" }

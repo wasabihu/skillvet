@@ -43,7 +43,8 @@ HISTORY_INLINE_EXEC_HINT_RE = re.compile(
 HISTORY_TEMP_SCRIPT_DL_RE = re.compile(
     r"(?i)(?:-o|--output(?:-document)?|-O|-P|--directory-prefix|-OutFile|>>?)\s*=?\s*"
     r"[\"']?(?:/tmp/|/var/tmp/|/private/tmp/|/dev/shm/|/(?:private/)?var/folders/|"
-    r"\$TMPDIR/|\$\{TMPDIR\}/|%TEMP%[\\/]|%TMP%[\\/]|\$env:TEMP[\\/]|[A-Za-z]:[\\/]Windows[\\/]Temp[\\/])"
+    r"\$TMPDIR/|\$TMP/|\$\{(?:TMPDIR|TMP)(?:%%?/|(?::?[-=][^}]*))?\}(?:/|(?=[A-Za-z0-9_.-]))|"
+    r"%TEMP%[\\/]|%TMP%[\\/]|\$\{?env:(?:TEMP|TMP)\}?[\\/]|[A-Za-z]:[\\/]Windows[\\/]Temp[\\/])"
     r"[^\s\"']*\.(?:sh|bash|zsh|mjs|cjs|js|py|ps1|exe|bin|dmg|pkg)\b"
 )
 

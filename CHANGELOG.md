@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 (2026-12-25)
+
+Patch hardening macOS `$TMPDIR` and POSIX braced parameter-expansion handling (thanks to community feedback):
+
+- **Braced `${TMPDIR}` / `${TMP}` parameter-expansion & no-slash coverage (`guard.py`, `host_audit.py`)**:
+  - Recognizes macOS-style no-slash concatenation (`"${TMPDIR}a.sh"`, where macOS `$TMPDIR` already ends in `/`) and POSIX parameter-expansion forms (`${TMPDIR%/}`, `${TMPDIR%%/}`, `${TMPDIR:-/tmp}`, `${TMPDIR-/tmp}`, `${TMPDIR:=/tmp}`, plus `${TMP...}` and PowerShell `${env:TEMP}`/`${env:TMP}`) across `TEMP_DIR_FETCH_AND_EXEC`, strict `--block-temp-exec` (`TEMP_DIR_DIRECT_EXEC`), and shell-history forensics (`HISTORY_TEMP_SCRIPT_DOWNLOAD`).
+  - Preserves zero false positives for unrelated variables sharing a prefix (`${TMPDIR_CUSTOM}/...`, `${TMP_WORKSPACE}/...`, `${TMPDIR:+/opt/...}`).
+
 ## 0.2.0 (2026-12-25)
 
 Major hardening release closing static-scanner blind spots, clean-code exfiltration gaps, and runtime hook bypasses identified via first-principles red-teaming:

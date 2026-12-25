@@ -49,8 +49,8 @@ LOOPBACK_URL_RE = re.compile(
 TEMP_DIR_EXACT_RE = re.compile(
     r"^(?:/tmp|/var/tmp|/private/tmp|/dev/shm|"
     r"/(?:private/)?var/folders/[A-Za-z0-9_+-]+/[A-Za-z0-9_+-]+(?:/T)?|"
-    r"\$TMPDIR|\$\{TMPDIR\}|\$TMP|\$\{TMP\}|"
-    r"%TEMP%|%TMP%|\$env:TEMP|\$env:TMP|"
+    r"\$TMPDIR|\$TMP|\$\{(?:TMPDIR|TMP)(?:%%?/|(?::?[-=][^}]*))?\}|"
+    r"%TEMP%|%TMP%|\$\{?env:(?:TEMP|TMP)\}?|"
     r"[A-Za-z]:[\\/]Windows[\\/]Temp|"
     r"[A-Za-z]:[\\/]Users[\\/][^\\/]+[\\/]AppData[\\/]Local[\\/]Temp)[\\/]?$",
     re.IGNORECASE,
@@ -58,14 +58,14 @@ TEMP_DIR_EXACT_RE = re.compile(
 TEMP_DIR_PATH_RE = re.compile(
     r"^(?:/tmp/|/var/tmp/|/private/tmp/|/dev/shm/|"
     r"/(?:private/)?var/folders/|"
-    r"\$TMPDIR/|\$\{TMPDIR\}/|\$TMP/|\$\{TMP\}/|"
-    r"%TEMP%[\\/]|%TMP%[\\/]|\$env:TEMP[\\/]|\$env:TMP[\\/]|"
+    r"\$TMPDIR/|\$TMP/|\$\{(?:TMPDIR|TMP)(?:%%?/|(?::?[-=][^}]*))?\}(?:/|[^\s/]+)|"
+    r"%TEMP%[\\/]|%TMP%[\\/]|\$\{?env:(?:TEMP|TMP)\}?[\\/]|"
     r"[A-Za-z]:[\\/]Windows[\\/]Temp[\\/]|"
     r"[A-Za-z]:[\\/]Users[\\/][^\\/]+[\\/]AppData[\\/]Local[\\/]Temp[\\/])",
     re.IGNORECASE,
 )
 WIN_PATH_BSLASH_RE = re.compile(
-    r"(?i)(?:%TEMP%|%TMP%|\$env:TEMP|\$env:TMP|"
+    r"(?i)(?:%TEMP%|%TMP%|\$\{?env:(?:TEMP|TMP)\}?|"
     r"[A-Za-z]:\\Windows\\Temp|"
     r"[A-Za-z]:\\Users\\[^\\\s\"']+\\AppData\\Local\\Temp)\\|(?<=[\s;&|(])\.\\"
 )
@@ -549,7 +549,7 @@ def _extract_exec_target(core: list[str], cur_dir: str) -> str | None:
                 continue
             return _norm_exec_target(tok, cur_dir) or None
         return None
-    if "/" in cmd0 or "\\" in cmd0:
+    if "/" in cmd0 or "\\" in cmd0 or _is_temp_path(cmd0):
         return _norm_exec_target(cmd0, cur_dir) or None
     return None
 
