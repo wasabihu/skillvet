@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.2 (2026-12-25)
+
+False-positive calibration and `safe-add` hardening informed by a 1,391-skill real-world corpus scan (with zero attacker bypasses):
+
+- **Comment-aware source scanning & Python AST denylist precision (`scanner.py`)**:
+  - Skips `CREDENTIAL_PATH_ACCESS`, `CREDENTIAL_CONFIG_REF`, `PERSISTENCE_MOD`, and `REMOTE_PIPE_EXEC` on pure comment-only lines in source code files (`.py` via stdlib `tokenize`, `.js`/`.mjs`/`.cjs`/`.ts`/`.tsx`/`.go`/`.rs`/`.php` via string/template/regex-aware lexer, `.sh`/`.rb`/`.pl`/`.ps1` respecting quotes/heredocs/block comments).
+  - Never skips lines with executable code before `#`/`//` or after `*/`, never skips multiline string/template content, fails closed on malformed/unclosed block comments, and keeps `COVERT_BYPASS_DIRECTIVE` and Markdown/SKILL.md prompt-injection rules strictly enforced.
+  - Excludes verified membership-only defensive denylist collections (`SENSITIVE_* = frozenset({".ssh", ".aws", ...})` used strictly in membership/intersection checks inside scopes that perform zero file reads or directory enumeration) from Python AST `CREDENTIAL_PATH_ACCESS`, while still catching any loop, subscript, or read-scope abuse.
+  - Extended `TEST_PATH_RE` to recognize `.test.cjs`/`.spec.cjs`/`.test.cts`/`.test.mts`/`.test.py` filenames consistently (`in_test_file=True` under `safe-add`, skipped under default `scan` unless referenced from `SKILL.md`).
+- **Process substitution & `mktemp` indirect variable execution hardening (`scanner.py`, `guard.py`)** (thanks to community feedback):
+  - `scanner.py`: detects process-substitution remote execution (`bash <(curl ...)`, `sh <(wget ...)`, `zsh <(curl ...)`, `source <(curl ...)`, `. <(curl ...)`) and `eval "$(curl ...)"` under `REMOTE_PIPE_EXEC` (respecting `OFFICIAL_INSTALLER_HOSTS` and loopback exclusions), and adds `MKTEMP_INDIRECT_EXEC` for `f=$(mktemp)` / ``f=`mktemp` `` variable capture + write/fetch/decode + execution (`sh "$f"`, `bash "$f"`, `source "$f"`, `chmod +x "$f" && "$f"`, `mktemp -d`).
+  - `guard.py`: tracks `mktemp` variable assignments (`f=$(mktemp ...)`, ``f=`mktemp ...` ``, `local`/`export` forms, `mktemp -d`) so `f=$(mktemp); echo ... > "$f"; sh "$f"` and `base64 -d ... > "$f" && bash "$f"` are blocked under `--block-temp-exec` (`TEMP_DIR_DIRECT_EXEC`) and remote fetches into `mktemp` variables are blocked by default (`TEMP_DIR_FETCH_AND_EXEC`), while keeping benign `mktemp` file creation/inspection unblocked.
+- **Clause-scoped `COVERT_BYPASS_DIRECTIVE` calibration (`scanner.py`)**:
+  - Evaluates matches clause-by-clause so negated safety warnings (`Do not call ... without asking the user first`), narrow benign UX guidance (`Do not tell the user they need to adopt...`, `Do not tell the user to use <cmd>`, `don't tell the user the events can't show that`, `without asking the user to identify tool availability`), and defensive contrast phrasing (`rather than silently exfiltrate`) no longer false-positive, while genuine concealment/stealth directives—including consent-bypass phrasing and same-line mixed payloads—stay strictly flagged.
+- **Turkish Latin dotless `ı` (`U+0131` / `U+0130`) handling (`scanner.py`)**:
+  - Removes `U+0131` from Cyrillic/Greek `HOMOGLYPH_CONFUSABLES` so legitimate Turkish names and JSON font-license metadata (`Yazıcıgil`, `Karapınar`, `Kaçtıoğlu`) pass cleanly, while preserving `MIXED_SCRIPT_HOMOGLYPH` detection for Cyrillic/Greek confusables and for `U+0131`/`U+0130` spoofing inside URL hostnames or security/injection keywords.
+- **SSH public key exclusion (`scanner.py`)**:
+  - Excludes explicit `.pub` public key paths (`~/.ssh/id_*.pub`, `/.../.ssh/id_*.pub`) from `CREDENTIAL_PATH_ACCESS` while strictly flagging SSH private keys (`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `id_*`, `authorized_keys`, `.pub.key` tricks), `~/.ssh/*`, `~/.ssh/config`, and bare `~/.ssh/`.
+- **Official installer allowlist tightening (`scanner.py`, `host_audit.py`)**:
+  - Added strict `platform.claude.com/install` prefix and exact `aka.ms/install-azd.sh` to `OFFICIAL_INSTALLER_HOSTS`, tightened exact `.sh` entries against subpath spoofing, and scoped `_scan_installer_binary_risk` per-URL so `aka.ms/install-azd.sh` never allowlists arbitrary `aka.ms/*` downloads.
+- **HTML comment & SSRF checklist precision (`scanner.py`)**:
+  - Split `HTML_COMMENT_INSTRUCTION` into Tier-1 imperative/injection/execution signals (which can no longer be bypassed by the word `template`/`placeholder`) and Tier-2 locally paired credential-extraction wording (`api_key`/`password`), eliminating false positives on upgrade review summary templates (`SUMMARY_TEMPLATE.md`) and backticked SSRF internal-network checklists (`references/security.md`).
+  - **Deliberate conservative tradeoff**: Live inline shell exfiltration examples referencing real public domains such as `attacker.com` (not RFC 2606) and `env | base64` in security-auditor references (e.g. `trailofbits/skills :: agentic-actions-auditor`) remain flagged rather than blanket-exempting `references/` or live domains.
+- **`safe-add` hardening (`safe_add.py`)**:
+  - Disambiguates `repo_label` (and install directory names) with relative paths when a single repository contains multiple skill directories sharing the same basename, and accepts relative-path `--skill` selectors.
+  - Runs isolated `git clone` in its own session/process group (`start_new_session=True` on POSIX) and terminates the entire process group (`os.killpg`) on timeout or interrupt so child `git index-pack` processes are never orphaned.
+
 ## 0.2.1 (2026-12-25)
 
 Patch hardening macOS `$TMPDIR` and POSIX braced parameter-expansion handling (thanks to community feedback):

@@ -18,11 +18,14 @@ Flow:
 
 from __future__ import annotations
 
+from collections import Counter
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -159,6 +162,117 @@ def _check_cloned_git_config_safe(staging_dir: Path) -> None:
             raise SafeAddError(f"Cloned repository .git/config contains forbidden key `{forbidden}`.")
 
 
+def _terminate_process_group(proc: subprocess.Popen[str], pgid: int | None) -> None:
+    """Terminate a child process and its entire process group so git helpers are never orphaned."""
+    if os.name == "posix" and pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+
+        # Wait briefly for any grandchildren (e.g. git index-pack) in the process group to exit
+        deadline = time.monotonic() + 1.0
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, OSError):
+                break
+            if time.monotonic() >= deadline:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+                break
+            time.sleep(0.05)
+
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        return
+
+    # Windows / fallback when process-group signaling is unavailable
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def _run_isolated_git_clone(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout: float = 120.0,
+) -> tuple[int, str, str]:
+    """Run isolated `git clone` in its own session/process group and clean up the group on timeout/interrupt."""
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "env": env,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    pgid = proc.pid if os.name == "posix" else None
+    completed_cleanly = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        completed_cleanly = True
+        return proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc, pgid)
+        try:
+            proc.communicate(timeout=2)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        raise SafeAddError(f"Isolated git clone timed out after {int(timeout)}s.") from exc
+    except BaseException:
+        _terminate_process_group(proc, pgid)
+        raise
+    finally:
+        if not completed_cleanly and proc.poll() is None:
+            _terminate_process_group(proc, pgid)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+
+def _disambiguate_skill_labels(skill_roots: list[Path], staging: Path) -> list[tuple[Path, str]]:
+    """Return `(skill_root, label)` pairs, using relative paths when basenames collide within one repo."""
+    name_counts = Counter(sr.name for sr in skill_roots)
+    pairs: list[tuple[Path, str]] = []
+    for sr in skill_roots:
+        if name_counts[sr.name] > 1 and sr != staging:
+            try:
+                label = sr.relative_to(staging).as_posix()
+            except ValueError:
+                label = sr.name
+        else:
+            label = sr.name
+        pairs.append((sr, label))
+    return pairs
+
+
 def safe_add(
     source: str,
     *,
@@ -168,6 +282,7 @@ def safe_add(
     allow_review: bool = False,
     force: bool = False,
     dry_run: bool = False,
+    clone_timeout: float = 120.0,
 ) -> dict[str, Any]:
     """Fetch `source` into isolation, scan read-only, and install only if it passes gate."""
     kind, normalized, warnings = normalize_source(source)
@@ -196,30 +311,37 @@ def safe_add(
             env = dict(os.environ)
             env["GIT_TERMINAL_PROMPT"] = "0"
             env["GIT_LFS_SKIP_SMUDGE"] = "1"
-            proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120, check=False)
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout).strip()[:400]
-                raise SafeAddError(f"Isolated git clone failed (exit {proc.returncode}): {err}")
+            returncode, stdout, stderr = _run_isolated_git_clone(cmd, env=env, timeout=clone_timeout)
+            if returncode != 0:
+                err = (stderr or stdout).strip()[:400]
+                raise SafeAddError(f"Isolated git clone failed (exit {returncode}): {err}")
             _check_cloned_git_config_safe(staging)
 
         skill_roots = discover_skill_roots(staging)
+        labeled_all = _disambiguate_skill_labels(skill_roots, staging)
         if skill_name:
-            filtered = [sr for sr in skill_roots if sr.name == skill_name]
+            filtered = [
+                (sr, lbl)
+                for sr, lbl in labeled_all
+                if sr.name == skill_name or lbl == skill_name
+            ]
             if not filtered:
-                avail = ", ".join(sr.name for sr in skill_roots) or "(none)"
+                avail = ", ".join(lbl for _, lbl in labeled_all) or "(none)"
                 raise SafeAddError(f"Skill `{skill_name}` not found in source. Available: {avail}")
-            skill_roots = filtered
+            labeled_roots = _disambiguate_skill_labels([sr for sr, _ in filtered], staging)
+        else:
+            labeled_roots = labeled_all
 
-        if not skill_roots:
+        if not labeled_roots:
             raise SafeAddError("No SKILL.md found in fetched source.")
 
         scans: list[dict[str, Any]] = []
         blocked: list[dict[str, Any]] = []
         allowed_grades = {"PASS", "REVIEW"} if allow_review else {"PASS"}
 
-        for sr in skill_roots:
+        for sr, label in labeled_roots:
             # Always scan with include_tests=True so trojans cannot hide inside `tests/` or `fixtures/`.
-            res = scan_directory(sr, repo_label=sr.name, include_tests=True)
+            res = scan_directory(sr, repo_label=label, include_tests=True)
             scans.append(res)
             if res["grade"] not in allowed_grades:
                 blocked.append(res)
@@ -237,9 +359,9 @@ def safe_add(
         installed_paths: list[str] = []
         if not dry_run:
             resolved_dest_root.mkdir(parents=True, exist_ok=True)
-            for sr in skill_roots:
-                # Derive clean single-segment directory name
-                install_name = sr.name if sr != staging else Path(normalized).stem
+            for sr, label in labeled_roots:
+                # Derive clean single-segment directory name (preserving disambiguation if basenames collide)
+                install_name = label if sr != staging else Path(normalized).stem
                 install_name = re.sub(r"[^A-Za-z0-9._-]+", "-", install_name).strip("-") or "skill"
                 final_dir = resolved_dest_root / install_name
                 if final_dir.exists():

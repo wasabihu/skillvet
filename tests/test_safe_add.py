@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from skillvet import safe_add as sa
 
@@ -127,6 +130,110 @@ class SafeAddTests(unittest.TestCase):
             self.assertFalse(res2["installed"])
             self.assertEqual(res2["reason"], "gate_blocked")
             self.assertFalse(dest.exists())
+
+    def test_v022_disambiguates_duplicate_skill_dir_names_and_relpath_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "caveman-like"
+            for rel in (
+                "plugins/caveman/skills/caveman-compress",
+                "skills/caveman-compress",
+                "skills/caveman-help",
+            ):
+                p = repo / rel
+                p.mkdir(parents=True)
+                (p / "SKILL.md").write_text(f"---\nname: {p.name}\n---\n# {rel}\nSafe.\n", encoding="utf-8")
+
+            dry = sa.safe_add(str(repo), dry_run=True)
+            self.assertTrue(dry["dry_run"])
+            labels = [s["label"] for s in dry["scans"]]
+            self.assertEqual(
+                labels,
+                [
+                    "plugins/caveman/skills/caveman-compress",
+                    "skills/caveman-compress",
+                    "caveman-help",
+                ],
+            )
+            self.assertEqual(len(labels), len(set(labels)))
+
+            filtered = sa.safe_add(str(repo), skill_name="skills/caveman-compress", dry_run=True)
+            self.assertEqual(len(filtered["scans"]), 1)
+            self.assertEqual(filtered["scans"][0]["label"], "caveman-compress")
+
+            dest = Path(td) / "installed"
+            installed = sa.safe_add(str(repo), dest_root=dest)
+            self.assertTrue(installed["installed"])
+            self.assertEqual(len(installed["installed_paths"]), 3)
+            self.assertEqual(len(set(installed["installed_paths"])), 3)
+            for p_str in installed["installed_paths"]:
+                self.assertTrue((Path(p_str) / "SKILL.md").is_file())
+
+    @unittest.skipIf(os.name != "posix", "POSIX process-group cleanup test")
+    def test_v022_git_clone_timeout_and_interrupt_kill_entire_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "grandchild.pid"
+            # Spawn a parent process that forks a grandchild ignoring SIGTERM (simulating stuck git index-pack)
+            script = (
+                "import os, signal, subprocess, sys, time\n"
+                "child = subprocess.Popen([\n"
+                "    sys.executable, '-c',\n"
+                "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'\n"
+                "])\n"
+                f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+                "time.sleep(60)\n"
+            )
+            with self.assertRaises(sa.SafeAddError) as ctx:
+                sa._run_isolated_git_clone([sys.executable, "-c", script], env=dict(os.environ), timeout=0.6)
+            self.assertIn("timed out", str(ctx.exception))
+
+            self.assertTrue(pid_file.is_file(), "grandchild pid file was not written before timeout")
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Give OS a tiny window to reap after SIGKILL
+            deadline = time.monotonic() + 2.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"Grandchild process {grandchild_pid} leaked after timeout")
+
+            # Also verify KeyboardInterrupt during communicate tears down the whole process group
+            pid_file2 = Path(td) / "grandchild2.pid"
+            script2 = (
+                "import subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                f"open({str(pid_file2)!r}, 'w').write(str(child.pid))\n"
+                "time.sleep(60)\n"
+            )
+            real_popen = sa.subprocess.Popen
+
+            def interrupting_popen(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                # Wait until grandchild writes its PID, then raise KeyboardInterrupt inside communicate
+                wait_until = time.monotonic() + 2.0
+                while not pid_file2.is_file() and time.monotonic() < wait_until:
+                    time.sleep(0.02)
+                proc.communicate = mock.Mock(side_effect=KeyboardInterrupt("simulated Ctrl-C"))
+                return proc
+
+            with mock.patch.object(sa.subprocess, "Popen", side_effect=interrupting_popen):
+                with self.assertRaises(KeyboardInterrupt):
+                    sa._run_isolated_git_clone([sys.executable, "-c", script2], env=dict(os.environ), timeout=10.0)
+
+            grandchild_pid2 = int(pid_file2.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 2.0
+            alive2 = True
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(grandchild_pid2, 0)
+                except ProcessLookupError:
+                    alive2 = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive2, f"Grandchild process {grandchild_pid2} leaked after KeyboardInterrupt")
 
 
 if __name__ == "__main__":

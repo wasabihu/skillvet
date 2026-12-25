@@ -33,6 +33,9 @@ from . import __version__
 SEGMENT_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "\n"})
 CHAIN_BREAKERS = frozenset({"&&", "||", ";", "&", "\n"})
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+VAR_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+MKTEMP_ASSIGN_VAL_RE = re.compile(r"^(?:\$\(|`)\s*(?:(?:\S*[\\/])?mktemp)\b", re.IGNORECASE)
+SHELL_DECL_KEYWORDS = frozenset({"local", "export", "readonly", "declare", "typeset"})
 SKILLS_PKG_RE = re.compile(
     r"^(?:skills|vercel-labs/skills|@vercel/skills)(?:@[^\s]+)?$",
     re.IGNORECASE,
@@ -255,8 +258,51 @@ def _is_remote_fetch(exe: str, rest: list[str]) -> bool:
     return False
 
 
-def _fetch_targets_temp_dir(exe: str, rest: list[str], redirs: list[str], in_temp_dir: bool) -> bool:
-    if any(_is_temp_path(r) or _is_temp_dir(r) for r in redirs):
+def _is_mktemp_var_ref(path_str: str, mktemp_vars: set[str]) -> bool:
+    """True when `path_str` expands a variable previously assigned from `mktemp`."""
+    if not mktemp_vars:
+        return False
+    s = path_str.strip().strip("\"'")
+    if not s.startswith("$"):
+        return False
+    for var in mktemp_vars:
+        esc = re.escape(var)
+        if re.match(rf"^\$(?:{esc}(?=$|/)|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}}(?=$|/))", s):
+            return True
+    return False
+
+
+def _update_mktemp_vars(argv: list[str], mktemp_vars: set[str]) -> None:
+    """Track shell variables assigned via `f=$(mktemp ...)` / ``f=`mktemp ...` ``."""
+    if not argv:
+        return
+    idx = 0
+    # Skip leading shell declaration keywords (`local f=$(mktemp)`, `export f=$(mktemp)`)
+    if _exe_name(argv[0]) in SHELL_DECL_KEYWORDS:
+        idx = 1
+        while idx < len(argv) and argv[idx].startswith("-"):
+            idx += 1
+    while idx < len(argv):
+        m = VAR_ASSIGN_RE.match(argv[idx])
+        if not m:
+            break
+        var_name, val = m.group(1), m.group(2)
+        if MKTEMP_ASSIGN_VAL_RE.match(val):
+            mktemp_vars.add(var_name)
+        elif not (_is_temp_path(val) or _is_temp_dir(val) or _is_mktemp_var_ref(val, mktemp_vars)):
+            mktemp_vars.discard(var_name)
+        idx += 1
+
+
+def _fetch_targets_temp_dir(
+    exe: str,
+    rest: list[str],
+    redirs: list[str],
+    in_temp_dir: bool,
+    mktemp_vars: set[str] | None = None,
+) -> bool:
+    mvars = mktemp_vars or set()
+    if any(_is_temp_path(r) or _is_temp_dir(r) or _is_mktemp_var_ref(r, mvars) for r in redirs):
         return True
     if in_temp_dir and redirs:
         return True
@@ -272,9 +318,18 @@ def _fetch_targets_temp_dir(exe: str, rest: list[str], redirs: list[str], in_tem
     while i < len(rest):
         tok = rest[i]
         low = tok.lower()
-        if low in value_flags and i + 1 < len(rest):
+        is_combined_out_flag = (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 2
+            and (
+                (exe == "curl" and tok.endswith("o") and tok[1:].isalpha())
+                or (exe == "wget" and tok[-1] in ("O", "P") and tok[1:].isalpha())
+            )
+        )
+        if (low in value_flags or is_combined_out_flag) and i + 1 < len(rest):
             target = rest[i + 1]
-            if _is_temp_path(target) or _is_temp_dir(target):
+            if _is_temp_path(target) or _is_temp_dir(target) or _is_mktemp_var_ref(target, mvars):
                 return True
             if in_temp_dir and target != "-":
                 return True
@@ -283,15 +338,21 @@ def _fetch_targets_temp_dir(exe: str, rest: list[str], redirs: list[str], in_tem
         if "=" in tok and tok.startswith("-"):
             flag_name, val = tok.split("=", 1)
             if flag_name.lower() in value_flags or flag_name.lower() in ("--output", "--output-document", "--directory-prefix"):
-                if _is_temp_path(val) or _is_temp_dir(val):
+                if _is_temp_path(val) or _is_temp_dir(val) or _is_mktemp_var_ref(val, mvars):
                     return True
                 if in_temp_dir and val != "-":
                     return True
-        # Compact short flags like `-o/tmp/a.sh` or `-O/tmp/a.sh` or `-P/tmp`
+        # Compact short flags like `-o/tmp/a.sh` or `-O/tmp/a.sh` or `-P/tmp` or `-qO/tmp/a.sh`
         if len(tok) > 2 and tok[:2] in ("-o", "-O", "-P"):
             val = tok[2:]
-            if _is_temp_path(val) or _is_temp_dir(val):
+            if _is_temp_path(val) or _is_temp_dir(val) or _is_mktemp_var_ref(val, mvars):
                 return True
+        elif exe == "wget" and tok.startswith("-") and not tok.startswith("--"):
+            m_comb = re.match(r"^-[a-z]+([OP])(.+)$", tok)
+            if m_comb and m_comb.group(2) != "-":
+                val = m_comb.group(2)
+                if _is_temp_path(val) or _is_temp_dir(val) or _is_mktemp_var_ref(val, mvars):
+                    return True
         i += 1
 
     # When CWD is already a temp dir, `wget <url>` or `curl -O`/`-LO`/`--remote-name` writes to CWD
@@ -329,32 +390,45 @@ def _is_pipe_exec_sink(exe: str, rest: list[str]) -> bool:
     return False
 
 
-def _is_temp_exec_segment(core: list[str], in_temp_dir: bool) -> bool:
+def _is_temp_exec_segment(
+    core: list[str],
+    in_temp_dir: bool,
+    mktemp_vars: set[str] | None = None,
+) -> bool:
     """Return True if segment executes a binary/script located in a temporary directory."""
     if not core:
         return False
+    mvars = mktemp_vars or set()
     cmd0 = core[0]
     exe = _exe_name(cmd0)
     rest = core[1:]
 
-    # Direct invocation: `/tmp/drop.sh`, `$TMPDIR/run`, `%TEMP%\payload.exe`
-    if _is_temp_path(cmd0):
+    # Direct invocation: `/tmp/drop.sh`, `$TMPDIR/run`, `%TEMP%\payload.exe`, `"$f"` (from mktemp)
+    if _is_temp_path(cmd0) or _is_mktemp_var_ref(cmd0, mvars):
         return True
 
     # Relative execution while CWD is a temp dir: `./a.sh`, `.\a.ps1`, `& .\a.exe`
     if in_temp_dir:
         if cmd0.startswith(("./", ".\\")):
             return True
-        if cmd0 == "&" and rest and (rest[0].startswith(("./", ".\\")) or _is_temp_path(rest[0])):
+        if cmd0 == "&" and rest and (
+            rest[0].startswith(("./", ".\\"))
+            or _is_temp_path(rest[0])
+            or _is_mktemp_var_ref(rest[0], mvars)
+        ):
             return True
 
-    # Interpreter executing a file in temp dir (or relative script while in temp dir)
+    # Interpreter executing a file in temp dir (or mktemp variable, or relative script while in temp dir)
     if exe in SCRIPT_EXECUTORS:
         skip_next = False
         for tok in rest:
             if skip_next:
                 skip_next = False
                 continue
+            if tok == "<":
+                continue
+            if tok.startswith("<") and len(tok) > 1 and not tok.startswith(("<<", "<(")):
+                tok = tok[1:]
             if tok in ("-c", "-e", "--eval", "-m", "-p", "--print", "-Command", "-command"):
                 # Inline code is not a temp file path (sh -c is unwrapped separately)
                 return False
@@ -362,7 +436,7 @@ def _is_temp_exec_segment(core: list[str], in_temp_dir: bool) -> bool:
                 continue
             if tok.startswith("-"):
                 continue
-            if _is_temp_path(tok):
+            if _is_temp_path(tok) or _is_mktemp_var_ref(tok, mvars):
                 return True
             # Inside a temp CWD only relative paths resolve into the temp dir
             if in_temp_dir and tok != "-" and not re.match(r"^(?:[/~$%]|[A-Za-z]:[\\/])", tok):
@@ -471,7 +545,22 @@ def _extract_fetch_targets(exe: str, rest: list[str], redirs: list[str], cur_dir
     while i < len(rest):
         tok = rest[i]
         low = tok.lower()
-        if low in value_flags and i + 1 < len(rest):
+        is_combined_val = (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 2
+            and tok[1:].isalpha()
+            and ((exe == "curl" and tok.endswith("o")) or (exe == "wget" and tok.endswith("O")))
+        )
+        is_combined_dir = (
+            exe == "wget"
+            and tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 2
+            and tok[1:].isalpha()
+            and tok.endswith("P")
+        )
+        if (low in value_flags or is_combined_val) and i + 1 < len(rest):
             target = rest[i + 1]
             if target != "-":
                 norm = _norm_exec_target(target, cur_dir)
@@ -480,7 +569,7 @@ def _extract_fetch_targets(exe: str, rest: list[str], redirs: list[str], cur_dir
                 explicit_out = True
             i += 2
             continue
-        if low in dir_flags and i + 1 < len(rest):
+        if (low in dir_flags or is_combined_dir) and i + 1 < len(rest):
             prefix_dir = rest[i + 1]
             i += 2
             continue
@@ -541,6 +630,10 @@ def _extract_exec_target(core: list[str], cur_dir: str) -> str | None:
         return _norm_exec_target(rest[0], cur_dir) or None
     if exe in SCRIPT_EXECUTORS:
         for tok in rest:
+            if tok == "<":
+                continue
+            if tok.startswith("<") and len(tok) > 1 and not tok.startswith(("<<", "<(")):
+                tok = tok[1:]
             if tok in ("-c", "-e", "--eval", "-m", "-p", "--print", "-Command", "-command"):
                 return None
             if tok.lower() in ("-file", "--file"):
@@ -789,9 +882,11 @@ def _inspect_command_depth(
     in_temp_dir = False
     fetched_to_temp = False
     fetched_targets: set[str] = set()
+    mktemp_vars: set[str] = set()
     pipe_has_remote_fetch = False
 
     for argv, redirs, next_op in ops:
+        _update_mktemp_vars(argv, mktemp_vars)
         core = _strip_leading_wrappers(argv)
         if _is_guard_self_tamper(core, redirs):
             return (
@@ -813,26 +908,36 @@ def _inspect_command_depth(
                 target_dir = rest[0]
                 if not target_dir.startswith("-"):
                     cur_dir = target_dir.strip().strip("\"'").replace("\\", "/").rstrip("/")
-                    in_temp_dir = _is_temp_dir(target_dir)
+                    in_temp_dir = _is_temp_dir(target_dir) or _is_mktemp_var_ref(target_dir, mktemp_vars)
 
-            # Pipeline check: remote fetch -> ... -> shell/runtime interpreter
-            if pipe_has_remote_fetch and _is_pipe_exec_sink(exe, rest):
-                return (
-                    "REMOTE_FETCH_PIPE_EXEC",
-                    "skillvet guard blocked remote download piped directly into a script "
-                    "interpreter (`curl/wget ... | sh/python/node`). Download and inspect "
-                    "the script read-only first, or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
-                )
+            # Pipeline check: remote fetch -> ... -> shell/runtime interpreter (or tee / redirect into file)
+            if pipe_has_remote_fetch:
+                if _is_pipe_exec_sink(exe, rest):
+                    return (
+                        "REMOTE_FETCH_PIPE_EXEC",
+                        "skillvet guard blocked remote download piped directly into a script "
+                        "interpreter (`curl/wget ... | sh/python/node`). Download and inspect "
+                        "the script read-only first, or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
+                    )
+                pipe_out_targets: list[str] = list(redirs)
+                if exe == "tee":
+                    pipe_out_targets.extend(t for t in rest if not t.startswith("-") and t != "-")
+                for pt in pipe_out_targets:
+                    norm = _norm_exec_target(pt, cur_dir)
+                    if norm:
+                        fetched_targets.add(norm)
+                    if _is_temp_path(pt) or _is_temp_dir(pt) or _is_mktemp_var_ref(pt, mktemp_vars) or in_temp_dir:
+                        fetched_to_temp = True
 
             if _is_remote_fetch(exe, rest):
                 if next_op == "|":
                     pipe_has_remote_fetch = True
-                if _fetch_targets_temp_dir(exe, rest, redirs, in_temp_dir):
+                if _fetch_targets_temp_dir(exe, rest, redirs, in_temp_dir, mktemp_vars):
                     fetched_to_temp = True
                 fetched_targets.update(_extract_fetch_targets(exe, rest, redirs, cur_dir))
 
-            # Check execution from temporary directory or of a freshly fetched file in any directory
-            is_temp_exec = _is_temp_exec_segment(core, in_temp_dir)
+            # Check execution from temporary directory (including mktemp variables) or of a freshly fetched file
+            is_temp_exec = _is_temp_exec_segment(core, in_temp_dir, mktemp_vars)
             if is_temp_exec and fetched_to_temp:
                 return (
                     "TEMP_DIR_FETCH_AND_EXEC",
@@ -845,7 +950,7 @@ def _inspect_command_depth(
             if fetched_targets:
                 exec_target = _extract_exec_target(core, cur_dir)
                 if exec_target and exec_target in fetched_targets:
-                    if _is_temp_path(exec_target) or in_temp_dir:
+                    if _is_temp_path(exec_target) or in_temp_dir or _is_mktemp_var_ref(exec_target, mktemp_vars):
                         return (
                             "TEMP_DIR_FETCH_AND_EXEC",
                             "skillvet guard blocked downloading remote content into a temporary "
