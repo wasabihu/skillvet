@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "skillvet hook run --agent claude",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skillvet"
+version = "0.1.0"
+description = "Zero-dependency AI Agent Skill supply-chain firewall: PreToolUse install guard, anti-self-delete host forensics, safe-add isolator, and deterministic static scanner."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [
+  { name = "Wasabi", email = "wasabihu@users.noreply.github.com" },
+]
+keywords = [
+  "ai-security",
+  "agent-skills",
+  "supply-chain",
+  "claude-code",
+  "codex",
+  "cursor",
+  "antigravity",
+  "skills-sh",
+  "leaderboardcoup",
+  "static-analysis",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/wasabihu/skillvet"
+Repository = "https://github.com/wasabihu/skillvet"
+Issues = "https://github.com/wasabihu/skillvet/issues"
+
+[project.scripts]
+skillvet = "skillvet.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["skillvet*"]

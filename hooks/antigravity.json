@@ -1,0 +1,17 @@
+{
+  "skillvet-command-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "skillvet hook run --agent antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

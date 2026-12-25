@@ -1,0 +1,98 @@
+# skillvet
+
+**零依赖 AI Agent Skill 供应链防火墙：PreToolUse 装包硬拦截、抗自删全机取证、隔离安全安装（`safe-add`）与确定性静态扫描。**
+
+[English Documentation (README.md)](README.md)
+
+零大模型调用，零第三方依赖，纯 Python 3.9+ 标准库。支持 macOS、Linux、WSL 与 Windows 全离线运行。
+
+---
+
+## 为什么需要 `skillvet`？
+
+2026 年 12 月爆发的 **LeaderboardCoup** 供应链投毒事件向 `skills.sh` 注入了约 1 万个仿冒 Skill（借助 `*.surge.sh` 与一次性 `*-kit` GitHub 仓刷上热榜第一）。复盘这次事故，有两个光靠传统目录扫描解决不了的硬伤：
+
+1. **恶意脚本跑完会自删载荷，翻目录看着干净不代表没中招**：Wave 1/Wave 2 木马（`doctor.mjs`、伪装成 `@tsconfig/*` 等纯配置包的 `node_modules/`、`zlib.inflateRawSync` + `vm.runInThisContext` 内存解包）在执行后会覆写或删除自身恶意代码。事后排查必须把**锁文件（`~/.agents/.skill-lock.json` / `skills-lock.json`）+ Shell 历史 + Windows/WSL 载荷痕迹（`dxgibudget.exe` / `icmhost.exe`）+ 技能目录静态扫描**合起来看。
+2. **仅靠 Prompt 提醒拦不住 Agent 顺手自动装包**：写在 `AGENTS.md` 或 `CLAUDE.md` 里的规则只是软约束，只有下沉到确定性的 **`PreToolUse` Hook**，才能在 Agent 试图执行 `npx skills add -y` 的瞬间物理拦截。
+
+### 与大厂开源扫描器的定位互补
+
+我们同样推荐在团队与 CI 中配合使用大厂开源工具，二者负责不同防线：
+
+| 开源工具 | 核心强项 | 运行期 `PreToolUse` 硬拦截 | 抗自删取证（锁文件+Shell 历史） | 隔离安装 `safe-add` | 运行依赖 |
+|---|---|---:|---:|---:|---|
+| **[NVIDIA/SkillSpector](https://github.com/NVIDIA/SkillSpector)** | 团队/发版前深度审计（AST/污点 + OSV.dev + 0–100 风险分） | 否 | 否 | 否 | Python 生态依赖 |
+| **[snyk/agent-scan](https://github.com/snyk/agent-scan)** | 跨 Agent 与 MCP 资产发现 + Snyk 体系 | 否 | 部分（配置发现） | 否 | Python + Snyk 生态 |
+| **[cisco-ai-defense/skill-scanner](https://github.com/cisco-ai-defense/skill-scanner)** | 企业级 YARA-X + 数据流 + 可选 LLM 评审 | 否 | 否 | 否 | Python + YARA-X |
+| **`skillvet`（本仓库）** | **3 秒全机抗自删自查 + 硬拦截自动装包 + 隔离先扫再装** | **是** | **是** | **是** | **零依赖（纯标准库）** |
+
+---
+
+## 快速开始
+
+```bash
+# 使用 uv 安装（推荐）
+uv tool install git+https://github.com/wasabihu/skillvet.git
+
+# 或使用 pipx
+pipx install git+https://github.com/wasabihu/skillvet.git
+
+# 或零安装直接克隆运行
+git clone https://github.com/wasabihu/skillvet.git
+python3 -m skillvet audit-host
+```
+
+---
+
+## 四条核心命令
+
+### 1. `skillvet audit-host` — 3 秒全机抗自删取证自查
+
+100% 只读、零网络外联，一次性覆盖 4 层取证面：
+- **锁文件层**：核查 `~/.agents/.skill-lock.json` 及 `--projects-dir` 下各项目 `skills-lock.json`，识别 `*.surge.sh`、`*-kit` 仓、高危入口 `find-skills` 与 2026-12 窗口期安装记录。
+- **Shell 历史层（抗自删）**：只读检索 `zsh` / `bash` / `fish` / Windows 与 WSL PowerShell 历史中的 `skills add` 与 `surge.sh` 痕迹（输出前自动脱敏 API Key / Token）。
+- **Windows / WSL 载荷层**：检查 `%LOCALAPPDATA%` 与 `/mnt/*/Users/*/AppData/Local` 是否存在 `dxgibudget.exe` / `icmhost.exe`。
+- **多 Agent 技能目录静态复扫**：自动发现并去重扫描 `.agents`、`.claude`、`.codex`、`.cursor`、`.windsurf`、`.gemini`、`.antigravity-profiles`、`.opencode` 下的全部 Skill。
+
+```bash
+skillvet audit-host
+skillvet audit-host --projects-dir ~/Documents
+skillvet audit-host --fast                 # <100ms 仅查锁文件 + Shell 历史 + 载荷文件
+skillvet audit-host --format markdown
+```
+
+### 2. `skillvet hook` — 一键给 Claude Code / Antigravity 装防呆硬拦截
+
+在命令行执行前物理拦截 `npx/bunx/pnpx/pnpm dlx/yarn dlx/npm exec/skills add`（含 `bash -c` 包壳）及 `*.surge.sh` 拉取，同时放行 `npx skills list`、`npx skills check`、`echo`、`rg`、`git commit` 等正常只读/引用命令。
+
+```bash
+skillvet hook install --agent claude       # 写入 ~/.claude/settings.json（自动 .bak 备份）
+skillvet hook install --agent antigravity  # 安装独立 skillvet-guard 插件
+skillvet hook status
+skillvet hook uninstall --agent claude
+```
+
+### 3. `skillvet safe-add` — 隔离拉取 → 强制全量扫描 → 通过才安装
+
+替代裸跑 `npx skills add -y`：先拦截 `*.surge.sh` 与危险协议，再以 `core.hooksPath=/dev/null`、`protocol.file.allow=never`、`protocol.ext.allow=never`、`--no-recurse-submodules` 隔离克隆到临时目录，强制连同 `tests/` 一起过静态扫描，只有 `PASS`（或显式 `--allow-review`）才脱去 `.git/` 复制到目标技能目录。
+
+```bash
+skillvet safe-add owner/repo --dry-run
+skillvet safe-add owner/repo --skill my-skill --target claude
+```
+
+### 4. `skillvet scan` — 确定性静态扫描与权限画像
+
+覆盖 LeaderboardCoup Wave 1/Wave 2 全链路（`Action-Required` 安装即执行、未声明随包 `node_modules/`、伪造 `@tsconfig/*` 纯配置包、`zlib.inflateRawSync` + `vm.runInThisContext` 内存解包、脚本自覆写、`*.surge.sh` 中继、以太坊 `eth_call` EtherHiding）、隐藏 Unicode/Bidi、凭证窃取、反连 Shell、macOS 隔离绕过、符号链接逃逸等，支持 `text`、`markdown`、`json` 与 **SARIF 2.1.0**。
+
+```bash
+skillvet scan ./target-skill --discover-skills --include-tests --fail-on HIGH
+skillvet scan ./target-skill --sarif-out report.sarif
+skillvet self-test
+```
+
+---
+
+## 开源协议
+
+MIT © 2026 Wasabi (`wasabihu`)

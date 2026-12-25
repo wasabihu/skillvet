@@ -1,0 +1,329 @@
+"""Unified CLI entrypoint for skillvet.
+
+Subcommands:
+  audit-host  Anti-self-delete host forensic audit (lockfiles + shell history + Windows/WSL IOCs + all agent dirs)
+  scan        Read-only static security & permission checkup (text / markdown / json / sarif)
+  safe-add    Fail-closed isolated git clone + mandatory scan + gated install
+  hook        PreToolUse runtime guard (`run`, `install`, `uninstall`, `status`)
+  self-test   Built-in positive/negative scanner regression suite
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+import sys
+from pathlib import Path
+
+from . import __version__
+from .guard import (
+    hook_status,
+    install_antigravity_hook,
+    install_claude_hook,
+    run_hook_stdin,
+    uninstall_antigravity_hook,
+    uninstall_claude_hook,
+)
+from .host_audit import audit_host, render_host_audit_markdown, render_host_audit_text
+from .safe_add import SafeAddError, safe_add
+from .scanner import (
+    SEV_ORDER,
+    _render_markdown,
+    discover_skill_roots,
+    render_sarif,
+    run_self_test,
+    scan_directory,
+)
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    results: list[dict] = []
+    seen_real_dirs: set[Path] = set()
+    min_rank = SEV_ORDER[args.min_severity]
+
+    for raw_target in args.targets:
+        root = Path(raw_target).expanduser()
+        if not root.exists():
+            print(f"[WARN] Target not found: {root}", file=sys.stderr)
+            continue
+        scan_roots = discover_skill_roots(root) if args.discover_skills else [root]
+        for sr in scan_roots:
+            real_sr = sr.resolve()
+            if real_sr in seen_real_dirs:
+                continue
+            seen_real_dirs.add(real_sr)
+            try:
+                rel = sr.relative_to(root).as_posix()
+            except ValueError:
+                rel = sr.name
+            label = sr.name if sr == root else f"{root.name}/{rel}"
+            results.append(scan_directory(sr, repo_label=label, include_tests=args.include_tests))
+
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.md_out:
+        md_path = Path(args.md_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(_render_markdown(results, min_rank, args.only_flagged), encoding="utf-8")
+
+    if args.sarif_out:
+        sarif_path = Path(args.sarif_out)
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(json.dumps(render_sarif(results, min_rank), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if args.format == "json":
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    elif args.format == "markdown":
+        print(_render_markdown(results, min_rank, args.only_flagged))
+    elif args.format == "sarif":
+        print(json.dumps(render_sarif(results, min_rank), ensure_ascii=False, indent=2))
+    else:
+        totals = {g: sum(1 for r in results if r["grade"] == g) for g in ("BLOCK", "HIGH_RISK", "REVIEW", "PASS")}
+        print(
+            f"Scanned {len(results)} skill(s) | "
+            f"BLOCK:{totals['BLOCK']} HIGH_RISK:{totals['HIGH_RISK']} REVIEW:{totals['REVIEW']} PASS:{totals['PASS']}"
+        )
+        for r in sorted(results, key=lambda x: (-{"BLOCK": 3, "HIGH_RISK": 2, "REVIEW": 1, "PASS": 0}[x["grade"]], x["label"])):
+            if args.only_flagged and r["grade"] == "PASS":
+                continue
+            c = r["counts"]
+            p = r["permissions"]
+            shown = [f for f in r["findings"] if SEV_ORDER.get(f["severity"], 0) >= min_rank]
+            print(
+                f"{r['grade']:9s} | C:{c['CRITICAL']} H:{c['HIGH']} M:{c['MEDIUM']} L:{c['LOW']} "
+                f"| files:{r['files_scanned']:3d} scripts:{r['scripts_scanned']:2d} domains:{p['external_domains_count']:2d} | {r['label']}"
+            )
+            for f in shown[:8]:
+                print(f"   - [{f['severity']}] {f['rule_id']} {f['file']}:{f['line']} :: {f['snippet']}")
+            if len(shown) > 8:
+                print(f"   ... (+{len(shown) - 8} more findings)")
+
+    if args.fail_on:
+        fail_rank = SEV_ORDER[args.fail_on]
+        for r in results:
+            if any(SEV_ORDER.get(f["severity"], 0) >= fail_rank for f in r["findings"]):
+                return 2
+    return 0
+
+
+def _cmd_audit_host(args: argparse.Namespace) -> int:
+    home = Path(args.home) if args.home else None
+    projects_dir = Path(args.projects_dir).expanduser() if args.projects_dir else None
+    extra_dirs = [Path(d).expanduser() for d in (args.extra_dir or [])]
+
+    report = audit_host(
+        home=home,
+        projects_dir=projects_dir,
+        extra_skill_dirs=extra_dirs,
+        scan_dirs=not args.fast,
+        include_tests=args.include_tests,
+    )
+
+    if args.format == "json":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif args.format == "markdown":
+        print(render_host_audit_markdown(report, min_severity=args.min_severity))
+    else:
+        print(render_host_audit_text(report, min_severity=args.min_severity))
+
+    if args.fail_on:
+        fail_rank = SEV_ORDER[args.fail_on]
+        if any(SEV_ORDER.get(f["severity"], 0) >= fail_rank for f in report["findings"]):
+            return 2
+    return 0
+
+
+def _cmd_safe_add(args: argparse.Namespace) -> int:
+    dest = Path(args.dest) if args.dest else None
+    try:
+        res = safe_add(
+            args.source,
+            dest_root=dest,
+            target_agent=args.target,
+            skill_name=args.skill,
+            allow_review=args.allow_review,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+    except SafeAddError as exc:
+        print(f"[BLOCKED] {exc}", file=sys.stderr)
+        return 2
+
+    if args.format == "json":
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        for w in res["warnings"]:
+            print(f"[WARN] {w}")
+        for s in res["scans"]:
+            c = s["counts"]
+            print(f"  {s['grade']:9s} | C:{c['CRITICAL']} H:{c['HIGH']} M:{c['MEDIUM']} L:{c['LOW']} | {s['label']}")
+            if s["grade"] != "PASS":
+                for f in s["findings"][:6]:
+                    print(f"    - [{f['severity']}] {f['rule_id']} {f['file']}:{f['line']} :: {f['snippet']}")
+        if res["installed"]:
+            print(f"[INSTALLED] {', '.join(res['installed_paths'])}")
+        elif res.get("dry_run"):
+            print("[DRY-RUN] Passed security gate; no files copied.")
+        else:
+            print(
+                "[BLOCKED] Installation aborted by skillvet gate (no files were copied). "
+                "If a skill only scored REVIEW and you verified its code, re-run with --allow-review.",
+                file=sys.stderr,
+            )
+
+    return 0 if (res["installed"] or res.get("dry_run")) else 2
+
+
+def _cmd_hook(args: argparse.Namespace) -> int:
+    if args.hook_action == "run":
+        return run_hook_stdin(requested_agent=args.agent)
+
+    if args.hook_action == "status":
+        st = hook_status(
+            claude_settings=Path(args.settings) if args.settings else None,
+            antigravity_plugin_dir=Path(args.plugin_dir) if args.plugin_dir else None,
+        )
+        print(json.dumps(st, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.hook_action == "install":
+        if args.agent == "claude":
+            out = install_claude_hook(
+                settings_path=Path(args.settings) if args.settings else None,
+                dry_run=args.dry_run,
+                use_python_module=args.python_module,
+            )
+        else:
+            out = install_antigravity_hook(
+                plugin_dir=Path(args.plugin_dir) if args.plugin_dir else None,
+                dry_run=args.dry_run,
+                use_python_module=args.python_module,
+            )
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.hook_action == "uninstall":
+        if args.agent == "claude":
+            out = uninstall_claude_hook(
+                settings_path=Path(args.settings) if args.settings else None,
+                dry_run=args.dry_run,
+            )
+        else:
+            out = uninstall_antigravity_hook(
+                plugin_dir=Path(args.plugin_dir) if args.plugin_dir else None,
+                dry_run=args.dry_run,
+            )
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="skillvet",
+        description="Zero-dependency AI Agent Skill supply-chain firewall: PreToolUse guard, anti-self-delete host forensics, safe-add isolator, and static scanner.",
+    )
+    parser.add_argument("--version", action="version", version=f"skillvet {__version__}")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # 1. audit-host
+    p_audit = sub.add_parser(
+        "audit-host",
+        help="Read-only host forensic check (lockfiles + shell history + Windows/WSL IOCs + all installed skills)",
+    )
+    p_audit.add_argument("--home", help="Override user home directory (default: ~)")
+    p_audit.add_argument("--projects-dir", help="Also recursively locate project skills-lock.json files under this path")
+    p_audit.add_argument("--extra-dir", action="append", help="Additional skill directory to scan (repeatable)")
+    p_audit.add_argument("--fast", action="store_true", help="Skip static scanning of skill directories (lockfiles + history + artifacts only)")
+    p_audit.add_argument("--include-tests", action="store_true", help="Include test/fixture files when scanning installed skills")
+    p_audit.add_argument("--format", default="text", choices=["text", "markdown", "json"])
+    p_audit.add_argument("--min-severity", default="MEDIUM", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"])
+    p_audit.add_argument("--fail-on", default=None, choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"])
+    p_audit.set_defaults(func=_cmd_audit_host)
+
+    # 2. scan
+    p_scan = sub.add_parser(
+        "scan",
+        help="Read-only static security & permission checkup for skill directories",
+    )
+    p_scan.add_argument("targets", nargs="+", help="Skill directories or repo roots to scan")
+    p_scan.add_argument("--discover-skills", action="store_true", help="Scan each SKILL.md subdirectory independently")
+    p_scan.add_argument("--include-tests", action="store_true", help="Also scan test/fixture/eval directories")
+    p_scan.add_argument("--only-flagged", action="store_true", help="Only show non-PASS skills in text/markdown output")
+    p_scan.add_argument("--format", default="text", choices=["text", "markdown", "json", "sarif"])
+    p_scan.add_argument("--json-out", help="Write full JSON report to this path")
+    p_scan.add_argument("--md-out", help="Write Markdown report to this path")
+    p_scan.add_argument("--sarif-out", help="Write SARIF 2.1.0 report to this path")
+    p_scan.add_argument("--min-severity", default="MEDIUM", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"])
+    p_scan.add_argument("--fail-on", default=None, choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"])
+    p_scan.set_defaults(func=_cmd_scan)
+
+    # 3. safe-add
+    p_add = sub.add_parser(
+        "safe-add",
+        help="Fail-closed isolated clone + static scan + gated install for external skills",
+    )
+    p_add.add_argument("source", help="GitHub shorthand (owner/repo), HTTPS git URL, or local directory")
+    p_add.add_argument("--skill", help="Install only a specific named skill from a multi-skill repo")
+    p_add.add_argument("--target", default="agents", choices=["agents", "claude", "codex", "cursor", "gemini"])
+    p_add.add_argument("--dest", help="Custom destination directory (overrides --target)")
+    p_add.add_argument("--allow-review", action="store_true", help="Allow installing skills graded REVIEW (still blocks HIGH_RISK and BLOCK)")
+    p_add.add_argument("--force", action="store_true", help="Overwrite an existing installed skill with the same name")
+    p_add.add_argument("--dry-run", action="store_true", help="Fetch and scan in isolation without installing")
+    p_add.add_argument("--format", default="text", choices=["text", "json"])
+    p_add.set_defaults(func=_cmd_safe_add)
+
+    # 4. hook
+    p_hook = sub.add_parser(
+        "hook",
+        help="Manage or execute PreToolUse runtime guard hooks (Claude Code / Antigravity)",
+    )
+    h_sub = p_hook.add_subparsers(dest="hook_action", required=True)
+
+    p_hrun = h_sub.add_parser("run", help="Read PreToolUse JSON on stdin and emit allow/deny JSON on stdout")
+    p_hrun.add_argument("--agent", default="auto", choices=["auto", "claude", "antigravity"])
+    p_hrun.set_defaults(func=_cmd_hook)
+
+    p_hinst = h_sub.add_parser("install", help="Install PreToolUse guard hook (with automatic .bak backup)")
+    p_hinst.add_argument("--agent", required=True, choices=["claude", "antigravity"])
+    p_hinst.add_argument("--settings", help="Custom Claude Code settings.json path")
+    p_hinst.add_argument("--plugin-dir", help="Custom Antigravity plugin directory path")
+    p_hinst.add_argument("--python-module", action="store_true", help="Invoke via `python3 -m skillvet` instead of `skillvet` binary")
+    p_hinst.add_argument("--dry-run", action="store_true", help="Show planned changes without modifying disk")
+    p_hinst.set_defaults(func=_cmd_hook)
+
+    p_huninst = h_sub.add_parser("uninstall", help="Uninstall skillvet PreToolUse guard hook")
+    p_huninst.add_argument("--agent", required=True, choices=["claude", "antigravity"])
+    p_huninst.add_argument("--settings", help="Custom Claude Code settings.json path")
+    p_huninst.add_argument("--plugin-dir", help="Custom Antigravity plugin directory path")
+    p_huninst.add_argument("--dry-run", action="store_true")
+    p_huninst.set_defaults(func=_cmd_hook)
+
+    p_hst = h_sub.add_parser("status", help="Inspect installed PreToolUse guard hooks")
+    p_hst.add_argument("--settings", help="Custom Claude Code settings.json path")
+    p_hst.add_argument("--plugin-dir", help="Custom Antigravity plugin directory path")
+    p_hst.set_defaults(func=_cmd_hook)
+
+    # 5. self-test
+    p_st = sub.add_parser("self-test", help="Run built-in positive/negative scanner self-tests")
+    p_st.set_defaults(func=lambda _args: run_self_test())
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
