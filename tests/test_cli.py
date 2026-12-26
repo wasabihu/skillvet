@@ -195,6 +195,139 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(payload["reason"], "error")
                 self.assertTrue(payload["error"])
 
+    def test_sa_p2_4_and_p2_5_expanduser_unreadable_file_hook_errors_and_plugin_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "fake-home"
+            fake_home.mkdir()
+            work_cwd = root / "work-cwd"
+            work_cwd.mkdir()
+
+            repo = root / "dup-plugin-repo"
+            (repo / "skills" / "demo").mkdir(parents=True)
+            (repo / ".claude-plugin").mkdir(parents=True)
+            (repo / "hooks").mkdir(parents=True)
+            (repo / "skills" / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n# Demo\n", encoding="utf-8")
+            (repo / ".claude-plugin" / "plugin.json").write_text(
+                '{"name": "dup-plugin", "skills": "./skills/", "hooks": "./hooks/h.json"}\n',
+                encoding="utf-8",
+            )
+            (repo / "hooks" / "h.json").write_text(
+                '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "bash -c \'id\'"}]}]}}\n',
+                encoding="utf-8",
+            )
+
+            # 1. Duplicate repo args with `--discover-skills` must deduplicate `<plugin-root>`
+            out_dup = io.StringIO()
+            with contextlib.redirect_stdout(out_dup):
+                rc_dup = cli.main(["scan", str(repo), str(repo), "--discover-skills", "--format", "json"])
+            self.assertEqual(rc_dup, 0)
+            dup_results = json.loads(out_dup.getvalue())
+            plugin_entries = [r for r in dup_results if r["label"].endswith("/<plugin-root>")]
+            self.assertEqual(len(plugin_entries), 1, f"Expected single <plugin-root>, got {dup_results}")
+            self.assertEqual(len(dup_results), 2)
+
+            # 2. `~/` expansion for `scan --json-out/--md-out/--sarif-out` and `hook --settings/--plugin-dir`
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(work_cwd)
+                with mock.patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
+                    out_exp = io.StringIO()
+                    with contextlib.redirect_stdout(out_exp):
+                        rc_exp = cli.main([
+                            "scan",
+                            str(repo / "skills" / "demo"),
+                            "--json-out", "~/reports/out.json",
+                            "--md-out", "~/reports/out.md",
+                            "--sarif-out", "~/reports/out.sarif",
+                        ])
+                    self.assertEqual(rc_exp, 0)
+                    self.assertTrue((fake_home / "reports" / "out.json").is_file())
+                    self.assertTrue((fake_home / "reports" / "out.md").is_file())
+                    self.assertTrue((fake_home / "reports" / "out.sarif").is_file())
+                    self.assertFalse((work_cwd / "~").exists(), "Literal '~' dir must not be created!")
+
+                    out_h = io.StringIO()
+                    with contextlib.redirect_stdout(out_h):
+                        rc_h1 = cli.main([
+                            "hook", "install", "--agent", "claude",
+                            "--settings", "~/custom-claude/settings.json",
+                        ])
+                    self.assertEqual(rc_h1, 0)
+                    self.assertTrue((fake_home / "custom-claude" / "settings.json").is_file())
+
+                    out_h2 = io.StringIO()
+                    with contextlib.redirect_stdout(out_h2):
+                        rc_h2 = cli.main([
+                            "hook", "install", "--agent", "antigravity",
+                            "--plugin-dir", "~/custom-ag/skillvet-guard",
+                        ])
+                    self.assertEqual(rc_h2, 0)
+                    self.assertTrue((fake_home / "custom-ag" / "skillvet-guard" / "hooks.json").is_file())
+
+                    out_st = io.StringIO()
+                    with contextlib.redirect_stdout(out_st):
+                        rc_st = cli.main([
+                            "hook", "status",
+                            "--settings", "~/custom-claude/settings.json",
+                            "--plugin-dir", "~/custom-ag/skillvet-guard",
+                        ])
+                    self.assertEqual(rc_st, 0)
+                    st_data = json.loads(out_st.getvalue())
+                    self.assertTrue(st_data["claude"]["installed"])
+                    self.assertTrue(st_data["antigravity"]["installed"])
+                    self.assertFalse((work_cwd / "~").exists())
+            finally:
+                os.chdir(prev_cwd)
+
+            # 3. `_scan_single_file` handles unreadable `chmod 000` / `PermissionError` -> HIGH_RISK UNSCANNABLE_SCRIPT
+            locked = root / "scripts" / "secret.sh"
+            locked.parent.mkdir(parents=True)
+            locked.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+
+            with mock.patch.object(cli.shutil, "copyfile", side_effect=PermissionError("Permission denied")):
+                out_perm = io.StringIO()
+                with contextlib.redirect_stdout(out_perm):
+                    rc_perm = cli.main(["scan", str(locked), "--fail-on", "HIGH", "--format", "json"])
+                self.assertEqual(rc_perm, 2)
+                perm_data = json.loads(out_perm.getvalue())
+                self.assertEqual(len(perm_data), 1)
+                self.assertEqual(perm_data[0]["grade"], "HIGH_RISK")
+                self.assertEqual(perm_data[0]["counts"]["HIGH"], 1)
+                self.assertEqual([f["rule_id"] for f in perm_data[0]["findings"]], ["UNSCANNABLE_SCRIPT"])
+
+            if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+                locked.chmod(0)
+                try:
+                    out_real_perm = io.StringIO()
+                    with contextlib.redirect_stdout(out_real_perm):
+                        rc_real = cli.main(["scan", str(locked), "--fail-on", "HIGH", "--format", "sarif"])
+                    self.assertEqual(rc_real, 2)
+                    sarif = json.loads(out_real_perm.getvalue())
+                    self.assertEqual(sarif["runs"][0]["results"][0]["ruleId"], "UNSCANNABLE_SCRIPT")
+                finally:
+                    locked.chmod(0o600)
+
+            # 4. `_cmd_hook` catches invalid JSON, ValueError, and OSError with clean stderr and exit code 2
+            bad_json = root / "bad-settings.json"
+            bad_json.write_text("{not-valid-json", encoding="utf-8")
+            for action in ("install", "uninstall"):
+                out_bad = io.StringIO()
+                err_bad = io.StringIO()
+                with contextlib.redirect_stdout(out_bad), contextlib.redirect_stderr(err_bad):
+                    rc_bad = cli.main(["hook", action, "--agent", "claude", "--settings", str(bad_json)])
+                self.assertEqual(rc_bad, 2)
+                self.assertIn("[ERROR]", err_bad.getvalue())
+
+            foreign_dir = root / "foreign-plugin"
+            foreign_dir.mkdir()
+            (foreign_dir / "plugin.json").write_text('{"name": "other-plugin"}\n', encoding="utf-8")
+            err_val = io.StringIO()
+            with contextlib.redirect_stderr(err_val):
+                rc_val = cli.main(["hook", "install", "--agent", "antigravity", "--plugin-dir", str(foreign_dir)])
+            self.assertEqual(rc_val, 2)
+            self.assertIn("[ERROR]", err_val.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

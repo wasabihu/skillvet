@@ -89,53 +89,103 @@ def _single_file_context_parts(file_path: Path) -> list[str]:
     return []
 
 
+def _unscannable_single_file_result(
+    file_path: Path,
+    repo_label: str,
+    staged_rel_posix: str,
+    exc: OSError,
+) -> dict:
+    """Return a fail-closed HIGH_RISK report when a single target file cannot be read."""
+    try:
+        resolved_str = str(file_path.resolve())
+    except OSError:
+        resolved_str = str(file_path)
+    return {
+        "label": repo_label,
+        "path": resolved_str,
+        "grade": "HIGH_RISK",
+        "max_severity": "HIGH",
+        "files_scanned": 0,
+        "scripts_scanned": 0,
+        "skipped_test_files": 0,
+        "counts": {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 0, "LOW": 0, "INFO": 0},
+        "permissions": {
+            "has_scripts": False,
+            "script_types": [],
+            "external_domains_count": 0,
+            "external_domains_sample": [],
+            "reads_credentials": False,
+            "modifies_persistence_or_agents": False,
+            "remote_install_or_binary": False,
+            "dynamic_code_or_shell": False,
+            "telemetry_or_fingerprinting": False,
+        },
+        "findings": [
+            {
+                "rule_id": "UNSCANNABLE_SCRIPT",
+                "severity": "HIGH",
+                "category": "poisoning",
+                "file": staged_rel_posix,
+                "line": 1,
+                "snippet": f"{staged_rel_posix} (not reviewed)",
+                "reason": f"Target file could not be read for static scanning ({exc}).",
+                "in_test_file": False,
+            }
+        ],
+    }
+
+
 def _scan_single_file(file_path: Path) -> dict:
     """Scan a single regular file using `scan_directory`'s exact rule set and report schema."""
-    real_file = file_path.resolve()
-    size = real_file.stat().st_size
     context_parts = _single_file_context_parts(file_path)
     staged_rel = Path(*context_parts, file_path.name) if context_parts else Path(file_path.name)
     staged_rel_posix = staged_rel.as_posix()
     repo_label = staged_rel_posix
 
-    with tempfile.TemporaryDirectory(prefix="skillvet-file-") as tmp:
-        stage_root = Path(tmp)
-        staged = stage_root / staged_rel
-        staged.parent.mkdir(parents=True, exist_ok=True)
-        if size <= 2 * 1024 * 1024:
-            shutil.copyfile(real_file, staged)
-        else:
-            # Avoid copying multi-megabyte files while preserving header magic and oversize detection.
-            with real_file.open("rb") as fh:
-                head = fh.read(4096)
-            with staged.open("wb") as out:
-                out.write(head)
-                pad_len = max(0, (MAX_FILE_BYTES + 1) - len(head))
-                if pad_len:
-                    out.write(b" " * pad_len)
-        res = scan_directory(stage_root, repo_label=repo_label, include_tests=True)
+    try:
+        real_file = file_path.resolve()
+        size = real_file.stat().st_size
 
-        # If a user explicitly scans a non-empty plain-text file with an uncommon extension
-        # (e.g. `.inc` without a shebang), run text scanning instead of silently reporting 0 files.
-        if (
-            res["files_scanned"] == 0
-            and not res["findings"]
-            and 0 < size <= MAX_FILE_BYTES
-            and file_path.suffix.lower() not in BENIGN_MEDIA_EXTS
-        ):
-            data = real_file.read_bytes()
-            if b"\x00" not in data:
-                staged.unlink()
-                fallback_staged = staged.parent / f"{file_path.name}.txt"
-                fallback_rel = fallback_staged.relative_to(stage_root).as_posix()
-                shutil.copyfile(real_file, fallback_staged)
-                res = scan_directory(stage_root, repo_label=repo_label, include_tests=True)
-                for finding in res["findings"]:
-                    if finding.get("file") == fallback_rel:
-                        finding["file"] = staged_rel_posix
+        with tempfile.TemporaryDirectory(prefix="skillvet-file-") as tmp:
+            stage_root = Path(tmp)
+            staged = stage_root / staged_rel
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            if size <= 2 * 1024 * 1024:
+                shutil.copyfile(real_file, staged)
+            else:
+                # Avoid copying multi-megabyte files while preserving header magic and oversize detection.
+                with real_file.open("rb") as fh:
+                    head = fh.read(4096)
+                with staged.open("wb") as out:
+                    out.write(head)
+                    pad_len = max(0, (MAX_FILE_BYTES + 1) - len(head))
+                    if pad_len:
+                        out.write(b" " * pad_len)
+            res = scan_directory(stage_root, repo_label=repo_label, include_tests=True)
 
-        res["path"] = str(real_file)
-        return res
+            # If a user explicitly scans a non-empty plain-text file with an uncommon extension
+            # (e.g. `.inc` without a shebang), run text scanning instead of silently reporting 0 files.
+            if (
+                res["files_scanned"] == 0
+                and not res["findings"]
+                and 0 < size <= MAX_FILE_BYTES
+                and file_path.suffix.lower() not in BENIGN_MEDIA_EXTS
+            ):
+                data = real_file.read_bytes()
+                if b"\x00" not in data:
+                    staged.unlink()
+                    fallback_staged = staged.parent / f"{file_path.name}.txt"
+                    fallback_rel = fallback_staged.relative_to(stage_root).as_posix()
+                    shutil.copyfile(real_file, fallback_staged)
+                    res = scan_directory(stage_root, repo_label=repo_label, include_tests=True)
+                    for finding in res["findings"]:
+                        if finding.get("file") == fallback_rel:
+                            finding["file"] = staged_rel_posix
+
+            res["path"] = str(real_file)
+            return res
+    except OSError as exc:
+        return _unscannable_single_file_result(file_path, repo_label, staged_rel_posix, exc)
 
 
 def _render_cli_sarif(results: list[dict], single_file_indices: set[int], min_rank: int) -> dict:
@@ -160,6 +210,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     results: list[dict] = []
     single_file_indices: set[int] = set()
     seen_real_targets: set[Path] = set()
+    seen_plugin_roots: set[Path] = set()
     missing_targets: list[Path] = []
     min_rank = SEV_ORDER[args.min_severity]
 
@@ -202,7 +253,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 rel = sr_name
             label = root_name if sr == root else f"{root_name}/{rel}"
             results.append(scan_directory(sr, repo_label=label, include_tests=args.include_tests))
-        if args.discover_skills:
+        if args.discover_skills and root_real not in seen_plugin_roots:
+            seen_plugin_roots.add(root_real)
             plugin_res = scan_plugin_root(
                 root,
                 scan_roots,
@@ -213,17 +265,17 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 results.append(plugin_res)
 
     if args.json_out:
-        out_path = Path(args.json_out)
+        out_path = Path(args.json_out).expanduser()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if args.md_out:
-        md_path = Path(args.md_out)
+        md_path = Path(args.md_out).expanduser()
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(_render_markdown(results, min_rank, args.only_flagged), encoding="utf-8")
 
     if args.sarif_out:
-        sarif_path = Path(args.sarif_out)
+        sarif_path = Path(args.sarif_out).expanduser()
         sarif_path.parent.mkdir(parents=True, exist_ok=True)
         sarif_path.write_text(
             json.dumps(_render_cli_sarif(results, single_file_indices, min_rank), ensure_ascii=False, indent=2),
@@ -295,7 +347,7 @@ def _cmd_audit_host(args: argparse.Namespace) -> int:
 
 
 def _cmd_safe_add(args: argparse.Namespace) -> int:
-    dest = Path(args.dest) if args.dest else None
+    dest = Path(args.dest).expanduser() if args.dest else None
     try:
         res = safe_add(
             args.source,
@@ -306,7 +358,7 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
             force=args.force,
             dry_run=args.dry_run,
         )
-    except (SafeAddError, OSError, shutil.Error) as exc:
+    except (SafeAddError, OSError, shutil.Error, ValueError) as exc:
         if args.format == "json":
             print(
                 json.dumps(
@@ -348,49 +400,56 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
-    if args.hook_action == "run":
-        block_temp = True if args.block_temp_exec else None
-        return run_hook_stdin(requested_agent=args.agent, block_temp_exec=block_temp)
+    try:
+        if args.hook_action == "run":
+            block_temp = True if args.block_temp_exec else None
+            return run_hook_stdin(requested_agent=args.agent, block_temp_exec=block_temp)
 
-    if args.hook_action == "status":
-        st = hook_status(
-            claude_settings=Path(args.settings) if args.settings else None,
-            antigravity_plugin_dir=Path(args.plugin_dir) if args.plugin_dir else None,
-        )
-        print(json.dumps(st, ensure_ascii=False, indent=2))
-        return 0
+        settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
+        plugin_dir = Path(args.plugin_dir).expanduser() if getattr(args, "plugin_dir", None) else None
 
-    if args.hook_action == "install":
-        if args.agent == "claude":
-            out = install_claude_hook(
-                settings_path=Path(args.settings) if args.settings else None,
-                dry_run=args.dry_run,
-                use_python_module=args.python_module,
-                strict_temp_exec=args.strict_temp_exec,
+        if args.hook_action == "status":
+            st = hook_status(
+                claude_settings=settings_path,
+                antigravity_plugin_dir=plugin_dir,
             )
-        else:
-            out = install_antigravity_hook(
-                plugin_dir=Path(args.plugin_dir) if args.plugin_dir else None,
-                dry_run=args.dry_run,
-                use_python_module=args.python_module,
-                strict_temp_exec=args.strict_temp_exec,
-            )
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+            return 0
 
-    if args.hook_action == "uninstall":
-        if args.agent == "claude":
-            out = uninstall_claude_hook(
-                settings_path=Path(args.settings) if args.settings else None,
-                dry_run=args.dry_run,
-            )
-        else:
-            out = uninstall_antigravity_hook(
-                plugin_dir=Path(args.plugin_dir) if args.plugin_dir else None,
-                dry_run=args.dry_run,
-            )
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
+        if args.hook_action == "install":
+            if args.agent == "claude":
+                out = install_claude_hook(
+                    settings_path=settings_path,
+                    dry_run=args.dry_run,
+                    use_python_module=args.python_module,
+                    strict_temp_exec=args.strict_temp_exec,
+                )
+            else:
+                out = install_antigravity_hook(
+                    plugin_dir=plugin_dir,
+                    dry_run=args.dry_run,
+                    use_python_module=args.python_module,
+                    strict_temp_exec=args.strict_temp_exec,
+                )
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.hook_action == "uninstall":
+            if args.agent == "claude":
+                out = uninstall_claude_hook(
+                    settings_path=settings_path,
+                    dry_run=args.dry_run,
+                )
+            else:
+                out = uninstall_antigravity_hook(
+                    plugin_dir=plugin_dir,
+                    dry_run=args.dry_run,
+                )
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
 
     return 1
 

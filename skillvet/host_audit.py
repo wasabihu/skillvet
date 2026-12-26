@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shlex
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -30,12 +31,14 @@ from .scanner import SEV_ORDER, all_urls_official_installer, scan_directory
 KNOWN_WINDOWS_PAYLOADS = ("dxgibudget.exe", "icmhost.exe")
 
 SURGE_SH_RE = re.compile(
-    r"(?i)(?:https?://)?[a-z0-9][a-z0-9-]{0,62}\.surge\.sh\.?(?:/|:\d+|\?|#|$|[\s\"'`<>)\]}])"
+    r"(?i)(?:https?://)?[a-z0-9][a-z0-9-]{0,62}\.surge\.sh\.?(?:/|:\d+|\?|#|$|[\s\"'`<>)\]},;|&])"
 )
 KIT_REPO_RE = re.compile(r"(?i)(?:github\.com[:/]|^|\s|[\"'])[a-z0-9_.-]+/[a-z0-9_.-]*-kit(?:\.git)?(?:/|$|\s|[\"'])")
 ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])")
 ZSH_EXTENDED_PREFIX_RE = re.compile(r"^:\s*\d+:\d+;")
-HISTORY_SHELL_META_RE = re.compile(r"(?:;|&&|\|\||\||\$\(|`|<\(|\n)")
+HISTORY_SHELL_META_RE = re.compile(
+    r"(?:;|&&|\|\||\||\$\(|`|<\(|\n|(?<!\\)(?:\s&(?!>)|(?<![<>])&\s|(?<![<>])&$))"
+)
 
 HISTORY_SKILLS_ADD_RE = re.compile(
     r"(?i)\b(?:npx|bunx|pnpx|pnpm\s+dlx|yarn\s+dlx|npm\s+exec|bun\s+x)?\s*"
@@ -43,10 +46,20 @@ HISTORY_SKILLS_ADD_RE = re.compile(
 )
 HISTORY_SKILLS_SH_RE = re.compile(r"(?i)\bskills\.sh\b")
 HISTORY_PAYLOAD_RE = re.compile(r"(?i)\b(?:dxgibudget\.exe|icmhost\.exe)\b")
-HISTORY_FETCH_HINT_RE = re.compile(r"(?i)\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b")
+HISTORY_FETCH_HINT_RE = re.compile(r"(?i)\b(?:curl|wget|fetch|iwr|irm|invoke-webrequest|invoke-restmethod)\b")
+_HISTORY_INLINE_INTERP_RE = re.compile(
+    r"(?i)\b(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?|bun|deno|ruby(?:\d+(?:\.\d+)*)?|"
+    r"perl(?:\d+(?:\.\d+)*)?|php(?:\d+(?:\.\d+)*)?|pwsh(?:\.exe)?|powershell(?:\.exe)?)\b"
+)
+_HISTORY_INLINE_FLAG_RE = re.compile(
+    r"(?i)(?:\s-[A-Za-z]{0,4}[cerp](?:[\s\"'=]|$)|"
+    r"\s--?(?:eval|print|command|encodedcommand|enc)(?:[\s\"'=]|$)|\beval\s)"
+)
 HISTORY_INLINE_EXEC_HINT_RE = re.compile(
-    r"(?i)\b(?:python3?|node|bun|deno|ruby|perl|php)\b[^\n]{0,60}"
-    r"(?:\s-[A-Za-z]{0,4}(?:c|e|r)(?:[\s\"'=]|$)|\s--eval(?:[\s=]|$)|\beval\s)"
+    r"(?i)\b(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?|bun|deno|ruby(?:\d+(?:\.\d+)*)?|"
+    r"perl(?:\d+(?:\.\d+)*)?|php(?:\d+(?:\.\d+)*)?|pwsh(?:\.exe)?|powershell(?:\.exe)?)\b[^\n]*"
+    r"(?:\s-[A-Za-z]{0,4}[cerp](?:[\s\"'=]|$)|"
+    r"\s--?(?:eval|print|command|encodedcommand|enc)(?:[\s\"'=]|$)|\beval\s)"
 )
 HISTORY_TEMP_SCRIPT_DL_RE = re.compile(
     r"(?i)(?:-o|--output(?:-document)?|-O|-P|--directory-prefix|-OutFile|>>?)\s*=?\s*"
@@ -58,13 +71,34 @@ HISTORY_TEMP_SCRIPT_DL_RE = re.compile(
 
 # Scrub secrets before ever echoing a shell history line or lockfile field.
 SECRET_SCRUB_PATTERNS = (
-    (re.compile(r"([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CRED)[A-Za-z0-9_]*=)(\S+)", re.I), r"\1<REDACTED>"),
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1<REDACTED>"),
-    (re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@", re.I), r"\1<REDACTED>@"),
+    (re.compile(r'([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CRED)[A-Za-z0-9_]*=)"(?:\\.|[^"\\\n])*"', re.I), r'\1"<REDACTED>"'),
+    (re.compile(r"([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CRED)[A-Za-z0-9_]*=)'[^'\n]*'", re.I), r"\1'<REDACTED>'"),
+    (re.compile(r"([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CRED)[A-Za-z0-9_]*=)(?!\"<REDACTED>\"|'<REDACTED>')(\S+)", re.I), r"\1<REDACTED>"),
+    (re.compile(r'((?:^|[\s;|&(])--(?:http-|ftp-|proxy-)?password(?:\s+|=))"(?:\\.|[^"\\\n])*"', re.I), r'\1"<REDACTED>"'),
+    (re.compile(r"((?:^|[\s;|&(])--(?:http-|ftp-|proxy-)?password(?:\s+|=))'[^'\n]*'", re.I), r"\1'<REDACTED>'"),
+    (re.compile(r"((?:^|[\s;|&(])--(?:http-|ftp-|proxy-)?password(?:\s+|=))(?!\"<REDACTED>\"|'<REDACTED>'|<REDACTED>)(\S+)", re.I), r"\1<REDACTED>"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"), "<REDACTED_GH_TOKEN>"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "<REDACTED_API_KEY>"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<REDACTED_AWS_KEY>"),
+    (re.compile(r"(https?://)[^/\s@?#'\"]+@", re.I), r"\1<REDACTED>@"),
+    (re.compile(r'("\s*Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+)(?!<REDACTED)(?:\\.|[^"\\\n])*"', re.I), r'\1<REDACTED>"'),
+    (re.compile(r"('\s*Authorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+)(?!<REDACTED)[^'\n]*'", re.I), r"\1<REDACTED>'"),
+    (re.compile(r"(\bAuthorization\s*:\s*(?:Bearer|Basic|Token|ApiKey|Api-Key)\s+)(?!<REDACTED)([^\s'\"`]+)", re.I), r"\1<REDACTED>"),
+    (re.compile(r'("\s*(?:X-API-Key|X-Auth-Token|X-Access-Token)\s*:\s*)(?!<REDACTED)(?:\\.|[^"\\\n])*"', re.I), r'\1<REDACTED>"'),
+    (re.compile(r"('\s*(?:X-API-Key|X-Auth-Token|X-Access-Token)\s*:\s*)(?!<REDACTED)[^'\n]*'", re.I), r"\1<REDACTED>'"),
+    (re.compile(r"(\b(?:X-API-Key|X-Auth-Token|X-Access-Token)\s*:\s*)(?!<REDACTED)([^\s'\"`]+)", re.I), r"\1<REDACTED>"),
+    (re.compile(r"(Bearer\s+)(?!<REDACTED)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1<REDACTED>"),
+)
+_CURL_CMD_WORD_RE = re.compile(r"(?i)\bcurl(?:\.exe)?\b")
+_CURL_USER_FLAG_PATTERNS = (
+    (re.compile(r'((?:^|[\s;|&(])(?:-u\s*|-u=|--(?:proxy-)?user(?:\s+|=)))"(?:\\.|[^"\\\n])*"', re.I), r'\1"<REDACTED>"'),
+    (re.compile(r"((?:^|[\s;|&(])(?:-u\s*|-u=|--(?:proxy-)?user(?:\s+|=)))'[^'\n]*'", re.I), r"\1'<REDACTED>'"),
+    (re.compile(r"((?:^|[\s;|&(])(?:-u(?:\s+|=)|--(?:proxy-)?user(?:\s+|=)))(?!\"<REDACTED>\"|'<REDACTED>'|<REDACTED>)(\S+)", re.I), r"\1<REDACTED>"),
+    (re.compile(r'((?:^|[\s;|&(])-[fsSLkiIvOgGN46Rz]+u\s+)"(?:\\.|[^"\\\n])*"'), r'\1"<REDACTED>"'),
+    (re.compile(r"((?:^|[\s;|&(])-[fsSLkiIvOgGN46Rz]+u\s+)'[^'\n]*'"), r"\1'<REDACTED>'"),
+    (re.compile(r"((?:^|[\s;|&(])-[fsSLkiIvOgGN46Rz]+u\s+)(?!\"<REDACTED>\"|'<REDACTED>'|<REDACTED>)(\S+)"), r"\1<REDACTED>"),
+    (re.compile(r"((?:^|[\s;|&(])-u)(?!=)(?!\"<REDACTED>\"|'<REDACTED>'|<REDACTED>)(?=\S)(\S+)"), r"\1<REDACTED>"),
 )
 
 _HISTORY_HIGH_GUARD_CODES = frozenset({
@@ -109,6 +143,7 @@ _SCHEMELESS_HOST_RE = re.compile(
 )
 
 MAX_HISTORY_READ_BYTES = 10 * 1024 * 1024  # 10 MiB tail cap
+MAX_LOCKFILE_BYTES = 2 * 1024 * 1024  # 2 MiB lockfile cap
 SKIP_WALK_DIRS = frozenset({
     ".git", "node_modules", "target", ".venv", "venv", "dist", "build",
     ".next", "__pycache__", ".cache", "Library",
@@ -356,6 +391,18 @@ def _split_top_level_clauses(cmd: str) -> list[str]:
                     buf = []
                     i += 2
                     continue
+                if ch == "&":
+                    prev_ch = cmd[i - 1] if i > 0 else ""
+                    next_ch = cmd[i + 1] if i + 1 < n else ""
+                    if prev_ch not in (">", "<", "|") and next_ch != ">" and (
+                        prev_ch.isspace() or next_ch.isspace() or next_ch == ""
+                    ):
+                        part = "".join(buf).strip()
+                        if part:
+                            clauses.append(part)
+                        buf = []
+                        i += 1
+                        continue
         buf.append(ch)
         i += 1
     tail = "".join(buf).strip()
@@ -492,16 +539,140 @@ class HostFinding:
     evidence: str
 
 
+def _scrub_curl_user_flags(text: str) -> str:
+    """Scrub `curl -u`/`--user` credentials without touching unrelated `-u` flags like `git push -u`."""
+    if "curl" not in text.lower():
+        return text
+    parts: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and not in_sq and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            if ch in (";", "\n"):
+                parts.append("".join(buf))
+                parts.append(ch)
+                buf = []
+                i += 1
+                continue
+            if ch in ("&", "|") and i + 1 < n and text[i + 1] == ch:
+                parts.append("".join(buf))
+                parts.append(ch + ch)
+                buf = []
+                i += 2
+                continue
+            if ch == "|":
+                parts.append("".join(buf))
+                if i + 1 < n and text[i + 1] == "&":
+                    parts.append("|&")
+                    i += 2
+                else:
+                    parts.append("|")
+                    i += 1
+                buf = []
+                continue
+            if ch == "&":
+                prev_ch = text[i - 1] if i > 0 else ""
+                next_ch = text[i + 1] if i + 1 < n else ""
+                if prev_ch not in (">", "<", "|") and next_ch != ">" and (
+                    prev_ch.isspace() or next_ch.isspace() or next_ch == ""
+                ):
+                    parts.append("".join(buf))
+                    parts.append("&")
+                    buf = []
+                    i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+
+    out_parts: list[str] = []
+    for seg in parts:
+        m = _CURL_CMD_WORD_RE.search(seg)
+        if not m:
+            out_parts.append(seg)
+            continue
+        prefix = seg[: m.start()]
+        tail = seg[m.start() :]
+        for pat, repl in _CURL_USER_FLAG_PATTERNS:
+            tail = pat.sub(repl, tail)
+        out_parts.append(prefix + tail)
+    return "".join(out_parts)
+
+
 def scrub_secrets(text: str) -> str:
-    out = text
+    out = _scrub_curl_user_flags(text)
     for pat, repl in SECRET_SCRUB_PATTERNS:
         out = pat.sub(repl, out)
     return out
 
 
+def _has_inline_exec_hint(cmd: str) -> bool:
+    """Linear-time check that a supported runtime interpreter appears before an inline exec flag."""
+    m_interp = _HISTORY_INLINE_INTERP_RE.search(cmd)
+    if not m_interp:
+        return False
+    return bool(_HISTORY_INLINE_FLAG_RE.search(cmd, m_interp.end()))
+
+
 def _truncate(text: str, limit: int = 160) -> str:
     clean = " ".join(text.strip().split())
     return clean if len(clean) <= limit else clean[: limit - 3] + "..."
+
+
+def _is_regular_lockfile(path: Path) -> bool:
+    """Return True only if `path` (following symlinks safely via lstat+stat) is a regular file."""
+    try:
+        lst = os.lstat(path)
+        if stat.S_ISLNK(lst.st_mode):
+            st = os.stat(path)
+            return stat.S_ISREG(st.st_mode)
+        return stat.S_ISREG(lst.st_mode)
+    except OSError:
+        return False
+
+
+def _read_regular_lockfile(path: Path) -> str | None:
+    """Read a regular lockfile up to `MAX_LOCKFILE_BYTES` without blocking on FIFOs or device nodes."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size > MAX_LOCKFILE_BYTES:
+            raise ValueError(f"Lockfile exceeds {MAX_LOCKFILE_BYTES} bytes ({st.st_size} bytes)")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, MAX_LOCKFILE_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_LOCKFILE_BYTES:
+                raise ValueError(f"Lockfile exceeds {MAX_LOCKFILE_BYTES} bytes")
+        return b"".join(chunks).decode("utf-8", errors="ignore")
+    finally:
+        os.close(fd)
 
 
 def _discover_lockfiles(home: Path, projects_dir: Path | None = None, max_depth: int = 4) -> list[Path]:
@@ -513,7 +684,7 @@ def _discover_lockfiles(home: Path, projects_dir: Path | None = None, max_depth:
         Path(".codex") / ".skill-lock.json",
     ):
         p = home / rel
-        if p.is_file():
+        if _is_regular_lockfile(p):
             candidates.append(p)
 
     if projects_dir and projects_dir.is_dir():
@@ -529,12 +700,17 @@ def _discover_lockfiles(home: Path, projects_dir: Path | None = None, max_depth:
                 dirnames[:] = []
             for fname in filenames:
                 if fname in (".skill-lock.json", "skills-lock.json"):
-                    candidates.append(cur / fname)
+                    cand = cur / fname
+                    if _is_regular_lockfile(cand):
+                        candidates.append(cand)
 
     dedup: list[Path] = []
     seen: set[Path] = set()
     for p in candidates:
-        real = p.resolve()
+        try:
+            real = p.resolve()
+        except (OSError, RuntimeError):
+            continue
         if real not in seen:
             seen.add(real)
             dedup.append(p)
@@ -565,8 +741,13 @@ def audit_lockfiles(
     findings: list[HostFinding] = []
 
     for lf in lockfiles:
+        if not _is_regular_lockfile(lf):
+            continue
         try:
-            data = json.loads(lf.read_text(encoding="utf-8", errors="ignore"))
+            raw_text = _read_regular_lockfile(lf)
+            if raw_text is None:
+                continue
+            data = json.loads(raw_text)
         except Exception as exc:
             findings.append(HostFinding(
                 layer="lockfile",
@@ -677,6 +858,11 @@ def _read_tail_lines(path: Path) -> list[str]:
     return raw.decode("utf-8", errors="ignore").splitlines()
 
 
+def _unescape_fish_history_cmd(raw: str) -> str:
+    """Unescape fish_history YAML escapes (`\\n` -> newline, `\\\\` -> literal backslash)."""
+    return re.sub(r"\\(\\|n)", lambda m: "\\" if m.group(1) == "\\" else "\n", raw)
+
+
 def _strip_history_prefix(line: str) -> str:
     # zsh extended history format: `: 1735000000:0;actual command`
     m = re.match(r"^:\s*\d+:\d+;(.*)$", line, re.DOTALL)
@@ -685,7 +871,7 @@ def _strip_history_prefix(line: str) -> str:
     # fish history format: `- cmd: actual command`
     m2 = re.match(r"^\s*-\s*cmd:\s*(.*)$", line, re.DOTALL)
     if m2:
-        return m2.group(1)
+        return _unescape_fish_history_cmd(m2.group(1))
     return line
 
 
@@ -777,7 +963,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
 
             has_skills_add = bool(HISTORY_SKILLS_ADD_RE.search(cmd))
             has_fetch_hint = bool(HISTORY_FETCH_HINT_RE.search(cmd))
-            has_inline_hint = bool(HISTORY_INLINE_EXEC_HINT_RE.search(cmd))
+            has_inline_hint = _has_inline_exec_hint(cmd)
 
             if _has_surge_sh(cmd) and (has_skills_add or has_fetch_hint):
                 findings.append(HostFinding(
@@ -794,7 +980,8 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
             low_cmd = cmd.lower()
             is_official_installer = _all_urls_official(cmd) if has_fetch_hint else False
             run_fetch_guard = has_fetch_hint and (
-                "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
+                has_shell_meta
+                or "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
                 or "&&" in cmd or "||" in cmd or ";" in cmd or "\n" in cmd
                 or "iex" in low_cmd or "invoke-expression" in low_cmd
                 or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd
@@ -915,11 +1102,15 @@ def audit_windows_artifacts(home: Path, wsl_mnt_root: Path | None = None) -> lis
 
     mnt_root = wsl_mnt_root if wsl_mnt_root is not None else Path("/mnt")
     if mnt_root.is_dir():
-        for drive in mnt_root.iterdir():
-            users_dir = drive / "Users"
-            if not users_dir.is_dir():
-                continue
+        try:
+            drives = list(mnt_root.iterdir())
+        except OSError:
+            drives = []
+        for drive in drives:
             try:
+                users_dir = drive / "Users"
+                if not users_dir.is_dir():
+                    continue
                 for user_dir in users_dir.iterdir():
                     app_local = user_dir / "AppData" / "Local"
                     if app_local.is_dir():

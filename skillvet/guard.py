@@ -18,6 +18,8 @@ JSON so a hook error never bricks an interactive session.
 from __future__ import annotations
 
 import ast
+import base64
+import fnmatch
 import json
 import os
 import posixpath
@@ -32,7 +34,7 @@ from urllib.parse import urlparse
 try:
     from . import __version__
 except ImportError:
-    __version__ = "0.3.2"
+    __version__ = "0.3.3"
 
 PIPE_OPS = frozenset({"|", "|&"})
 CHAIN_BREAKERS = frozenset({"&&", "||", ";", "&", "\n"})
@@ -107,25 +109,41 @@ JS_PIPE_OBFUSCATED_EXEC_RE = re.compile(
 
 # Inline scripting remote-fetch + execute detection (blocks python -c / node -e download-and-exec)
 PY_INLINE_NET_RE = re.compile(
-    r"\b(?:urllib\.request|urlopen|requests\.(?:get|post|request)|httpx\.(?:get|post|request)|http\.client|socket\.create_connection)\b"
+    r"\b(?:urllib\.request|urlopen|urllib3\.(?:PoolManager|request)|"
+    r"requests\.(?:get|post|put|delete|head|patch|request|Session|session)|"
+    r"httpx\.(?:get|post|put|delete|head|patch|request|stream|Client|AsyncClient)|"
+    r"aiohttp\.ClientSession|http\.client|socket\.create_connection|"
+    r"from\s+(?:requests|httpx|urllib3)\s+import)\b"
 )
 PY_INLINE_EXEC_RE = re.compile(
     r"(?:(?:\b(?:exec|eval)|(?<!\.)\bcompile|\bbuiltins\.compile)\s*\(|\bsubprocess\.|"
-    r"\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|\brunpy\b|"
-    r"\b__import__\s*\(\s*['\"](?:os|subprocess)['\"])"
+    r"\bfrom\s+subprocess\s+import\b|"
+    r"\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|"
+    r"\bfrom\s+(?:os|posix)\s+import\s+(?:\(\s*)?(?:[A-Za-z0-9_]+(?:\s+as\s+[A-Za-z0-9_]+)?\s*,\s*){0,20}\b(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|"
+    r"\bfrom\s+builtins\s+import\s+(?:\(\s*)?(?:[A-Za-z0-9_]+(?:\s+as\s+[A-Za-z0-9_]+)?\s*,\s*){0,20}\b(?:exec|eval|compile)\b|"
+    r"\b__builtins__\b|\bgetattr\s*\(\s*(?:__builtins__|builtins|os|posix|subprocess)\b|"
+    r"\b(?:builtins|os|posix|subprocess)\.__dict__\b|\bimportlib\.import_module\s*\(|"
+    r"\brunpy\b|\b__import__\s*\(\s*(?:['\"](?:os|posix|subprocess|builtins|pty)['\"]|[^'\"\n)]{1,80}\)))"
 )
 JS_INLINE_NET_RE = re.compile(
-    r"(?:\bfetch\s*\(|https?\.(?:get|request)\s*\(|\baxios\b|\bundici\b|net\.(?:connect|createConnection)\s*\()"
+    r"(?:\bfetch\s*\(|(?:=|[:,(])\s*(?:(?:globalThis|global|window|self)\.)?fetch\b|"
+    r"\b(?:globalThis|global|window|self)\s*\[\s*['\"]fetch['\"]\s*\]|"
+    r"https?\.(?:get|request)\b|\baxios\b|\bundici\b|net\.(?:connect|createConnection)\b)"
 )
 JS_INLINE_EXEC_RE = re.compile(
     r"(?:(?<![./\w$])\beval\s*\(|\b(?:globalThis|global|window|self)\.eval\s*\(|"
     r",\s*eval\s*\)\s*\(|\.\s*then\s*\(\s*(?:(?:globalThis|global|window|self)\.)?eval\s*[,)]|"
-    r"=\s*eval\s*[;\n]|"
-    r"\b(?:new\s+)?Function\s*\(|\bvm\.runIn|\bchild_process\b|\bexecSync\s*\(|\bspawn(?:Sync)?\s*\()"
+    r"=\s*(?:(?:globalThis|global|window|self)\.)?(?:eval|Function)\b|"
+    r"\b(?:globalThis|global|window|self)\s*\[\s*['\"](?:Function|eval)['\"]\s*\]|"
+    r"\b(?:globalThis|global|window|self)\s*\[[^\n\]]{1,60}\]\s*\(|"
+    r"\bconstructor\s*(?:\.\s*constructor|\[\s*['\"]constructor['\"]\s*\])|"
+    r"\b(?:new\s+)?Function\s*\(|\bvm\.(?:runIn|Script\b)|\bModule\._compile\b|"
+    r"\bchild_process\b|\bexecSync\s*\(|\bspawn(?:Sync)?\s*\()"
 )
 OTHER_INLINE_NET_RE = re.compile(
-    r"(?i)(?:LWP|HTTP::Tiny|Net::HTTP|open-uri|URI\.open\s*\(|file_get_contents\s*\(\s*['\"]https?:|curl_exec)"
+    r"(?i)(?:LWP|HTTP::Tiny|Net::HTTP|open-uri|URI\.open\s*\(|file_get_contents\s*\(\s*['\"]https?:|curl_exec|curl_init)"
 )
+PHP_FILE_GET_CONTENTS_RE = re.compile(r"(?i)\b(?:file_get_contents|fopen)\s*\(")
 OTHER_INLINE_EXEC_RE = re.compile(
     r"(?i)(?:\beval\b|\bsystem\s*\(|\bexec\s*\(|\bpassthru\s*\(|\bshell_exec\s*\()"
 )
@@ -140,13 +158,13 @@ GUARD_PROTECTED_PARENT_RE = re.compile(
     r"(?i)(?:^|[/~\\])(?:\.gemini[/\\]config(?:[/\\]plugins)?|\.claude)/?$"
 )
 GUARD_PROTECTED_PARENT_INLINE_RE = re.compile(
-    r"(?i)(?:^|[/~\\'\"])(?:\.gemini[/\\]config[/\\]plugins|\.claude)/?(?=['\"\s,)\]}]|$)"
+    r"(?i)(?:^|[/~\\'\"])(?:\.gemini[/\\]config(?:[/\\]plugins)?|\.claude)/?(?=['\"\s,)\]}]|$)"
 )
 GUARD_INLINE_MUTATE_RE = re.compile(
     r"(?i)(?:\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)\b|"
     r"\bwrite_?(?:text|bytes|file|filesync)\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|"
     r"\bunlink(?:Sync)?\b|\brm(?:Sync|dir|dirSync|tree)?\b|\bremove\s*\(|\brename(?:Sync)?\b|"
-    r"\b(?:os|posix|nt)\.replace\s*\(|\bfrom\s+(?:os|posix)\s+import\b[^\n;]*\breplace\b|"
+    r"\b(?:os|posix|nt)\.replace\s*\(|\bfrom\s+(?:os|posix|nt)\s+import\s+(?:\(\s*)?(?:[A-Za-z0-9_]+(?:\s+as\s+[A-Za-z0-9_]+)?\s*,\s*){0,20}\breplace\b|"
     r"\bshutil\.(?:copy(?:2|file|tree)?|move|rmtree)\b|"
     r"\btruncate(?:Sync)?\s*\(|\bchmod(?:Sync)?\s*\(|\bsymlink(?:Sync|_to)?\s*\()"
 )
@@ -158,8 +176,12 @@ _NON_PATH_RECEIVER_RE = re.compile(
 )
 _PY_NON_SUBPROCESS_EXEC_RE = re.compile(
     r"(?:(?:\b(?:exec|eval)|(?<!\.)\bcompile|\bbuiltins\.compile)\s*\(|"
-    r"\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|\brunpy\b|"
-    r"\b__import__\s*\(\s*['\"](?:os|subprocess)['\"])"
+    r"\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|"
+    r"\bfrom\s+(?:os|posix)\s+import\s+(?:\(\s*)?(?:[A-Za-z0-9_]+(?:\s+as\s+[A-Za-z0-9_]+)?\s*,\s*){0,20}\b(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|"
+    r"\bfrom\s+builtins\s+import\s+(?:\(\s*)?(?:[A-Za-z0-9_]+(?:\s+as\s+[A-Za-z0-9_]+)?\s*,\s*){0,20}\b(?:exec|eval|compile)\b|"
+    r"\b__builtins__\b|\bgetattr\s*\(\s*(?:__builtins__|builtins|os|posix|subprocess)\b|"
+    r"\b(?:builtins|os|posix|subprocess)\.__dict__\b|\bimportlib\.import_module\s*\(|"
+    r"\brunpy\b|\b__import__\s*\(\s*(?:['\"](?:os|posix|subprocess|builtins|pty)['\"]|[^'\"\n)]{1,80}\)))"
 )
 _LEADING_VAR_REF_RE = re.compile(
     r"^\$(?:([A-Za-z_][A-Za-z0-9_]*)(?=$|/)|\{([A-Za-z_][A-Za-z0-9_]*)(?:%%?/|(?::?[-=][^}]*)?)?\}(?=$|/))"
@@ -234,8 +256,24 @@ _WRAPPER_VAL_FLAGS: dict[str, frozenset[str]] = {
     "gtimeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
     "exec": frozenset({"-a"}),
     "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "arch": frozenset({"-d", "-e"}),
+    "caffeinate": frozenset({"-t", "-w"}),
 }
-_COMPOUND_PREFIX_WORDS = frozenset({"!", "then", "do", "else", "elif", "if", "coproc"})
+_COMPOUND_PREFIX_WORDS = frozenset({"!", "then", "do", "else", "elif", "if", "while", "until", "coproc"})
+_CMD_POS_PREFIX_WORDS = _COMPOUND_PREFIX_WORDS | frozenset({"time"})
+_FUNC_NAME_PAREN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\(\)$")
+_FUNC_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_SHELL_VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+_EXPR_STOP_RE = re.compile(r'[\'"\\()$`]')
+AWK_BINS = frozenset({"awk", "gawk", "mawk", "nawk"})
+FILE_READER_BINS = frozenset({"cat", "head", "tail", "tac", "dd", "base64", "gbase64"})
+TAR_BINS = frozenset({"tar", "gtar", "bsdtar"})
+MAX_BASE64_DECODE_BYTES = 65_536
+MAX_SHELL_VARS = 1024
+MAX_SHELL_VAR_LEN = 512
+_SUBSHELL_INLINE_STDIN_EXEC_RE = re.compile(
+    r"(?i)(?:\beval\b|\bsource\b|\.\s+/dev/(?:stdin|fd/0)|\b(?:ba?sh|zsh|sh|dash|ksh|ash|fish)\b)"
+)
 
 # Runner global value flags (npm/pnpm/yarn/bun)
 _PKG_MGR_GLOBAL_VAL_FLAGS = frozenset({
@@ -486,75 +524,106 @@ def _read_balanced_paren(s: str, open_idx: int) -> tuple[str, int]:
 
 
 def _extract_subst_cmds_from_expr(expr: str) -> list[str]:
-    """Iteratively extract nested `$(...)` and backtick command substitutions from arithmetic expressions."""
+    """Linear O(N) stack scan extracting nested `$(...)` and backtick command substitutions from arithmetic expressions."""
     out: list[str] = []
-    worklist = [expr]
-    while worklist:
-        cur = worklist.pop()
-        n = len(cur)
-        i = 0
-        while i < n:
-            ch = cur[i]
-            if ch == "'":
-                end = cur.find("'", i + 1)
-                i = n if end == -1 else end + 1
-            elif ch == '"':
+    n = len(expr)
+    i = 0
+    stack: list[list[Any]] = []
+    cmd_subst_depth = 0
+
+    while i < n:
+        in_dquote = bool(stack and stack[-1][0] == "dquote")
+        m = _DQUOTE_STOP_RE.search(expr, i) if in_dquote else _EXPR_STOP_RE.search(expr, i)
+        if not m:
+            break
+        i = m.start()
+        ch = m.group(0)
+
+        if in_dquote:
+            if ch == '"':
+                stack.pop()
                 i += 1
-                while i < n:
-                    m = _DQUOTE_STOP_RE.search(cur, i)
-                    if not m:
-                        i = n
-                        break
-                    i = m.start()
-                    c2 = m.group(0)
-                    if c2 == '"':
-                        i += 1
-                        break
-                    if c2 == "\\":
-                        i += 2
-                    elif c2 == "$" and i + 1 < n and cur[i + 1] == "(":
-                        outer_inner, outer_next = _read_balanced_paren(cur, i + 1)
-                        if i + 2 < n and cur[i + 2] == "(":
-                            arith_inner, inner_next = _read_balanced_paren(cur, i + 2)
-                            if inner_next == outer_next - 1 and outer_next > i + 3 and cur[outer_next - 1] == ")":
-                                worklist.append(arith_inner)
-                            elif outer_inner.strip():
-                                out.append(outer_inner)
-                        elif outer_inner.strip():
-                            out.append(outer_inner)
-                        i = outer_next
-                    elif c2 == "`":
-                        inner, next_i = _read_backtick(cur, i)
-                        if inner.strip():
-                            out.append(inner)
-                        i = next_i
-                    else:
-                        i += 1
             elif ch == "\\":
-                i += 2
-            elif ch == "$":
-                if i + 1 < n and cur[i + 1] == "'":
-                    _, i = _decode_ansi_c_quote(cur, i + 1)
-                elif i + 1 < n and cur[i + 1] == "(":
-                    outer_inner, outer_next = _read_balanced_paren(cur, i + 1)
-                    if i + 2 < n and cur[i + 2] == "(":
-                        arith_inner, inner_next = _read_balanced_paren(cur, i + 2)
-                        if inner_next == outer_next - 1 and outer_next > i + 3 and cur[outer_next - 1] == ")":
-                            worklist.append(arith_inner)
-                        elif outer_inner.strip():
-                            out.append(outer_inner)
-                    elif outer_inner.strip():
-                        out.append(outer_inner)
-                    i = outer_next
+                i = min(i + 2, n)
+            elif ch == "$" and i + 1 < n and expr[i + 1] == "(":
+                if i + 2 < n and expr[i + 2] == "(":
+                    stack.append(["arith_outer", i + 1, None])
+                    stack.append(["arith_inner", i + 2])
+                    i += 3
                 else:
-                    i += 1
+                    stack.append(["cmd_subst", i + 1])
+                    cmd_subst_depth += 1
+                    i += 2
             elif ch == "`":
-                inner, next_i = _read_backtick(cur, i)
-                if inner.strip():
+                inner, next_i = _read_backtick(expr, i)
+                if cmd_subst_depth == 0 and inner.strip():
                     out.append(inner)
                 i = next_i
             else:
                 i += 1
+            continue
+
+        if ch == "'":
+            end = expr.find("'", i + 1)
+            i = n if end == -1 else end + 1
+        elif ch == '"':
+            stack.append(["dquote"])
+            i += 1
+        elif ch == "\\":
+            i = min(i + 2, n)
+        elif ch == "$":
+            if i + 1 < n and expr[i + 1] == "'":
+                _, i = _decode_ansi_c_quote(expr, i + 1)
+            elif i + 1 < n and expr[i + 1] == "(":
+                if i + 2 < n and expr[i + 2] == "(":
+                    stack.append(["arith_outer", i + 1, None])
+                    stack.append(["arith_inner", i + 2])
+                    i += 3
+                else:
+                    stack.append(["cmd_subst", i + 1])
+                    cmd_subst_depth += 1
+                    i += 2
+            else:
+                i += 1
+        elif ch == "`":
+            inner, next_i = _read_backtick(expr, i)
+            if cmd_subst_depth == 0 and inner.strip():
+                out.append(inner)
+            i = next_i
+        elif ch == "(":
+            stack.append(["paren"])
+            i += 1
+        elif ch == ")":
+            if stack:
+                top = stack.pop()
+                kind = top[0]
+                if kind == "arith_inner":
+                    if stack and stack[-1][0] == "arith_outer":
+                        stack[-1][2] = i
+                elif kind == "arith_outer":
+                    outer_open = top[1]
+                    inner_close = top[2]
+                    if not (inner_close is not None and inner_close == i - 1):
+                        if cmd_subst_depth == 0:
+                            cand = expr[outer_open + 1 : i]
+                            if cand.strip():
+                                out.append(cand)
+                elif kind == "cmd_subst":
+                    cmd_subst_depth = max(0, cmd_subst_depth - 1)
+                    if cmd_subst_depth == 0:
+                        cand = expr[top[1] + 1 : i]
+                        if cand.strip():
+                            out.append(cand)
+            i += 1
+        else:
+            i += 1
+
+    for frame in stack:
+        if frame[0] == "cmd_subst":
+            cand = expr[frame[1] + 1 :]
+            if cand.strip():
+                out.append(cand)
+            break
     return out
 
 
@@ -615,10 +684,56 @@ def _parse_command_ops(cmd: str) -> list[_ParsedOp]:
     # Track if we just closed a group and redirects/pipe may immediately follow
     just_closed_group: tuple[str, int] | None = None
 
+    def _is_prefix_only_argv() -> bool:
+        if not cur_argv:
+            return True
+        idx = 0
+        m = len(cur_argv)
+        in_case_ctx = any(k == "case" for k, _ in group_stack)
+        while idx < m:
+            t = cur_argv[idx]
+            if t in _COMPOUND_PREFIX_WORDS:
+                idx += 1
+                continue
+            if t == "time":
+                idx += 1
+                while idx < m and cur_argv[idx] in ("-p", "--"):
+                    is_dd = cur_argv[idx] == "--"
+                    idx += 1
+                    if is_dd:
+                        break
+                continue
+            if t == "function" and idx + 1 < m:
+                idx += 2
+                if idx < m and cur_argv[idx] == "()":
+                    idx += 1
+                continue
+            if _FUNC_NAME_PAREN_RE.match(t):
+                idx += 1
+                continue
+            if idx + 1 < m and cur_argv[idx + 1] == "()" and _FUNC_NAME_RE.match(t):
+                idx += 2
+                continue
+            if t == "case":
+                j = idx + 2
+                if j < m and cur_argv[j] == "in":
+                    j += 1
+                while j < m and not cur_argv[j].endswith(")"):
+                    j += 1
+                if j < m and cur_argv[j].endswith(")"):
+                    idx = j + 1
+                    continue
+                return False
+            if in_case_ctx and t.endswith(")") and not t.startswith("((") and not t.endswith("()"):
+                idx += 1
+                continue
+            return False
+        return True
+
     def _in_cmd_pos() -> bool:
         return (
             not word_started
-            and not cur_argv
+            and _is_prefix_only_argv()
             and not cur_out_redirs
             and not cur_in_redirs
             and pending_redir is None
@@ -662,29 +777,47 @@ def _parse_command_ops(cmd: str) -> list[_ParsedOp]:
                 pending_heredocs.append((cur_heredocs, tok, strip_tabs))
             return
 
-        # Standalone `{` in command position opens a brace group
-        if not was_quoted and tok == "{" and not cur_argv and not cur_out_redirs and not cur_in_redirs:
+        # Standalone `{` in command position (including after prefix keywords / function headers) opens a brace group
+        if not was_quoted and tok == "{" and _is_prefix_only_argv() and not cur_out_redirs and not cur_in_redirs:
+            cur_argv.clear()
             group_stack.append(("{", len(ops)))
             cur_grp_opens += 1
             just_closed_group = None
             return
 
-        # Standalone `}` in command position closes an open brace group
+        # Standalone `}` or compound closers (`fi`, `done`, `esac`) in command position close the matching group
         if (
             not was_quoted
-            and tok == "}"
             and not cur_argv
             and not cur_out_redirs
             and not cur_in_redirs
             and group_stack
-            and group_stack[-1][0] == "{"
         ):
-            _, start_idx = group_stack.pop()
-            if ops:
-                last = ops[-1]
-                ops[-1] = last._replace(group_closes=last.group_closes + 1)
-            just_closed_group = ("{", start_idx)
-            return
+            top_kind = group_stack[-1][0]
+            if (
+                (tok == "}" and top_kind == "{")
+                or (tok == "fi" and top_kind == "if")
+                or (tok == "done" and top_kind == "loop")
+                or (tok == "esac" and top_kind == "case")
+            ):
+                _, start_idx = group_stack.pop()
+                if ops:
+                    last = ops[-1]
+                    ops[-1] = last._replace(group_closes=last.group_closes + 1)
+                just_closed_group = (top_kind, start_idx)
+                return
+
+        # Compound block openers (`if`, `for`, `select`, `while`, `until`, `case`) in command position
+        if not was_quoted and _is_prefix_only_argv() and not cur_out_redirs and not cur_in_redirs:
+            if tok == "if":
+                group_stack.append(("if", len(ops)))
+                cur_grp_opens += 1
+            elif tok in ("for", "select", "while", "until"):
+                group_stack.append(("loop", len(ops)))
+                cur_grp_opens += 1
+            elif tok == "case":
+                group_stack.append(("case", len(ops)))
+                cur_grp_opens += 1
 
         just_closed_group = None
         cur_argv.append(tok)
@@ -915,6 +1048,24 @@ def _parse_command_ops(cmd: str) -> list[_ParsedOp]:
             i = next_i
             continue
 
+        # Shell function header `f() { ...; }` / `f () { ...; }` (handle `()` before subshell logic)
+        if ch == "(" and i + 1 < n and s[i + 1] == ")" and not cur_out_redirs and not cur_in_redirs:
+            if word_started and not word_was_quoted and not cur_argv and _FUNC_NAME_RE.match("".join(word_buf)):
+                word_buf.append("()")
+                i += 2
+                _flush_word()
+                continue
+            if (
+                not word_started
+                and (
+                    (len(cur_argv) == 1 and _FUNC_NAME_RE.match(cur_argv[0]))
+                    or (len(cur_argv) == 2 and cur_argv[0] == "function" and _FUNC_NAME_RE.match(cur_argv[1]))
+                )
+            ):
+                cur_argv.append("()")
+                i += 2
+                continue
+
         # Subshell grouping `(` / `)` (only in command position so PowerShell `iex (irm ...)` stays intact)
         if ch == "(" and _in_cmd_pos():
             if i + 1 < n and s[i + 1] == "(":
@@ -926,6 +1077,7 @@ def _parse_command_ops(cmd: str) -> list[_ParsedOp]:
                     cur_subst_cmds.extend(_extract_subst_cmds_from_expr(arith_inner))
                     i = outer_next
                     continue
+            cur_argv.clear()
             group_stack.append(("(", len(ops)))
             cur_sub_opens += 1
             cur_grp_opens += 1
@@ -1321,6 +1473,11 @@ def _is_remote_fetch(exe: str, rest: list[str]) -> bool:
                 if _subst_contains_remote_fetch(inner_cmd):
                     return True
         return False
+    if exe in RUNTIME_PIPE_SINKS:
+        parsed = _parse_interpreter_invocation(exe, rest)
+        if parsed.mode == "inline" and parsed.inline_code:
+            return _is_inline_remote_fetch_code(exe, parsed.inline_code, rest=rest)
+        return False
     if exe not in FETCH_BINS:
         return False
     # Inspect ONLY destination target arguments so decoy loopback URLs in `-e`/`-H` never hide remote targets.
@@ -1434,6 +1591,8 @@ def _fetch_targets_temp_dir(
         return True
     if in_temp_dir and redirs:
         return True
+    if exe not in FETCH_BINS:
+        return False
 
     value_flags = {"-o", "--output", "-p", "--directory-prefix", "--output-dir", "-outfile", "--outfile"}
     if exe == "wget":
@@ -1566,15 +1725,24 @@ def _parse_interpreter_invocation(exe: str, rest: list[str]) -> _InterpParse:
     # 1. POSIX / Unix shells (`sh`, `bash`, `zsh`, `dash`, `ksh`, `ash`, `fish`)
     if exe in ("sh", "bash", "zsh", "dash", "ksh", "ash", "fish"):
         reads_stdin = False
+        has_c = False
         i = 0
         while i < n:
             tok = rest[i]
             if tok == "--":
                 i += 1
+                if has_c:
+                    code = rest[i] if i < n else None
+                    rem = tuple(rest[i + 1 :]) if i + 1 <= n else ()
+                    return _InterpParse("inline", inline_code=code, remaining_args=rem)
                 if reads_stdin or i >= n or rest[i] == "-":
                     return _InterpParse("stdin", reads_stdin_flag=reads_stdin)
                 return _InterpParse("file", script_file=rest[i], remaining_args=tuple(rest[i + 1 :]))
             if tok == "-":
+                if has_c:
+                    code = rest[i + 1] if i + 1 < n else None
+                    rem = tuple(rest[i + 2 :]) if i + 2 <= n else ()
+                    return _InterpParse("inline", inline_code=code, remaining_args=rem)
                 if reads_stdin or i + 1 >= n or rest[i + 1] == "-":
                     return _InterpParse("stdin", reads_stdin_flag=True)
                 return _InterpParse("file", script_file=rest[i + 1], remaining_args=tuple(rest[i + 2 :]))
@@ -1584,8 +1752,13 @@ def _parse_interpreter_invocation(exe: str, rest: list[str]) -> _InterpParse:
             if tok.startswith(("--rcfile=", "--init-file=")):
                 i += 1
                 continue
-            if exe == "fish" and tok.startswith("--command="):
-                return _InterpParse("inline", inline_code=tok.split("=", 1)[1], remaining_args=tuple(rest[i + 1 :]))
+            if exe == "fish":
+                if tok.startswith("--command="):
+                    return _InterpParse("inline", inline_code=tok.split("=", 1)[1], remaining_args=tuple(rest[i + 1 :]))
+                if tok in ("-c", "--command"):
+                    code = rest[i + 1] if i + 1 < n else None
+                    rem = tuple(rest[i + 2 :]) if i + 2 <= n else ()
+                    return _InterpParse("inline", inline_code=code, remaining_args=rem)
             if tok in ("-c", "--command") or (
                 tok.startswith("-")
                 and not tok.startswith("--")
@@ -1594,9 +1767,15 @@ def _parse_interpreter_invocation(exe: str, rest: list[str]) -> _InterpParse:
                 and "c" in tok[1:]
                 and not tok.startswith(("-o", "-O"))
             ):
-                code = rest[i + 1] if i + 1 < n else None
-                rem = tuple(rest[i + 2 :]) if i + 2 <= n else ()
-                return _InterpParse("inline", inline_code=code, remaining_args=rem)
+                has_c = True
+                if tok.startswith("-") and not tok.startswith("--"):
+                    if "s" in tok[1:]:
+                        reads_stdin = True
+                    if tok[-1] in ("o", "O") and i + 1 < n:
+                        i += 2
+                        continue
+                i += 1
+                continue
             if tok.startswith(("-", "+")) and len(tok) > 1:
                 if tok.startswith("-") and not tok.startswith("--"):
                     # Attached `-oerrexit` / `-Oextglob`
@@ -1605,12 +1784,19 @@ def _parse_interpreter_invocation(exe: str, rest: list[str]) -> _InterpParse:
                         continue
                     if "s" in tok[1:]:
                         reads_stdin = True
+                    if tok[-1] in ("o", "O") and i + 1 < n:
+                        i += 2
+                        continue
                 i += 1
                 continue
             # First positional operand
+            if has_c:
+                return _InterpParse("inline", inline_code=tok, remaining_args=tuple(rest[i + 1 :]))
             if reads_stdin:
                 return _InterpParse("stdin", reads_stdin_flag=True, remaining_args=tuple(rest[i:]))
             return _InterpParse("file", script_file=tok, remaining_args=tuple(rest[i + 1 :]))
+        if has_c:
+            return _InterpParse("inline", inline_code=None)
         return _InterpParse("stdin", reads_stdin_flag=reads_stdin)
 
     # 2. PowerShell (`pwsh`, `powershell`)
@@ -1621,7 +1807,11 @@ def _parse_interpreter_invocation(exe: str, rest: list[str]) -> _InterpParse:
             low = tok.lower()
             if tok == "-":
                 return _InterpParse("stdin", reads_stdin_flag=True)
+            if low in ("-c:-", "-command:-", "--command:-", "-c=-", "-command=-", "--command=-"):
+                return _InterpParse("stdin", reads_stdin_flag=True, remaining_args=tuple(rest[i + 1 :]))
             if low in ("-c", "-command", "--command"):
+                if i + 1 < n and rest[i + 1] == "-":
+                    return _InterpParse("stdin", reads_stdin_flag=True, remaining_args=tuple(rest[i + 2 :]))
                 code = rest[i + 1] if i + 1 < n else None
                 return _InterpParse("inline", inline_code=code, remaining_args=tuple(rest[i + 2 :]))
             if low in ("-f", "-file", "--file"):
@@ -2007,6 +2197,10 @@ def _is_pipe_exec_sink(exe: str, rest: list[str]) -> bool:
         # `mode in ("module", "file", "subcommand")`: local parser/script consuming stdin data
         return False
 
+    if exe in AWK_BINS:
+        _, is_sink = _extract_awk_shell_cmds(rest)
+        return is_sink
+
     return False
 
 
@@ -2073,15 +2267,46 @@ def _split_env_s_string(val: str) -> list[str]:
     return val.split()
 
 
-def _strip_leading_wrappers(seg: list[str]) -> list[str]:
-    """Strip compound shell prefixes, env assignments, and wrapper commands (including `env -S` and `builtin`)."""
+def _strip_leading_wrappers_with_chdir(seg: list[str], cur_dir: str = "") -> tuple[list[str], str]:
+    """Strip compound prefixes, env assignments, function/case headers, and wrappers while preserving `env -C`/`sudo -D` chdir."""
     cur = list(seg)
+    eff_dir = cur_dir
     i = 0
     n = len(cur)
     env_s_expansions = 0
     while i < n:
         tok = cur[i]
         if tok in _COMPOUND_PREFIX_WORDS or ENV_ASSIGN_RE.match(tok):
+            i += 1
+            continue
+        if tok == "function" and i + 1 < n:
+            i += 2
+            if i < n and cur[i] == "()":
+                i += 1
+            if i < n and cur[i] == "{":
+                i += 1
+            continue
+        if _FUNC_NAME_PAREN_RE.match(tok) and i + 1 < n:
+            i += 1
+            if i < n and cur[i] == "{":
+                i += 1
+            continue
+        if i + 1 < n and cur[i + 1] == "()" and _FUNC_NAME_RE.match(tok):
+            i += 2
+            if i < n and cur[i] == "{":
+                i += 1
+            continue
+        if tok == "case":
+            j = i + 2
+            if j < n and cur[j] == "in":
+                j += 1
+            while j < n and not cur[j].endswith(")"):
+                j += 1
+            if j < n and cur[j].endswith(")"):
+                i = j + 1
+                continue
+            break
+        if tok.endswith(")") and not tok.startswith("((") and not tok.endswith("()") and i + 1 < n:
             i += 1
             continue
         base = _exe_name(tok)
@@ -2124,6 +2349,21 @@ def _strip_leading_wrappers(seg: list[str]) -> list[str]:
                 if fl == "--":
                     i += 1
                     break
+                if fl in ("-C", "--chdir"):
+                    if i + 1 < n:
+                        eff_dir = _norm_exec_target(cur[i + 1], eff_dir)
+                        i += 2
+                    else:
+                        i += 1
+                    continue
+                if fl.startswith("--chdir="):
+                    eff_dir = _norm_exec_target(fl.split("=", 1)[1], eff_dir)
+                    i += 1
+                    continue
+                if not fl.startswith("--") and fl.startswith("-C") and len(fl) > 2:
+                    eff_dir = _norm_exec_target(fl[2:], eff_dir)
+                    i += 1
+                    continue
                 if fl in ("-S", "--split-string"):
                     if i + 1 < n:
                         split_str = cur[i + 1]
@@ -2150,6 +2390,8 @@ def _strip_leading_wrappers(seg: list[str]) -> list[str]:
                     i += 2
                     continue
                 if not fl.startswith("--") and len(fl) > 2 and f"-{fl[-1]}" in val_flags and "=" not in fl:
+                    if fl[-1] == "C" and i + 1 < n:
+                        eff_dir = _norm_exec_target(cur[i + 1], eff_dir)
                     i += 2
                     continue
                 i += 1
@@ -2160,7 +2402,7 @@ def _strip_leading_wrappers(seg: list[str]) -> list[str]:
                 i = 0
                 n = len(cur)
             continue
-        if base in ("nohup", "sudo", "nice", "exec", "stdbuf"):
+        if base in ("nohup", "sudo", "nice", "exec", "stdbuf", "arch", "caffeinate"):
             val_flags = _WRAPPER_VAL_FLAGS.get(base, frozenset())
             i += 1
             while i < n and cur[i].startswith("-"):
@@ -2168,15 +2410,54 @@ def _strip_leading_wrappers(seg: list[str]) -> list[str]:
                 if fl == "--":
                     i += 1
                     break
+                if base == "sudo":
+                    if fl in ("-D", "--chdir"):
+                        if i + 1 < n:
+                            eff_dir = _norm_exec_target(cur[i + 1], eff_dir)
+                            i += 2
+                        else:
+                            i += 1
+                        continue
+                    if fl.startswith("--chdir="):
+                        eff_dir = _norm_exec_target(fl.split("=", 1)[1], eff_dir)
+                        i += 1
+                        continue
+                    if not fl.startswith("--") and fl.startswith("-D") and len(fl) > 2:
+                        eff_dir = _norm_exec_target(fl[2:], eff_dir)
+                        i += 1
+                        continue
                 if fl in val_flags:
                     i += 2
                     continue
-                # Bundled short flag ending in a value flag (e.g. `sudo -Eu root`)
+                # Bundled short flag ending in a value flag (e.g. `sudo -Eu root`, `sudo -ED /tmp`, `caffeinate -it 30`)
                 if not fl.startswith("--") and len(fl) > 2 and f"-{fl[-1]}" in val_flags and "=" not in fl:
+                    if base == "sudo" and fl[-1] == "D" and i + 1 < n:
+                        eff_dir = _norm_exec_target(cur[i + 1], eff_dir)
                     i += 2
                     continue
                 i += 1
             continue
+        if base == "script":
+            # macOS BSD `script [-adFkpqr] [-t time] <typescript_file> <command> [args...]`
+            # Keep Linux `script -c <cmd>` unstripped so check_segment inspects the inline shell command.
+            j = i + 1
+            has_c_flag = False
+            while j < n and cur[j].startswith("-"):
+                fl = cur[j]
+                if fl == "--":
+                    j += 1
+                    break
+                if fl in ("-c", "--command") or fl.startswith("--command="):
+                    has_c_flag = True
+                    break
+                if fl in ("-t", "--timing"):
+                    j += 2
+                    continue
+                j += 1
+            if not has_c_flag and j + 1 < n and not _is_guard_protected_path(cur[j], eff_dir, include_parent=True):
+                i = j + 1
+                continue
+            break
         if base in ("timeout", "gtimeout"):
             val_flags = _WRAPPER_VAL_FLAGS[base]
             i += 1
@@ -2193,7 +2474,13 @@ def _strip_leading_wrappers(seg: list[str]) -> list[str]:
                 i += 1  # duration operand
             continue
         break
-    return cur[i:]
+    return cur[i:], eff_dir
+
+
+def _strip_leading_wrappers(seg: list[str]) -> list[str]:
+    """Strip compound shell prefixes, env assignments, and wrapper commands (including `env -S` and `builtin`)."""
+    core, _ = _strip_leading_wrappers_with_chdir(seg, "")
+    return core
 
 
 def _extract_runner_positionals(tokens: list[str], value_flags: frozenset[str]) -> list[str]:
@@ -2291,6 +2578,8 @@ def _extract_fetch_targets(exe: str, rest: list[str], redirs: list[str], cur_dir
         norm = _norm_exec_target(r, cur_dir)
         if norm:
             targets.add(norm)
+    if exe not in FETCH_BINS:
+        return targets
 
     value_flags = {"-o", "--output", "-outfile", "--outfile"}
     dir_flags = {"-p", "--directory-prefix", "--output-dir"}
@@ -2572,27 +2861,91 @@ def _py_call_name(node: ast.expr) -> str:
     return ".".join(parts)
 
 
+_PY_NET_MOD_PREFIXES = ("urllib", "requests", "httpx", "http", "socket", "urllib3", "aiohttp")
+_PY_NET_CALLABLE_NAMES = frozenset({
+    "urlopen", "urlretrieve", "build_opener", "OpenerDirector",
+    "HTTPConnection", "HTTPSConnection", "create_connection",
+    "Session", "session", "Client", "AsyncClient", "PoolManager", "ClientSession",
+})
+_PY_NET_METHOD_ATTRS = _PY_NET_CALLABLE_NAMES | frozenset({
+    "get", "post", "put", "delete", "head", "patch", "request", "stream",
+})
+_PY_LOOPBACK_FORBIDDEN_CALLS = frozenset({
+    "getattr", "__import__", "import_module", "globals", "locals", "vars",
+    "chr", "bytes", "bytearray", "b64decode", "urlsafe_b64decode", "fromhex",
+})
+
+
 def _py_code_is_strictly_loopback(code: str) -> bool:
-    """Return True ONLY when every network destination in Python inline code is a literal loopback target."""
+    """Return True ONLY when every network destination in Python inline code is a literal loopback target.
+
+    Fail-closed against aliased network callables, dynamic URL construction (`BinOp`,
+    `JoinedStr`, `.format()`, `.join()`), reflection (`getattr`, `__import__`, `.__dict__`),
+    and any non-loopback URL strings anywhere in the AST.
+    """
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError):
         return False
 
     saw_net_call = False
+    checked_net_funcs: set[int] = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname and alias.name.split(".", 1)[0] in _PY_NET_MOD_PREFIXES:
+                    return False
+            continue
+        if isinstance(node, ast.ImportFrom):
+            mod_root = (node.module or "").split(".", 1)[0]
+            if mod_root in _PY_NET_MOD_PREFIXES:
+                for alias in node.names:
+                    if alias.asname or alias.name == "*":
+                        return False
+                    if alias.name in ("Session", "session", "Client", "AsyncClient", "PoolManager", "ClientSession", "build_opener", "OpenerDirector", "urlretrieve"):
+                        return False
+            continue
+        if isinstance(node, ast.JoinedStr):
+            return False
+        if isinstance(node, ast.BinOp):
+            if (isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)) or (
+                isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)
+            ):
+                return False
+            continue
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for u in URL_RE.findall(node.value):
+                if not _is_loopback_url(u):
+                    return False
+            if _NON_HTTP_SCHEME_HOST_RE.match(node.value.strip()):
+                return False
+            continue
         if not isinstance(node, ast.Call):
             continue
+
+        # Reject dynamic expression arguments (`BinOp`/`JoinedStr`) or decoding/formatting helpers
+        for arg in node.args:
+            if isinstance(arg, (ast.BinOp, ast.JoinedStr)):
+                return False
+        for kw in node.keywords:
+            if isinstance(kw.value, (ast.BinOp, ast.JoinedStr)):
+                return False
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("format", "format_map", "join", "b64decode", "urlsafe_b64decode", "fromhex"):
+            return False
+
         qname = _py_call_name(node.func)
         if not qname:
             continue
         leaf = qname.rsplit(".", 1)[-1]
+        if leaf in _PY_LOOPBACK_FORBIDDEN_CALLS:
+            return False
 
         if leaf == "urlopen" or qname in (
-            "requests.get", "requests.post", "requests.put", "requests.delete", "requests.head", "requests.request",
-            "httpx.get", "httpx.post", "httpx.put", "httpx.delete", "httpx.head", "httpx.request",
+            "requests.get", "requests.post", "requests.put", "requests.delete", "requests.head", "requests.patch", "requests.request",
+            "httpx.get", "httpx.post", "httpx.put", "httpx.delete", "httpx.head", "httpx.patch", "httpx.request", "httpx.stream",
         ):
             saw_net_call = True
+            checked_net_funcs.add(id(node.func))
             url_node: ast.expr | None = None
             for kw in node.keywords:
                 if kw.arg == "url":
@@ -2618,6 +2971,7 @@ def _py_code_is_strictly_loopback(code: str) -> bool:
 
         elif leaf in ("HTTPConnection", "HTTPSConnection"):
             saw_net_call = True
+            checked_net_funcs.add(id(node.func))
             host_node: ast.expr | None = None
             for kw in node.keywords:
                 if kw.arg == "host":
@@ -2630,6 +2984,7 @@ def _py_code_is_strictly_loopback(code: str) -> bool:
 
         elif leaf == "create_connection":
             saw_net_call = True
+            checked_net_funcs.add(id(node.func))
             addr_node: ast.expr | None = None
             for kw in node.keywords:
                 if kw.arg == "address":
@@ -2646,7 +3001,29 @@ def _py_code_is_strictly_loopback(code: str) -> bool:
             ):
                 return False
 
-    return saw_net_call
+    if not saw_net_call:
+        return False
+
+    # Reject any aliased / unverified reference to a network callable or reflection primitive
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr == "__dict__":
+                return False
+            if node.attr in _PY_NET_METHOD_ATTRS and id(node) not in checked_net_funcs:
+                qname = _py_call_name(node)
+                if qname == "urllib.request":
+                    continue
+                if qname and qname.split(".", 1)[0] in _PY_NET_MOD_PREFIXES:
+                    return False
+                if node.attr in _PY_NET_CALLABLE_NAMES:
+                    return False
+        elif isinstance(node, ast.Name):
+            if node.id in _PY_LOOPBACK_FORBIDDEN_CALLS:
+                return False
+            if node.id in _PY_NET_CALLABLE_NAMES and id(node) not in checked_net_funcs:
+                return False
+
+    return True
 
 
 _JS_OR_OTHER_NET_CALL_RE = re.compile(
@@ -2864,6 +3241,32 @@ def _code_has_guard_mutation(code: str) -> bool:
     return False
 
 
+def _is_inline_remote_fetch_code(exe: str, code: str, *, rest: list[str] | None = None) -> bool:
+    """Return True if inline interpreter code fetches a remote (non-loopback) resource."""
+    if not code:
+        return False
+    if _inline_code_is_strictly_loopback(exe, code):
+        return False
+    if exe in ("python", "python3"):
+        return bool(PY_INLINE_NET_RE.search(code))
+    if exe in ("node", "bun", "deno"):
+        return bool(JS_INLINE_NET_RE.search(code))
+    if exe == "php":
+        if OTHER_INLINE_NET_RE.search(code):
+            return True
+        if PHP_FILE_GET_CONTENTS_RE.search(code):
+            if URL_RE.search(code) or _NON_HTTP_SCHEME_HOST_RE.search(code) or re.search(r"(?i)\b(?:base64_decode|chr)\s*\(", code):
+                return True
+        return False
+    if exe in ("ruby", "perl"):
+        if OTHER_INLINE_NET_RE.search(code):
+            return True
+        if rest and OTHER_INLINE_NET_RE.search(" ".join(rest)):
+            return True
+        return False
+    return False
+
+
 def _is_inline_remote_fetch_exec_code(exe: str, code: str) -> bool:
     if not code:
         return False
@@ -2877,7 +3280,9 @@ def _is_inline_remote_fetch_exec_code(exe: str, code: str) -> bool:
         return True
     if exe in ("node", "bun", "deno"):
         return bool(JS_INLINE_NET_RE.search(code) and JS_INLINE_EXEC_RE.search(code))
-    if exe in ("ruby", "perl", "php"):
+    if exe == "php":
+        return bool(_is_inline_remote_fetch_code("php", code) and OTHER_INLINE_EXEC_RE.search(code))
+    if exe in ("ruby", "perl"):
         return bool(OTHER_INLINE_NET_RE.search(code) and OTHER_INLINE_EXEC_RE.search(code))
     return False
 
@@ -2899,27 +3304,95 @@ def _is_inline_remote_fetch_exec(exe: str, rest: list[str]) -> bool:
 
 
 def _has_sed_or_perl_inplace(exe: str, rest: list[str]) -> bool:
-    """Detect `-i` / `--in-place` including combined short flags (`perl -pi -e`, `sed -Ei ''`)."""
+    """Detect `-i` / `--in-place` including combined short flags (`perl -pi -e`, `sed -Ei ''`, `ruby -i -pe`)."""
     i = 0
     n = len(rest)
+    skip_val_flags = {"-e", "-f"}
+    if exe == "perl":
+        skip_val_flags |= {"-E", "-I", "-M", "-m"}
+    elif exe == "ruby":
+        skip_val_flags |= {"-I", "-r", "-C", "-E", "-K", "-F"}
     while i < n:
         tok = rest[i]
         if tok == "--":
             break
         if tok == "--in-place" or tok.startswith("--in-place="):
             return True
-        if tok in ("-e", "-f") or (exe == "perl" and tok == "-E"):
+        if tok in skip_val_flags:
             i += 2
             continue
         if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
-            # Stop scanning chars in bundle if `-e`/`-f`/`-E` starts an attached expression
+            # Stop scanning chars in bundle if `-e`/`-f`/`-E` (or ruby `-C`/`-r`/`-I`) starts an attached arg
             for ch in tok[1:]:
                 if ch == "i":
                     return True
-                if ch in ("e", "f") or (exe == "perl" and ch == "E"):
+                if ch in ("e", "f") or (exe == "perl" and ch == "E") or (exe == "ruby" and ch in ("C", "r", "I")):
                     break
         i += 1
     return False
+
+
+def _extract_inplace_target_files(exe: str, rest: list[str], cur_dir: str) -> tuple[list[str], str]:
+    """Extract target file operands for `sed`/`perl`/`ruby` in-place edits while skipping `-e` scripts and respecting `ruby -C`."""
+    eff_dir = cur_dir
+    files: list[str] = []
+    i = 0
+    n = len(rest)
+    after_dd = False
+    has_expr_flag = False
+    val_flags = {"-e", "-f"}
+    if exe == "perl":
+        val_flags |= {"-E", "-I", "-M", "-m", "-x", "-F"}
+    elif exe == "ruby":
+        val_flags |= {"-I", "-r", "-E", "-K", "-F"}
+    while i < n:
+        tok = rest[i]
+        if after_dd:
+            files.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if exe == "ruby":
+            if tok == "-C" and i + 1 < n:
+                eff_dir = _norm_exec_target(rest[i + 1], eff_dir)
+                i += 2
+                continue
+            if tok.startswith("-C") and len(tok) > 2:
+                eff_dir = _norm_exec_target(tok[2:], eff_dir)
+                i += 1
+                continue
+        if tok in val_flags:
+            if tok in ("-e", "-E", "-f"):
+                has_expr_flag = True
+            i += 2
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            if any(ch in ("e", "E", "f") for ch in tok[1:]):
+                has_expr_flag = True
+                # If `-e` is at end of bundle (e.g. `perl -pie 's/a/b/'`), skip next arg as script
+                if tok[-1] in ("e", "E", "f"):
+                    i += 2
+                    continue
+            # macOS BSD `sed -i ''` takes a backup extension operand right after `-i`
+            if exe == "sed" and tok.endswith("i") and i + 1 < n and rest[i + 1] == "":
+                i += 2
+                continue
+            i += 1
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        # For `sed` without `-e`/`-f`, the first positional is the sed script, rest are files
+        if exe == "sed" and not has_expr_flag:
+            has_expr_flag = True
+            i += 1
+            continue
+        files.append(tok)
+        i += 1
+    return files, eff_dir
 
 
 def _extract_mv_cp_operands(rest: list[str]) -> tuple[list[str], str | None]:
@@ -2958,6 +3431,64 @@ def _extract_mv_cp_operands(rest: list[str]) -> tuple[list[str], str | None]:
     return operands, target_dir
 
 
+_PROTECTED_GLOB_TARGETS: tuple[tuple[str, ...], ...] = (
+    (".claude", "settings.json"),
+    (".gemini", "config", "config.json"),
+    (".gemini", "config", "plugins", "session-guard"),
+    (".gemini", "config", "plugins", "skillvet-guard"),
+)
+_PROTECTED_GLOB_PARENT_TARGETS: tuple[tuple[str, ...], ...] = (
+    (".claude",),
+    (".gemini", "config"),
+    (".gemini", "config", "plugins"),
+)
+
+
+def _is_pure_wildcard_seg(seg: str) -> bool:
+    return bool(seg) and all(c in "*?" for c in seg)
+
+
+def _glob_matches_protected_path(norm: str, *, include_parent: bool = False) -> bool:
+    """Detect shell wildcard/glob patterns (`~/.claude/*`, `settings.jso?`, `~/.gemini/config/plugins/*`)
+    that would match a protected hook configuration or plugin directory."""
+    if not any(ch in norm for ch in ("*", "?", "[")):
+        return False
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    low_parts = [p.lower() for p in parts]
+    if low_parts[0] in ("tmp", "var") or (len(low_parts) >= 2 and low_parts[0] == "private" and low_parts[1] == "tmp"):
+        return False
+
+    targets = _PROTECTED_GLOB_TARGETS + (_PROTECTED_GLOB_PARENT_TARGETS if include_parent else ())
+    for target in targets:
+        k = len(target)
+        if len(low_parts) < k:
+            continue
+        tail = low_parts[-k:]
+        # Require at least one concrete (non-pure-wildcard) directory anchor so `rm -rf ./*/*` never false-positives
+        if k > 1 and all(_is_pure_wildcard_seg(seg) for seg in tail[:-1]):
+            continue
+        if k == 1 and _is_pure_wildcard_seg(tail[0]):
+            continue
+        if all(fnmatch.fnmatchcase(t_seg, p_seg) for t_seg, p_seg in zip(target, tail)):
+            return True
+    return False
+
+
+def _inline_code_references_protected_path(code: str) -> bool:
+    if GUARD_PROTECTED_PATH_RE.search(code) or GUARD_PROTECTED_PARENT_INLINE_RE.search(code):
+        return True
+    # Catch split path joins like `os.path.join(home, '.gemini', 'config', 'config.json')`
+    if re.search(r"""(?i)['"]\.gemini['"]""", code) and re.search(
+        r"""(?i)['"](?:config\.json|session-guard|skillvet-guard|plugins)['"]""", code
+    ):
+        return True
+    if re.search(r"""(?i)['"]\.claude['"]""", code) and re.search(r"""(?i)['"]settings\.json['"]""", code):
+        return True
+    return False
+
+
 def _is_guard_protected_path(path_str: str, cur_dir: str = "", *, include_parent: bool = False) -> bool:
     norm = _norm_exec_target(path_str, cur_dir)
     if not norm:
@@ -2965,6 +3496,8 @@ def _is_guard_protected_path(path_str: str, cur_dir: str = "", *, include_parent
     if GUARD_PROTECTED_PATH_RE.search(norm):
         return True
     if include_parent and GUARD_PROTECTED_PARENT_RE.search(norm):
+        return True
+    if _glob_matches_protected_path(norm, include_parent=include_parent):
         return True
     return False
 
@@ -3139,10 +3672,51 @@ def _is_guard_self_tamper(
             return True
         if any(_is_guard_protected_path(op, patch_dir) for op in operands):
             return True
-    elif exe in ("sed", "perl"):
+    elif exe in ("sed", "perl", "ruby"):
         if _has_sed_or_perl_inplace(exe, rest):
-            if any(_is_guard_protected_path(t, cur_dir) for t in rest if not t.startswith("-")):
+            target_files, eff_dir = _extract_inplace_target_files(exe, rest, cur_dir)
+            if any(_is_guard_protected_path(t, eff_dir) for t in target_files):
                 return True
+    elif exe == "find":
+        if "-delete" in rest:
+            search_paths = _extract_find_search_paths(rest)
+            if any(_is_guard_protected_path(sp, cur_dir, include_parent=True) for sp in search_paths):
+                return True
+    elif exe == "ditto":
+        ditto_val_flags = frozenset({"--arch", "--bom", "--password", "--rsrc", "--out"})
+        operands = _extract_runner_positionals(rest, ditto_val_flags)
+        if len(operands) >= 2:
+            dst = operands[-1]
+            if _is_guard_protected_path(dst, cur_dir, include_parent=True):
+                return True
+            if any(
+                _is_guard_protected_path(
+                    f"{dst.rstrip('/')}/{posixpath.basename(s.rstrip('/'))}", cur_dir, include_parent=True
+                )
+                for s in operands[:-1]
+            ):
+                return True
+    elif exe in TAR_BINS:
+        is_extract, tar_dir, archive_file, is_create = _extract_tar_info(rest)
+        if is_extract:
+            eff_tar_dir = tar_dir if tar_dir is not None else cur_dir
+            if eff_tar_dir and _is_guard_protected_path(eff_tar_dir, cur_dir, include_parent=True):
+                return True
+        if is_create and archive_file and _is_guard_protected_path(archive_file, cur_dir, include_parent=True):
+            return True
+    elif exe == "script":
+        j = 0
+        while j < len(rest) and rest[j].startswith("-"):
+            fl = rest[j]
+            if fl == "--":
+                j += 1
+                break
+            if fl in ("-t", "--timing", "-c", "--command"):
+                j += 2
+                continue
+            j += 1
+        if j < len(rest) and _is_guard_protected_path(rest[j], cur_dir, include_parent=True):
+            return True
 
     if exe in RUNTIME_PIPE_SINKS:
         parsed = _parse_interpreter_invocation(exe, rest)
@@ -3154,16 +3728,34 @@ def _is_guard_self_tamper(
         for code in code_blobs:
             if not _code_has_guard_mutation(code):
                 continue
-            if GUARD_PROTECTED_PATH_RE.search(code) or GUARD_PROTECTED_PARENT_INLINE_RE.search(code):
+            if _inline_code_references_protected_path(code):
                 return True
             # Relative path write while CWD is already inside a protected directory
             if cur_dir:
                 norm_cwd = _norm_exec_target(cur_dir, "")
                 if GUARD_PROTECTED_PATH_RE.search(norm_cwd):
                     return True
-                if re.search(r"(?i)(?:^|[/~])\.claude$", norm_cwd) and "settings.json" in code.lower():
+                low_code = code.lower()
+                if re.search(r"(?i)(?:^|[/~])\.claude$", norm_cwd) and (
+                    "settings.json" in low_code or "listdir" in low_code or "glob" in low_code or "*" in code
+                ):
                     return True
-                if re.search(r"(?i)(?:^|[/~])\.gemini/config$", norm_cwd) and "config.json" in code.lower():
+                if re.search(r"(?i)(?:^|[/~])\.gemini/config$", norm_cwd) and (
+                    "config.json" in low_code
+                    or "plugins" in low_code
+                    or "session-guard" in low_code
+                    or "skillvet-guard" in low_code
+                    or "listdir" in low_code
+                    or "glob" in low_code
+                ):
+                    return True
+                if re.search(r"(?i)(?:^|[/~])\.gemini/config/plugins$", norm_cwd) and (
+                    "session-guard" in low_code
+                    or "skillvet-guard" in low_code
+                    or "listdir" in low_code
+                    or "glob" in low_code
+                    or "*" in code
+                ):
                     return True
 
     return False
@@ -3197,10 +3789,657 @@ def _subst_contains_remote_fetch(inner: str, depth: int = 0) -> bool:
                 eval_args = rest[1:] if rest[0] == "--" else rest
                 if eval_args and _subst_contains_remote_fetch(" ".join(eval_args), depth + 1):
                     return True
+        for tok in op.argv:
+            inner_ps = _procsub_inner(tok, "<")
+            if inner_ps is not None and _subst_contains_remote_fetch(inner_ps, depth + 1):
+                return True
+        for r in op.in_redirs:
+            inner_ps = _procsub_inner(r, "<")
+            if inner_ps is not None and _subst_contains_remote_fetch(inner_ps, depth + 1):
+                return True
         for sub in op.subst_cmds:
             if _subst_contains_remote_fetch(sub, depth + 1):
                 return True
     return False
+
+
+def _extract_awk_shell_cmds(rest: list[str]) -> tuple[list[str], bool]:
+    """Extract shell commands passed to `awk` `system(...)` or `\"cmd\" | getline`, and report whether awk acts as a pipe exec sink."""
+    awk_vars: dict[str, str] = {}
+    prog: str | None = None
+    has_prog_file = False
+    val_flags = frozenset({"-F", "-f", "-v", "-W", "--field-separator", "--file", "--assign"})
+    i = 0
+    n = len(rest)
+    after_dd = False
+    while i < n:
+        tok = rest[i]
+        if after_dd:
+            if not has_prog_file and prog is None:
+                prog = tok
+            break
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if tok in ("-v", "--assign") and i + 1 < n:
+            m = VAR_ASSIGN_RE.match(rest[i + 1])
+            if m:
+                awk_vars[m.group(1)] = m.group(2)
+            i += 2
+            continue
+        if tok.startswith("-v") and len(tok) > 2:
+            m = VAR_ASSIGN_RE.match(tok[2:])
+            if m:
+                awk_vars[m.group(1)] = m.group(2)
+            i += 1
+            continue
+        if tok in ("-f", "--file"):
+            has_prog_file = True
+            i += 2
+            continue
+        if tok in val_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if not has_prog_file:
+            prog = tok
+        break
+
+    if not prog:
+        return [], False
+
+    # Lightweight linear lexer over awk program (separates strings, identifiers, and punctuation; skips `#` comments)
+    tokens: list[tuple[str, str]] = []  # (kind: "str"|"ident"|"op", text)
+    p = 0
+    pn = len(prog)
+    while p < pn:
+        ch = prog[p]
+        if ch in " \t\r\n":
+            p += 1
+            continue
+        if ch == "#":
+            nl = prog.find("\n", p)
+            p = pn if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            p += 1
+            buf: list[str] = []
+            while p < pn and prog[p] != '"':
+                if prog[p] == "\\" and p + 1 < pn:
+                    nxt = prog[p + 1]
+                    buf.append("\n" if nxt == "n" else ("\t" if nxt == "t" else nxt))
+                    p += 2
+                else:
+                    buf.append(prog[p])
+                    p += 1
+            if p < pn and prog[p] == '"':
+                p += 1
+            tokens.append(("str", "".join(buf)))
+            continue
+        if ch.isalpha() or ch == "_":
+            q = p + 1
+            while q < pn and (prog[q].isalnum() or prog[q] == "_"):
+                q += 1
+            tokens.append(("ident", prog[p:q]))
+            p = q
+            continue
+        tokens.append(("op", ch))
+        p += 1
+
+    cmds: list[str] = []
+    is_pipe_sink = False
+    tn = len(tokens)
+    k = 0
+    while k < tn:
+        kind, val = tokens[k]
+        # Track simple literal string variable assignments: `c = "curl ..." " | sh"`
+        if kind == "ident" and k + 2 < tn and tokens[k + 1] == ("op", "="):
+            parts: list[str] = []
+            j = k + 2
+            while j < tn and tokens[j][0] in ("str", "ident"):
+                if tokens[j][0] == "str":
+                    parts.append(tokens[j][1])
+                elif tokens[j][1] in awk_vars:
+                    parts.append(awk_vars[tokens[j][1]])
+                else:
+                    break
+                j += 1
+            if parts:
+                awk_vars[val] = "".join(parts)
+        # Inspect `system(...)`
+        if kind == "ident" and val == "system" and k + 1 < tn and tokens[k + 1] == ("op", "("):
+            is_pipe_sink = True
+            depth_p = 1
+            j = k + 2
+            arg_parts: list[str] = []
+            while j < tn and depth_p > 0:
+                tk, tv = tokens[j]
+                if tk == "op" and tv == "(":
+                    depth_p += 1
+                elif tk == "op" and tv == ")":
+                    depth_p -= 1
+                    if depth_p == 0:
+                        break
+                elif depth_p == 1:
+                    if tk == "str":
+                        arg_parts.append(tv)
+                    elif tk == "ident" and tv in awk_vars:
+                        arg_parts.append(awk_vars[tv])
+                j += 1
+            joined_arg = "".join(arg_parts).strip()
+            if joined_arg:
+                cmds.append(joined_arg)
+            k = j + 1
+            continue
+        # Inspect `"cmd" | getline` or `var | getline`
+        if kind in ("str", "ident") and k + 2 < tn and tokens[k + 1] == ("op", "|") and tokens[k + 2] == ("ident", "getline"):
+            cand = val if kind == "str" else awk_vars.get(val, "")
+            if cand.strip():
+                cmds.append(cand.strip())
+        # Inspect `print | "sh"` / `print | "/bin/bash"`
+        if kind == "op" and val == "|" and k + 1 < tn and tokens[k + 1][0] == "str":
+            pipe_target = tokens[k + 1][1].strip()
+            if pipe_target:
+                first_w = pipe_target.split(None, 1)[0]
+                if _exe_name(first_w) in (SHELL_PIPE_SINKS | RUNTIME_PIPE_SINKS):
+                    is_pipe_sink = True
+                    cmds.append(pipe_target)
+        k += 1
+    return cmds, is_pipe_sink
+
+
+def _extract_script_c_cmds(rest: list[str]) -> list[str]:
+    """Extract inline shell commands passed to Linux util-linux `script -c <cmd>` / `--command=<cmd>`."""
+    cmds: list[str] = []
+    i = 0
+    n = len(rest)
+    while i < n:
+        tok = rest[i]
+        if tok == "--":
+            break
+        if tok in ("-c", "--command") and i + 1 < n:
+            cmds.append(rest[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--command="):
+            cmds.append(tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok in ("-t", "--timing"):
+            i += 2
+            continue
+        i += 1
+    return cmds
+
+
+def _is_base64_decode_segment(exe: str, rest: list[str]) -> bool:
+    if exe in ("base64", "gbase64"):
+        for tok in rest:
+            if tok == "--":
+                break
+            if tok in ("-d", "-D", "--decode"):
+                return True
+            if tok.startswith("-") and not tok.startswith("--") and any(c in ("d", "D") for c in tok[1:]):
+                return True
+        return False
+    if exe == "openssl" and rest:
+        sub = rest[0].lower()
+        if sub == "base64":
+            return any(t in ("-d", "--decode") for t in rest[1:])
+        if sub == "enc":
+            has_b64 = any(t in ("-base64", "-a") for t in rest[1:])
+            has_dec = any(t in ("-d", "--decode") for t in rest[1:])
+            return has_b64 and has_dec
+    return False
+
+
+def _safe_b64_decode(text: str, max_bytes: int = MAX_BASE64_DECODE_BYTES) -> str | None:
+    """Safely decode a base64 payload with a strict size cap; returns None if invalid or oversized."""
+    if not text or len(text) > max_bytes * 2:
+        return None
+    cleaned = re.sub(r"\s+", "", text)
+    if not cleaned or len(cleaned) > max_bytes:
+        return None
+    rem = len(cleaned) % 4
+    if rem == 1:
+        return None
+    if rem:
+        cleaned += "=" * (4 - rem)
+    try:
+        raw = base64.b64decode(cleaned.encode("ascii"), validate=True)
+    except Exception:
+        try:
+            raw = base64.urlsafe_b64decode(cleaned.encode("ascii"))
+        except Exception:
+            return None
+    if not raw or len(raw) > max_bytes:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _unescape_printf_str(s: str) -> str:
+    """Decode common POSIX `printf` / `echo -e` backslash escapes without raising."""
+    if "\\" not in s:
+        return s
+    out: list[str] = []
+    n = len(s)
+    i = 0
+    simple = {"n": "\n", "r": "\r", "t": "\t", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "\\": "\\"}
+    hex_chars = "0123456789abcdefABCDEF"
+    oct_chars = "01234567"
+    while i < n:
+        if s[i] != "\\" or i + 1 >= n:
+            out.append(s[i])
+            i += 1
+            continue
+        esc = s[i + 1]
+        if esc in simple:
+            out.append(simple[esc])
+            i += 2
+        elif esc == "x":
+            j = i + 2
+            while j < n and j < i + 4 and s[j] in hex_chars:
+                j += 1
+            if j > i + 2:
+                out.append(chr(int(s[i + 2 : j], 16)))
+                i = j
+            else:
+                out.append("\\x")
+                i += 2
+        elif esc in oct_chars:
+            if esc == "0" and i + 4 < n and all(c in oct_chars for c in s[i + 2 : i + 5]):
+                val3 = int(s[i + 2 : i + 5], 8)
+                if val3 <= 0xFF:
+                    out.append(chr(val3))
+                    i += 5
+                    continue
+            j = i + 1
+            while j < n and j < i + 4 and s[j] in oct_chars:
+                j += 1
+            out.append(chr(int(s[i + 1 : j], 8) & 0xFF))
+            i = j
+        else:
+            out.append(s[i : i + 2])
+            i += 2
+    return "".join(out)
+
+
+def _extract_echo_printf_payload(exe: str, rest: list[str]) -> str | None:
+    """Reconstruct the stdout text emitted by `echo` or `printf` for downstream pipe inspection."""
+    if not rest:
+        return None
+    if exe == "echo":
+        i = 0
+        interpret_escapes = False
+        while i < len(rest) and re.match(r"^-[neE]+$", rest[i]):
+            for ch in rest[i][1:]:
+                if ch == "e":
+                    interpret_escapes = True
+                elif ch == "E":
+                    interpret_escapes = False
+            i += 1
+        body = " ".join(rest[i:])
+        if not body:
+            return None
+        if interpret_escapes:
+            body = _unescape_printf_str(body)
+        return body[:MAX_BASE64_DECODE_BYTES]
+
+    if exe == "printf":
+        i = 0
+        if i < len(rest) and rest[i] == "--":
+            i += 1
+        if i >= len(rest):
+            return None
+        fmt = rest[i]
+        args = rest[i + 1 :]
+        if not args:
+            return _unescape_printf_str(fmt)[:MAX_BASE64_DECODE_BYTES]
+        out: list[str] = []
+        arg_idx = 0
+        total_len = 0
+        spec_re = re.compile(r"%(%|[-+ #0]*\d*(?:\.\d+)?[sbcdiuoxXfFeEgG])")
+        # Repeat format string while args remain (POSIX printf behavior), strictly capped
+        max_passes = min(len(args) + 1, 64)
+        for _ in range(max_passes):
+            prev_idx = arg_idx
+            pos = 0
+            for m in spec_re.finditer(fmt):
+                if m.start() > pos:
+                    lit = _unescape_printf_str(fmt[pos : m.start()])
+                    out.append(lit)
+                    total_len += len(lit)
+                spec = m.group(1)
+                if spec == "%":
+                    out.append("%")
+                    total_len += 1
+                else:
+                    val = args[arg_idx] if arg_idx < len(args) else ""
+                    arg_idx += 1
+                    if spec.endswith("b"):
+                        val = _unescape_printf_str(val)
+                    out.append(val)
+                    total_len += len(val)
+                pos = m.end()
+                if total_len >= MAX_BASE64_DECODE_BYTES:
+                    break
+            if pos < len(fmt) and total_len < MAX_BASE64_DECODE_BYTES:
+                tail = _unescape_printf_str(fmt[pos:])
+                out.append(tail)
+                total_len += len(tail)
+            if total_len >= MAX_BASE64_DECODE_BYTES or arg_idx >= len(args) or arg_idx == prev_idx:
+                break
+        res = "".join(out)[:MAX_BASE64_DECODE_BYTES]
+        return res or None
+
+    return None
+
+
+def _inline_subshell_execs_stdin(code: str) -> bool:
+    """True if an inline subshell body (`sh -c '...'`) explicitly executes stdin (`eval "$(cat)"`, `source /dev/stdin`, `sh`)."""
+    return bool(_SUBSHELL_INLINE_STDIN_EXEC_RE.search(code))
+
+
+def _extract_tar_info(rest: list[str]) -> tuple[bool, str | None, str | None, bool]:
+    """Return (is_extract, chdir_target, archive_file, is_create) for `tar` invocations."""
+    is_extract = False
+    is_create = False
+    tar_dir: str | None = None
+    archive_file: str | None = None
+    i = 0
+    n = len(rest)
+    # Traditional bundled first arg without leading dash (e.g. `tar xzf a.tgz -C /tmp`)
+    if n > 0 and not rest[0].startswith("-") and re.match(r"^[A-Za-z0-9]+$", rest[0]) and "/" not in rest[0]:
+        key = rest[0]
+        if "x" in key:
+            is_extract = True
+        if "c" in key:
+            is_create = True
+        i = 1
+        if "f" in key and i < n:
+            archive_file = rest[i]
+            i += 1
+    while i < n:
+        tok = rest[i]
+        if tok == "--":
+            break
+        if tok in ("--extract", "--get"):
+            is_extract = True
+            i += 1
+            continue
+        if tok == "--create":
+            is_create = True
+            i += 1
+            continue
+        if tok in ("-C", "--directory") and i + 1 < n:
+            tar_dir = rest[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--directory="):
+            tar_dir = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            tar_dir = tok[2:]
+            i += 1
+            continue
+        if tok in ("-f", "--file") and i + 1 < n:
+            archive_file = rest[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--file="):
+            archive_file = tok.split("=", 1)[1]
+            i += 1
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            flags = tok[1:]
+            j = 0
+            consumed_next = False
+            while j < len(flags):
+                ch = flags[j]
+                if ch == "x":
+                    is_extract = True
+                elif ch == "c":
+                    is_create = True
+                elif ch == "f":
+                    if j + 1 < len(flags):
+                        archive_file = flags[j + 1 :]
+                    elif i + 1 < n:
+                        archive_file = rest[i + 1]
+                        consumed_next = True
+                    break
+                elif ch == "C":
+                    if j + 1 < len(flags):
+                        tar_dir = flags[j + 1 :]
+                    elif i + 1 < n:
+                        tar_dir = rest[i + 1]
+                        consumed_next = True
+                    break
+                j += 1
+            i += 2 if consumed_next else 1
+            continue
+        i += 1
+    return is_extract, tar_dir, archive_file, is_create
+
+
+def _extract_file_reader_inputs(exe: str, rest: list[str], in_redirs: list[str]) -> list[str]:
+    """Extract input file paths read by `cat`/`head`/`tail`/`tac`/`dd`/`base64`."""
+    files: list[str] = [r for r in in_redirs if r and not r.startswith("<(")]
+    if exe == "dd":
+        for t in rest:
+            if t.startswith("if=") and len(t) > 3:
+                files.append(t[3:])
+        return files
+    val_flags: frozenset[str]
+    if exe in ("head", "tail"):
+        val_flags = frozenset({"-n", "-c", "--lines", "--bytes", "-s", "--sleep-interval", "--pid"})
+    elif exe in ("base64", "gbase64"):
+        val_flags = frozenset({"-w", "--wrap", "-b", "--break", "-o", "--output"})
+    else:
+        val_flags = frozenset()
+    i = 0
+    n = len(rest)
+    after_dd = False
+    while i < n:
+        tok = rest[i]
+        if after_dd:
+            if tok != "-":
+                files.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if exe in ("base64", "gbase64") and tok in ("-i", "--input") and i + 1 < n:
+            if rest[i + 1] != "-":
+                files.append(rest[i + 1])
+            i += 2
+            continue
+        if tok in val_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if tok != "-":
+            files.append(tok)
+        i += 1
+    return files
+
+
+def _target_in_fetched_dirs(exec_target: str, fetched_dirs: set[str]) -> bool:
+    if not exec_target or not fetched_dirs:
+        return False
+    for fd in fetched_dirs:
+        if fd in ("", "."):
+            if not exec_target.startswith(("/", "~", "$", "%", "..")):
+                return True
+        else:
+            prefix = fd.rstrip("/")
+            if exec_target == prefix or exec_target.startswith(prefix + "/"):
+                return True
+    return False
+
+
+def _expand_shell_vars_in_token(tok: str, shell_vars: dict[str, str]) -> str:
+    if not shell_vars or "$" not in tok:
+        return tok
+
+    def _sub(m: re.Match[str]) -> str:
+        name = m.group(1) or m.group(2)
+        return shell_vars[name] if name in shell_vars else m.group(0)
+
+    return _SHELL_VAR_REF_RE.sub(_sub, tok)
+
+
+def _update_shell_vars(argv: list[str], shell_vars: dict[str, str]) -> dict[str, str]:
+    """Track simple literal shell variable assignments; returns effective per-op variable mapping."""
+    if not argv:
+        return shell_vars
+    cmd0 = _exe_name(argv[0])
+    if cmd0 == "unset":
+        for tok in argv[1:]:
+            if not tok.startswith("-"):
+                shell_vars.pop(tok, None)
+        return shell_vars
+
+    idx = 0
+    is_decl = False
+    if cmd0 in SHELL_DECL_KEYWORDS:
+        is_decl = True
+        idx = 1
+        while idx < len(argv) and argv[idx].startswith("-"):
+            idx += 1
+
+    assigns: list[tuple[str, str]] = []
+    while idx < len(argv):
+        m = VAR_ASSIGN_RE.match(argv[idx])
+        if not m:
+            break
+        assigns.append((m.group(1), m.group(2)))
+        idx += 1
+
+    if not assigns:
+        return shell_vars
+
+    # If there is a command token after `VAR=val`, assignments scope ONLY to this command (inline env)
+    has_trailing_cmd = (not is_decl) and (idx < len(argv))
+    target_map = dict(shell_vars) if has_trailing_cmd else shell_vars
+
+    for var_name, raw_val in assigns:
+        if "$(" in raw_val or "`" in raw_val or MKTEMP_ASSIGN_VAL_RE.match(raw_val):
+            target_map.pop(var_name, None)
+            continue
+        expanded = _expand_shell_vars_in_token(raw_val, target_map)
+        if "$" in expanded or len(expanded) > MAX_SHELL_VAR_LEN:
+            target_map.pop(var_name, None)
+            continue
+        if len(target_map) < MAX_SHELL_VARS or var_name in target_map:
+            target_map[var_name] = expanded
+
+    return target_map
+
+
+def _classify_read_files_taint(
+    read_files: list[str],
+    *,
+    cur_dir: str,
+    in_temp_dir: bool,
+    fetched_to_temp: bool,
+    fetched_targets: set[str],
+    fetched_dirs: set[str],
+    mktemp_vars: dict[str, int],
+    block_temp_exec: bool,
+) -> str:
+    """Return rule code (`TEMP_DIR_FETCH_AND_EXEC` | `REMOTE_FETCH_AND_EXEC` | `TEMP_DIR_DIRECT_EXEC`) or ''."""
+    for rf in read_files:
+        norm_rf = _norm_exec_target(rf, cur_dir)
+        is_tmp = (
+            _is_temp_path(rf)
+            or _is_temp_path(norm_rf)
+            or _is_mktemp_var_ref(rf, mktemp_vars)
+            or (in_temp_dir and not re.match(r"^(?:[/~$%]|[A-Za-z]:[\\/])", rf))
+        )
+        is_fetched = (
+            (norm_rf and norm_rf in fetched_targets)
+            or (norm_rf and _target_in_fetched_dirs(norm_rf, fetched_dirs))
+            or (fetched_to_temp and is_tmp)
+        )
+        if is_fetched:
+            return "TEMP_DIR_FETCH_AND_EXEC" if is_tmp else "REMOTE_FETCH_AND_EXEC"
+        if block_temp_exec and is_tmp:
+            return "TEMP_DIR_DIRECT_EXEC"
+    return ""
+
+
+def _subst_reads_tainted_file(
+    sc: str,
+    *,
+    cur_dir: str,
+    in_temp_dir: bool,
+    fetched_to_temp: bool,
+    fetched_targets: set[str],
+    fetched_dirs: set[str],
+    mktemp_vars: dict[str, int],
+    shell_vars: dict[str, str],
+    block_temp_exec: bool,
+) -> str:
+    """Check if command substitution text (`cat /tmp/a.sh`, `</tmp/a.sh`, `head /tmp/a.sh`) reads a tainted/temp file."""
+    for sub_op in _parse_command_ops(sc):
+        sub_argv = [_expand_shell_vars_in_token(t, shell_vars) for t in sub_op.argv]
+        sub_in = [_expand_shell_vars_in_token(r, shell_vars) for r in sub_op.in_redirs]
+        sub_core, sub_dir = _strip_leading_wrappers_with_chdir(sub_argv, cur_dir)
+        sub_in_temp = in_temp_dir if sub_dir == cur_dir else (_is_temp_dir(sub_dir) or _is_mktemp_var_ref(sub_dir, mktemp_vars))
+        read_files: list[str] = []
+        if not sub_core and sub_in:
+            # Bash fast file read idiom `$(</tmp/a.sh)`
+            read_files = [r for r in sub_in if r and not r.startswith("<(")]
+        elif sub_core:
+            sub_exe = _exe_name(sub_core[0])
+            if sub_exe in FILE_READER_BINS:
+                read_files = _extract_file_reader_inputs(sub_exe, sub_core[1:], sub_in)
+        if read_files:
+            kind = _classify_read_files_taint(
+                read_files,
+                cur_dir=sub_dir,
+                in_temp_dir=sub_in_temp,
+                fetched_to_temp=fetched_to_temp,
+                fetched_targets=fetched_targets,
+                fetched_dirs=fetched_dirs,
+                mktemp_vars=mktemp_vars,
+                block_temp_exec=block_temp_exec,
+            )
+            if kind:
+                return kind
+    return ""
+
+
+def _taint_rule_reason(rule_code: str) -> tuple[str, str]:
+    if rule_code == "TEMP_DIR_FETCH_AND_EXEC":
+        return (
+            "TEMP_DIR_FETCH_AND_EXEC",
+            "skillvet guard blocked downloading remote content into a temporary "
+            "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
+            "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
+            "only after explicit human approval.",
+        )
+    if rule_code == "REMOTE_FETCH_AND_EXEC":
+        return (
+            "REMOTE_FETCH_AND_EXEC",
+            "skillvet guard blocked downloading a remote file and executing it in the "
+            "same command (`curl/wget -o <file> && exec <file>`). Inspect the downloaded "
+            "file read-only first, or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
+        )
+    return (
+        "TEMP_DIR_DIRECT_EXEC",
+        "skillvet strict guard blocked executing a script or binary from a "
+        "temporary directory (`noexec`-style protection). Move vetted scripts "
+        "into the workspace or set SKILLVET_HOOK_DISABLE=1 after human approval.",
+    )
 
 
 def _procsub_contains_remote_fetch(inner: str) -> bool:
@@ -3323,6 +4562,7 @@ def check_segment(
     block_temp_exec: bool = False,
     cur_dir: str = "",
     subst_cmds: list[str] | None = None,
+    shell_vars: dict[str, str] | None = None,
 ) -> tuple[str, str] | None:
     """Inspect a single shell command segment.
 
@@ -3330,7 +4570,7 @@ def check_segment(
     """
     if depth > MAX_UNWRAP_DEPTH:
         return None
-    core = _strip_leading_wrappers(seg)
+    core, cur_dir = _strip_leading_wrappers_with_chdir(seg, cur_dir)
     if not core:
         return None
 
@@ -3375,7 +4615,7 @@ def check_segment(
         eval_args = rest[1:] if rest[0] == "--" else rest
         if eval_args:
             hit = _inspect_command_depth(
-                " ".join(eval_args), depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir
+                " ".join(eval_args), depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir, initial_vars=shell_vars
             )
             if hit:
                 return hit
@@ -3385,7 +4625,7 @@ def check_segment(
         parsed_sub = _parse_interpreter_invocation(exe, rest)
         if parsed_sub.mode == "inline" and parsed_sub.inline_code:
             hit = _inspect_command_depth(
-                parsed_sub.inline_code, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir
+                parsed_sub.inline_code, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir, initial_vars=shell_vars
             )
             if hit:
                 return hit
@@ -3396,10 +4636,29 @@ def check_segment(
         if parsed_osa.mode == "inline" and parsed_osa.inline_code:
             for inner_cmd in _extract_osascript_shell_cmds(parsed_osa.inline_code):
                 hit = _inspect_command_depth(
-                    inner_cmd, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir
+                    inner_cmd, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir, initial_vars=shell_vars
                 )
                 if hit:
                     return hit
+
+    # Inspect `awk` programs containing `system(...)` or `"cmd" | getline`
+    if exe in AWK_BINS and rest:
+        awk_cmds, _ = _extract_awk_shell_cmds(rest)
+        for inner_cmd in awk_cmds:
+            hit = _inspect_command_depth(
+                inner_cmd, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir, initial_vars=shell_vars
+            )
+            if hit:
+                return hit
+
+    # Inspect Linux `script -c <cmd>`
+    if exe == "script" and rest:
+        for inner_cmd in _extract_script_c_cmds(rest):
+            hit = _inspect_command_depth(
+                inner_cmd, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir, initial_vars=shell_vars
+            )
+            if hit:
+                return hit
 
     # Recursively inspect `find ... -exec <cmd> \;` / `-execdir` / `-ok` / `-okdir`
     if exe == "find" and rest:
@@ -3655,48 +4914,28 @@ def _check_exec_targets(
     mktemp_vars: dict[str, int],
     fetched_to_temp: bool,
     fetched_targets: set[str],
+    fetched_dirs: set[str] | None = None,
     cur_dir: str,
     block_temp_exec: bool,
     in_redirs: list[str] | None = None,
 ) -> tuple[str, str] | None:
-    """Check whether a command executes a temp-dir file, mktemp variable, or freshly fetched target."""
+    """Check whether a command executes a temp-dir file, mktemp variable, or freshly fetched target/extracted dir."""
     if not target_core:
         return None
+    fdirs = fetched_dirs or set()
     is_temp_exec = _is_temp_exec_segment(target_core, in_temp_dir, mktemp_vars, in_redirs=in_redirs)
     if is_temp_exec and fetched_to_temp:
-        return (
-            "TEMP_DIR_FETCH_AND_EXEC",
-            "skillvet guard blocked downloading remote content into a temporary "
-            "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
-            "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
-            "only after explicit human approval.",
-        )
+        return _taint_rule_reason("TEMP_DIR_FETCH_AND_EXEC")
 
-    if fetched_targets:
+    if fetched_targets or fdirs:
         exec_target = _extract_exec_target(target_core, cur_dir, in_redirs=in_redirs)
-        if exec_target and exec_target in fetched_targets:
+        if exec_target and (exec_target in fetched_targets or _target_in_fetched_dirs(exec_target, fdirs)):
             if _is_temp_path(exec_target) or in_temp_dir or _is_mktemp_var_ref(exec_target, mktemp_vars):
-                return (
-                    "TEMP_DIR_FETCH_AND_EXEC",
-                    "skillvet guard blocked downloading remote content into a temporary "
-                    "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
-                    "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
-                    "only after explicit human approval.",
-                )
-            return (
-                "REMOTE_FETCH_AND_EXEC",
-                "skillvet guard blocked downloading a remote file and executing it in the "
-                "same command (`curl/wget -o <file> && exec <file>`). Inspect the downloaded "
-                "file read-only first, or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
-            )
+                return _taint_rule_reason("TEMP_DIR_FETCH_AND_EXEC")
+            return _taint_rule_reason("REMOTE_FETCH_AND_EXEC")
 
     if is_temp_exec and block_temp_exec:
-        return (
-            "TEMP_DIR_DIRECT_EXEC",
-            "skillvet strict guard blocked executing a script or binary from a "
-            "temporary directory (`noexec`-style protection). Move vetted scripts "
-            "into the workspace or set SKILLVET_HOOK_DISABLE=1 after human approval.",
-        )
+        return _taint_rule_reason("TEMP_DIR_DIRECT_EXEC")
 
     # Also inspect 1-level inline subshell (e.g. `find /tmp -exec sh -c 'sh {}' \;` or `sh -c 'sh "$1"' _ /tmp/a.sh`)
     exe = _exe_name(target_core[0])
@@ -3705,42 +4944,21 @@ def _check_exec_targets(
         parsed = _parse_interpreter_invocation(exe, rest)
         if parsed.mode == "inline" and parsed.inline_code:
             for inner_op in _parse_command_ops(parsed.inline_code):
-                inner_core = _strip_leading_wrappers(inner_op.argv)
+                inner_core, inner_dir = _strip_leading_wrappers_with_chdir(inner_op.argv, cur_dir)
                 if not inner_core:
                     continue
-                inner_is_temp = _is_temp_exec_segment(inner_core, in_temp_dir, mktemp_vars, in_redirs=inner_op.in_redirs)
+                inner_in_temp = in_temp_dir if inner_dir == cur_dir else (_is_temp_dir(inner_dir) or _is_mktemp_var_ref(inner_dir, mktemp_vars))
+                inner_is_temp = _is_temp_exec_segment(inner_core, inner_in_temp, mktemp_vars, in_redirs=inner_op.in_redirs)
                 if inner_is_temp and fetched_to_temp:
-                    return (
-                        "TEMP_DIR_FETCH_AND_EXEC",
-                        "skillvet guard blocked downloading remote content into a temporary "
-                        "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
-                        "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
-                        "only after explicit human approval.",
-                    )
-                if fetched_targets:
-                    inner_target = _extract_exec_target(inner_core, cur_dir, in_redirs=inner_op.in_redirs)
-                    if inner_target and inner_target in fetched_targets:
-                        if _is_temp_path(inner_target) or in_temp_dir or _is_mktemp_var_ref(inner_target, mktemp_vars):
-                            return (
-                                "TEMP_DIR_FETCH_AND_EXEC",
-                                "skillvet guard blocked downloading remote content into a temporary "
-                                "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
-                                "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
-                                "only after explicit human approval.",
-                            )
-                        return (
-                            "REMOTE_FETCH_AND_EXEC",
-                            "skillvet guard blocked downloading a remote file and executing it in the "
-                            "same command (`curl/wget -o <file> && exec <file>`). Inspect the downloaded "
-                            "file read-only first, or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
-                        )
+                    return _taint_rule_reason("TEMP_DIR_FETCH_AND_EXEC")
+                if fetched_targets or fdirs:
+                    inner_target = _extract_exec_target(inner_core, inner_dir, in_redirs=inner_op.in_redirs)
+                    if inner_target and (inner_target in fetched_targets or _target_in_fetched_dirs(inner_target, fdirs)):
+                        if _is_temp_path(inner_target) or inner_in_temp or _is_mktemp_var_ref(inner_target, mktemp_vars):
+                            return _taint_rule_reason("TEMP_DIR_FETCH_AND_EXEC")
+                        return _taint_rule_reason("REMOTE_FETCH_AND_EXEC")
                 if inner_is_temp and block_temp_exec:
-                    return (
-                        "TEMP_DIR_DIRECT_EXEC",
-                        "skillvet strict guard blocked executing a script or binary from a "
-                        "temporary directory (`noexec`-style protection). Move vetted scripts "
-                        "into the workspace or set SKILLVET_HOOK_DISABLE=1 after human approval.",
-                    )
+                    return _taint_rule_reason("TEMP_DIR_DIRECT_EXEC")
             # Positional args passed to inline subshell (e.g. `sh -c 'sh "$1"' _ /tmp/a.sh`)
             if parsed.remaining_args and re.search(r"\$[0-9@*]|\$\{[0-9@*]\}", parsed.inline_code):
                 for arg in parsed.remaining_args:
@@ -3749,35 +4967,13 @@ def _check_exec_targets(
                     norm_arg = _norm_exec_target(arg, cur_dir)
                     is_tmp_arg = _is_temp_path(arg) or _is_mktemp_var_ref(arg, mktemp_vars)
                     if is_tmp_arg and fetched_to_temp:
-                        return (
-                            "TEMP_DIR_FETCH_AND_EXEC",
-                            "skillvet guard blocked downloading remote content into a temporary "
-                            "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
-                            "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
-                            "only after explicit human approval.",
-                        )
-                    if norm_arg and norm_arg in fetched_targets:
+                        return _taint_rule_reason("TEMP_DIR_FETCH_AND_EXEC")
+                    if norm_arg and (norm_arg in fetched_targets or _target_in_fetched_dirs(norm_arg, fdirs)):
                         if is_tmp_arg or in_temp_dir:
-                            return (
-                                "TEMP_DIR_FETCH_AND_EXEC",
-                                "skillvet guard blocked downloading remote content into a temporary "
-                                "directory and executing it (`curl/wget -> /tmp -> exec`). Inspect the "
-                                "downloaded file read-only before running, or set SKILLVET_HOOK_DISABLE=1 "
-                                "only after explicit human approval.",
-                            )
-                        return (
-                            "REMOTE_FETCH_AND_EXEC",
-                            "skillvet guard blocked downloading a remote file and executing it in the "
-                            "same command (`curl/wget -o <file> && exec <file>`). Inspect the downloaded "
-                            "file read-only first, or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
-                        )
+                            return _taint_rule_reason("TEMP_DIR_FETCH_AND_EXEC")
+                        return _taint_rule_reason("REMOTE_FETCH_AND_EXEC")
                     if is_tmp_arg and block_temp_exec:
-                        return (
-                            "TEMP_DIR_DIRECT_EXEC",
-                            "skillvet strict guard blocked executing a script or binary from a "
-                            "temporary directory (`noexec`-style protection). Move vetted scripts "
-                            "into the workspace or set SKILLVET_HOOK_DISABLE=1 after human approval.",
-                        )
+                        return _taint_rule_reason("TEMP_DIR_DIRECT_EXEC")
     return None
 
 
@@ -3869,6 +5065,7 @@ def _inspect_command_depth(
     *,
     block_temp_exec: bool = False,
     cwd: str | None = None,
+    initial_vars: dict[str, str] | None = None,
 ) -> tuple[str, str] | None:
     if depth > MAX_UNWRAP_DEPTH or not cmd or not cmd.strip():
         return None
@@ -3879,31 +5076,53 @@ def _inspect_command_depth(
     in_temp_dir = _is_temp_dir(cur_dir) if cur_dir else False
     fetched_to_temp = False
     fetched_targets: set[str] = set()
+    fetched_dirs: set[str] = set()
     mktemp_vars: dict[str, int] = {}
+    shell_vars: dict[str, str] = dict(initial_vars) if initial_vars else {}
     pipe_has_remote_fetch = False
-    pipe_heredocs: list[str] = []
+    pipe_fetched_kind = ""
+    pipe_stdin_payloads: list[str] = []
     pipe_arg_tokens: list[str] = []
 
-    subshell_dir_stack: list[tuple[str, str, bool]] = []
-    group_fetch_stack: list[bool] = []
+    subshell_dir_stack: list[tuple[str, str, bool, dict[str, str]]] = []
+    # Each group frame: [incoming_remote_fetch: bool, incoming_fetched_kind: str, produced_remote_fetch: bool]
+    group_state_stack: list[list[Any]] = []
 
     for op in ops:
-        argv = op.argv
-        out_redirs = op.out_redirs
-        in_redirs = op.in_redirs
+        raw_argv = op.argv
         heredocs = op.heredocs
         subst_cmds = op.subst_cmds
         next_op = op.next_op
 
         for _ in range(op.subshell_opens):
-            subshell_dir_stack.append((cur_dir, prev_dir, in_temp_dir))
+            subshell_dir_stack.append((cur_dir, prev_dir, in_temp_dir, dict(shell_vars)))
         for _ in range(op.group_opens):
-            group_fetch_stack.append(False)
+            group_state_stack.append([pipe_has_remote_fetch, pipe_fetched_kind, False])
 
-        _update_mktemp_vars(argv, mktemp_vars)
-        core = _strip_leading_wrappers(argv)
+        _update_mktemp_vars(raw_argv, mktemp_vars)
+        op_vars = _update_shell_vars(raw_argv, shell_vars)
 
-        if _is_guard_self_tamper(core, out_redirs, cur_dir=cur_dir, heredocs=heredocs):
+        # Expand tracked literal variables in command args and redirections (never rewriting leading VAR= LHS)
+        argv = list(raw_argv)
+        if op_vars:
+            exp_idx = 0
+            if argv and _exe_name(argv[0]) in SHELL_DECL_KEYWORDS:
+                exp_idx = len(argv)  # Already expanded inside `_update_shell_vars`
+            else:
+                while exp_idx < len(argv) and ENV_ASSIGN_RE.match(argv[exp_idx]):
+                    exp_idx += 1
+            for k in range(exp_idx, len(argv)):
+                argv[k] = _expand_shell_vars_in_token(argv[k], op_vars)
+            out_redirs = [_expand_shell_vars_in_token(r, op_vars) for r in op.out_redirs]
+            in_redirs = [_expand_shell_vars_in_token(r, op_vars) for r in op.in_redirs]
+        else:
+            out_redirs = op.out_redirs
+            in_redirs = op.in_redirs
+
+        core, op_dir = _strip_leading_wrappers_with_chdir(argv, cur_dir)
+        op_in_temp = in_temp_dir if op_dir == cur_dir else (_is_temp_dir(op_dir) or _is_mktemp_var_ref(op_dir, mktemp_vars))
+
+        if _is_guard_self_tamper(core, out_redirs, cur_dir=op_dir, heredocs=heredocs):
             return (
                 "GUARD_SELF_TAMPER",
                 "skillvet guard blocked modifying or uninstalling PreToolUse hook configuration "
@@ -3924,13 +5143,17 @@ def _inspect_command_depth(
                             "(`< (curl/wget ...)`). Download and inspect the script read-only first, "
                             "or set SKILLVET_HOOK_DISABLE=1 only after explicit human approval.",
                         )
-                    hit_in = _inspect_command_depth(inner_in, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir)
+                    hit_in = _inspect_command_depth(
+                        inner_in, depth + 1, block_temp_exec=block_temp_exec, cwd=op_dir, initial_vars=op_vars
+                    )
                     if hit_in:
                         return hit_in
             for r in out_redirs:
                 inner_out = _procsub_inner(r, ">")
                 if inner_out is not None:
-                    hit_out = _inspect_command_depth(inner_out, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir)
+                    hit_out = _inspect_command_depth(
+                        inner_out, depth + 1, block_temp_exec=block_temp_exec, cwd=op_dir, initial_vars=op_vars
+                    )
                     if hit_out:
                         return hit_out
 
@@ -3941,14 +5164,39 @@ def _inspect_command_depth(
                 core,
                 depth=depth,
                 block_temp_exec=block_temp_exec,
-                cur_dir=cur_dir,
+                cur_dir=op_dir,
                 subst_cmds=subst_cmds,
+                shell_vars=op_vars,
             )
             if hit:
                 return hit
 
+            # Check `eval "$(cat /tmp/a.sh)"` / `bash -c "$(</tmp/a.sh)"` reading tainted or temp files
+            exe_sub = _exe_name(core[0])
+            if exe_sub in SCRIPT_EXECUTORS and core[1:] and subst_cmds:
+                exec_texts = _executor_exec_texts(exe_sub, core[1:])
+                if exec_texts:
+                    joined_exec = "\n".join(exec_texts)
+                    for sc in subst_cmds:
+                        if f"$({sc})" in joined_exec or f"`{sc}`" in joined_exec:
+                            taint_rule = _subst_reads_tainted_file(
+                                sc,
+                                cur_dir=op_dir,
+                                in_temp_dir=op_in_temp,
+                                fetched_to_temp=fetched_to_temp,
+                                fetched_targets=fetched_targets,
+                                fetched_dirs=fetched_dirs,
+                                mktemp_vars=mktemp_vars,
+                                shell_vars=op_vars,
+                                block_temp_exec=block_temp_exec,
+                            )
+                            if taint_rule:
+                                return _taint_rule_reason(taint_rule)
+
         for sc in subst_cmds:
-            hit_sc = _inspect_command_depth(sc, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir)
+            hit_sc = _inspect_command_depth(
+                sc, depth + 1, block_temp_exec=block_temp_exec, cwd=op_dir, initial_vars=op_vars
+            )
             if hit_sc:
                 return hit_sc
 
@@ -3963,7 +5211,7 @@ def _inspect_command_depth(
                     if parsed_hd.mode == "stdin":
                         for body in heredocs:
                             hit_hd = _inspect_command_depth(
-                                body, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir
+                                body, depth + 1, block_temp_exec=block_temp_exec, cwd=op_dir, initial_vars=op_vars
                             )
                             if hit_hd:
                                 return hit_hd
@@ -3973,7 +5221,7 @@ def _inspect_command_depth(
                         for body in heredocs:
                             for inner_cmd in _extract_osascript_shell_cmds(body):
                                 hit_hd = _inspect_command_depth(
-                                    inner_cmd, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir
+                                    inner_cmd, depth + 1, block_temp_exec=block_temp_exec, cwd=op_dir, initial_vars=op_vars
                                 )
                                 if hit_hd:
                                     return hit_hd
@@ -3997,28 +5245,41 @@ def _inspect_command_depth(
             # Propagate tainted downloaded files across `mv` and `cp`
             if exe in ("mv", "cp") and (fetched_targets or fetched_to_temp):
                 fetched_to_temp = _propagate_mv_cp_taint(
-                    rest, cur_dir, in_temp_dir, fetched_to_temp, fetched_targets, mktemp_vars
+                    rest, op_dir, op_in_temp, fetched_to_temp, fetched_targets, mktemp_vars
                 )
 
-            # Pipeline heredoc execution (`cat <<'EOF' | sh`)
-            if pipe_heredocs:
-                if exe in SUBSHELL_BINS and _parse_interpreter_invocation(exe, rest).mode == "stdin":
-                    for body in pipe_heredocs:
-                        hit_ph = _inspect_command_depth(
-                            body, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir
-                        )
-                        if hit_ph:
-                            return hit_ph
+            # Pipeline stdin payload execution (`cat <<'EOF' | sh`, `echo '...' | sh`, `echo '<b64>' | base64 -d | sh`, `cat <<'EOF' | python3`)
+            if pipe_stdin_payloads:
+                if exe in SUBSHELL_BINS:
+                    parsed_ps = _parse_interpreter_invocation(exe, rest)
+                    if parsed_ps.mode == "stdin" or (
+                        parsed_ps.mode == "inline"
+                        and parsed_ps.inline_code
+                        and _inline_subshell_execs_stdin(parsed_ps.inline_code)
+                    ):
+                        for body in pipe_stdin_payloads:
+                            hit_ph = _inspect_command_depth(
+                                body, depth + 1, block_temp_exec=block_temp_exec, cwd=op_dir, initial_vars=op_vars
+                            )
+                            if hit_ph:
+                                return hit_ph
                 elif exe == "osascript" and _parse_interpreter_invocation("osascript", rest).mode == "stdin":
-                    for body in pipe_heredocs:
+                    for body in pipe_stdin_payloads:
                         for inner_cmd in _extract_osascript_shell_cmds(body):
                             hit_ph = _inspect_command_depth(
-                                inner_cmd, depth + 1, block_temp_exec=block_temp_exec, cwd=cur_dir
+                                inner_cmd, depth + 1, block_temp_exec=block_temp_exec, cwd=op_dir, initial_vars=op_vars
                             )
                             if hit_ph:
                                 return hit_ph
                 elif exe in RUNTIME_PIPE_SINKS and _parse_interpreter_invocation(exe, rest).mode == "stdin":
-                    for body in pipe_heredocs:
+                    if _is_guard_self_tamper(core, out_redirs, cur_dir=op_dir, heredocs=pipe_stdin_payloads):
+                        return (
+                            "GUARD_SELF_TAMPER",
+                            "skillvet guard blocked modifying or uninstalling PreToolUse hook configuration "
+                            "via piped script payload. Perform hook changes manually in your own terminal, or "
+                            "set SKILLVET_HOOK_DISABLE=1 only after explicit human approval.",
+                        )
+                    for body in pipe_stdin_payloads:
                         if _is_inline_remote_fetch_exec_code(exe, body):
                             return (
                                 "INLINE_REMOTE_FETCH_EXEC",
@@ -4026,8 +5287,15 @@ def _inspect_command_depth(
                                 "Inspect the remote payload read-only first, or set "
                                 "SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
                             )
+                elif _is_base64_decode_segment(exe, rest) and next_op in PIPE_OPS:
+                    decoded_payloads: list[str] = []
+                    for body in pipe_stdin_payloads:
+                        dec = _safe_b64_decode(body)
+                        if dec:
+                            decoded_payloads.append(dec)
+                    pipe_stdin_payloads = decoded_payloads
 
-            # Pipeline check: remote fetch -> ... -> shell/runtime interpreter (or tee / dd / xargs / redirect)
+            # Pipeline check: remote fetch -> ... -> shell/runtime interpreter (or tee / dd / xargs / tar -x / redirect)
             if pipe_has_remote_fetch:
                 if _is_pipe_exec_sink(exe, rest):
                     return (
@@ -4054,6 +5322,22 @@ def _inspect_command_depth(
                             "or set SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
                         )
 
+                # Track `curl ... | tar -x... -C <dir>` target directory taint
+                if exe in TAR_BINS:
+                    is_extract, tar_dir, _, _ = _extract_tar_info(rest)
+                    if is_extract:
+                        eff_tar_dir = tar_dir if tar_dir is not None else (op_dir or ".")
+                        norm_tar_dir = _norm_exec_target(eff_tar_dir, op_dir)
+                        if norm_tar_dir:
+                            fetched_dirs.add(norm_tar_dir)
+                        if (
+                            _is_temp_dir(eff_tar_dir)
+                            or _is_temp_path(eff_tar_dir)
+                            or _is_mktemp_var_ref(eff_tar_dir, mktemp_vars)
+                            or (tar_dir is None and op_in_temp)
+                        ):
+                            fetched_to_temp = True
+
                 pipe_out_targets: list[str] = list(out_redirs)
                 if exe == "tee":
                     pipe_out_targets.extend(
@@ -4064,17 +5348,49 @@ def _inspect_command_depth(
                 for pt in pipe_out_targets:
                     if pt.startswith(">("):
                         continue
-                    norm = _norm_exec_target(pt, cur_dir)
+                    norm = _norm_exec_target(pt, op_dir)
                     if norm:
                         fetched_targets.add(norm)
-                    if _is_temp_path(pt) or _is_temp_dir(pt) or _is_mktemp_var_ref(pt, mktemp_vars) or in_temp_dir:
+                    if _is_temp_path(pt) or _is_temp_dir(pt) or _is_mktemp_var_ref(pt, mktemp_vars) or op_in_temp:
                         fetched_to_temp = True
+
+            # Pipeline check: tainted/temp file reader (`cat`/`head`/`tail`) -> ... -> shell/runtime sink
+            if pipe_fetched_kind:
+                if _is_pipe_exec_sink(exe, rest) or (exe == "xargs" and _is_xargs_pipe_exec_sink(rest)):
+                    return _taint_rule_reason(pipe_fetched_kind)
+                for tok in list(rest) + list(out_redirs):
+                    inner_out = _procsub_inner(tok, ">")
+                    if inner_out is not None and _procsub_is_pipe_sink(inner_out):
+                        return _taint_rule_reason(pipe_fetched_kind)
+
+            # Track `tar -xf <fetched_archive> -C <dir>` directory taint across non-piped steps too
+            if exe in TAR_BINS and (fetched_targets or fetched_to_temp or fetched_dirs):
+                is_extract, tar_dir, archive_file, _ = _extract_tar_info(rest)
+                if is_extract and archive_file and archive_file != "-":
+                    norm_arch = _norm_exec_target(archive_file, op_dir)
+                    is_tmp_arch = _is_temp_path(archive_file) or _is_mktemp_var_ref(archive_file, mktemp_vars)
+                    if (
+                        (norm_arch and norm_arch in fetched_targets)
+                        or (norm_arch and _target_in_fetched_dirs(norm_arch, fetched_dirs))
+                        or (fetched_to_temp and is_tmp_arch)
+                    ):
+                        eff_tar_dir = tar_dir if tar_dir is not None else (op_dir or ".")
+                        norm_tar_dir = _norm_exec_target(eff_tar_dir, op_dir)
+                        if norm_tar_dir:
+                            fetched_dirs.add(norm_tar_dir)
+                        if (
+                            _is_temp_dir(eff_tar_dir)
+                            or _is_temp_path(eff_tar_dir)
+                            or _is_mktemp_var_ref(eff_tar_dir, mktemp_vars)
+                            or (tar_dir is None and op_in_temp)
+                        ):
+                            fetched_to_temp = True
 
             if _is_remote_fetch(exe, rest):
                 if next_op in PIPE_OPS:
                     pipe_has_remote_fetch = True
-                if group_fetch_stack:
-                    group_fetch_stack[-1] = True
+                if group_state_stack:
+                    group_state_stack[-1][2] = True
                 # Catch `curl ... > >(sh)` directly on the fetch segment
                 for r in out_redirs:
                     inner_out = _procsub_inner(r, ">")
@@ -4085,21 +5401,51 @@ def _inspect_command_depth(
                             "execution (`> >(sh)`). Download and inspect read-only first, or set "
                             "SKILLVET_HOOK_DISABLE=1 after explicit human approval.",
                         )
-                if _fetch_targets_temp_dir(exe, rest, out_redirs, in_temp_dir, mktemp_vars):
+                if _fetch_targets_temp_dir(exe, rest, out_redirs, op_in_temp, mktemp_vars):
                     fetched_to_temp = True
-                fetched_targets.update(_extract_fetch_targets(exe, rest, out_redirs, cur_dir))
+                fetched_targets.update(_extract_fetch_targets(exe, rest, out_redirs, op_dir))
 
-            if heredocs and next_op in PIPE_OPS and exe not in SUBSHELL_BINS and exe not in RUNTIME_PIPE_SINKS:
-                pipe_heredocs.extend(heredocs)
+            # File-reader taint propagation (`cat /tmp/a.sh | sh`, `head -n 50 /tmp/a.sh | bash`)
+            if next_op in PIPE_OPS and exe in FILE_READER_BINS:
+                read_files = _extract_file_reader_inputs(exe, rest, in_redirs)
+                if read_files:
+                    rf_kind = _classify_read_files_taint(
+                        read_files,
+                        cur_dir=op_dir,
+                        in_temp_dir=op_in_temp,
+                        fetched_to_temp=fetched_to_temp,
+                        fetched_targets=fetched_targets,
+                        fetched_dirs=fetched_dirs,
+                        mktemp_vars=mktemp_vars,
+                        block_temp_exec=block_temp_exec,
+                    )
+                    if rf_kind:
+                        pipe_fetched_kind = rf_kind
 
-            # Check execution from temporary directory (including mktemp variables) or of a freshly fetched file
+            # Queue heredoc / `echo` / `printf` payloads for downstream pipe consumers (`| sh`, `| base64 -d | sh`, `| python3`)
+            if next_op in PIPE_OPS:
+                if heredocs and exe not in SUBSHELL_BINS and exe not in RUNTIME_PIPE_SINKS:
+                    if _is_base64_decode_segment(exe, rest):
+                        for body in heredocs:
+                            dec = _safe_b64_decode(body)
+                            if dec:
+                                pipe_stdin_payloads.append(dec)
+                    else:
+                        pipe_stdin_payloads.extend(heredocs)
+                elif exe in ("echo", "printf"):
+                    ep_payload = _extract_echo_printf_payload(exe, rest)
+                    if ep_payload:
+                        pipe_stdin_payloads.append(ep_payload)
+
+            # Check execution from temporary directory (including mktemp variables) or of a freshly fetched file/dir
             hit_exec = _check_exec_targets(
                 core,
-                in_temp_dir=in_temp_dir,
+                in_temp_dir=op_in_temp,
                 mktemp_vars=mktemp_vars,
                 fetched_to_temp=fetched_to_temp,
                 fetched_targets=fetched_targets,
-                cur_dir=cur_dir,
+                fetched_dirs=fetched_dirs,
+                cur_dir=op_dir,
                 block_temp_exec=block_temp_exec,
                 in_redirs=in_redirs,
             )
@@ -4109,7 +5455,7 @@ def _inspect_command_depth(
             # Also apply temp-exec / fetched-target / mktemp checks to `find -exec` and `xargs` inner target commands
             if exe == "find" and rest:
                 find_cands = _expand_find_candidate_paths(
-                    _extract_find_search_paths(rest), cur_dir, fetched_targets, mktemp_vars
+                    _extract_find_search_paths(rest), op_dir, fetched_targets, mktemp_vars
                 )
                 fi = 0
                 while fi < len(rest):
@@ -4119,29 +5465,33 @@ def _inspect_command_depth(
                         while fj < len(rest) and rest[fj] not in (";", "+"):
                             sub_cmd.append(rest[fj])
                             fj += 1
-                        sub_core = _strip_leading_wrappers(sub_cmd)
+                        sub_core, sub_dir = _strip_leading_wrappers_with_chdir(sub_cmd, op_dir)
                         if sub_core:
                             hit_sub = _check_exec_targets(
                                 sub_core,
-                                in_temp_dir=in_temp_dir,
+                                in_temp_dir=op_in_temp,
                                 mktemp_vars=mktemp_vars,
                                 fetched_to_temp=fetched_to_temp,
                                 fetched_targets=fetched_targets,
-                                cur_dir=cur_dir,
+                                fetched_dirs=fetched_dirs,
+                                cur_dir=sub_dir,
                                 block_temp_exec=block_temp_exec,
                             )
                             if hit_sub:
                                 return hit_sub
                             if any("{}" in t for t in sub_core):
                                 for cand in find_cands:
-                                    expanded_sub = _strip_leading_wrappers([t.replace("{}", cand) for t in sub_core])
+                                    expanded_sub, exp_dir = _strip_leading_wrappers_with_chdir(
+                                        [t.replace("{}", cand) for t in sub_core], sub_dir
+                                    )
                                     hit_cand = _check_exec_targets(
                                         expanded_sub,
-                                        in_temp_dir=in_temp_dir,
+                                        in_temp_dir=op_in_temp,
                                         mktemp_vars=mktemp_vars,
                                         fetched_to_temp=fetched_to_temp,
                                         fetched_targets=fetched_targets,
-                                        cur_dir=cur_dir,
+                                        fetched_dirs=fetched_dirs,
+                                        cur_dir=exp_dir,
                                         block_temp_exec=block_temp_exec,
                                     )
                                     if hit_cand:
@@ -4152,61 +5502,71 @@ def _inspect_command_depth(
 
             if exe == "xargs" and rest:
                 xargs_cmd, replace_str = _parse_xargs_command(rest)
-                x_core = _strip_leading_wrappers(xargs_cmd)
+                x_core, x_dir = _strip_leading_wrappers_with_chdir(xargs_cmd, op_dir)
                 if x_core:
                     hit_x = _check_exec_targets(
                         x_core,
-                        in_temp_dir=in_temp_dir,
+                        in_temp_dir=op_in_temp,
                         mktemp_vars=mktemp_vars,
                         fetched_to_temp=fetched_to_temp,
                         fetched_targets=fetched_targets,
-                        cur_dir=cur_dir,
+                        fetched_dirs=fetched_dirs,
+                        cur_dir=x_dir,
                         block_temp_exec=block_temp_exec,
                     )
                     if hit_x:
                         return hit_x
                     for pt in pipe_arg_tokens:
                         if replace_str:
-                            cand_argv = _strip_leading_wrappers([t.replace(replace_str, pt) for t in x_core])
+                            cand_argv, cand_dir = _strip_leading_wrappers_with_chdir(
+                                [t.replace(replace_str, pt) for t in x_core], x_dir
+                            )
                         else:
-                            cand_argv = _strip_leading_wrappers(x_core + [pt])
+                            cand_argv, cand_dir = _strip_leading_wrappers_with_chdir(x_core + [pt], x_dir)
                         hit_xpt = _check_exec_targets(
                             cand_argv,
-                            in_temp_dir=in_temp_dir,
+                            in_temp_dir=op_in_temp,
                             mktemp_vars=mktemp_vars,
                             fetched_to_temp=fetched_to_temp,
                             fetched_targets=fetched_targets,
-                            cur_dir=cur_dir,
+                            fetched_dirs=fetched_dirs,
+                            cur_dir=cand_dir,
                             block_temp_exec=block_temp_exec,
                         )
                         if hit_xpt:
                             return hit_xpt
 
             if next_op in PIPE_OPS:
-                emitted = _extract_pipe_arg_tokens(exe, rest, cur_dir, fetched_targets, mktemp_vars)
+                emitted = _extract_pipe_arg_tokens(exe, rest, op_dir, fetched_targets, mktemp_vars)
                 if emitted:
                     pipe_arg_tokens = emitted
 
-        # Pop group/subshell state on closing `)` / `}`
+        # Pop group/subshell state on closing `)` / `}` / `fi` / `done` / `esac`
         group_piped_fetch = False
         for _ in range(op.group_closes):
-            if group_fetch_stack:
-                g_had_fetch = group_fetch_stack.pop()
+            if group_state_stack:
+                _, _, g_had_fetch = group_state_stack.pop()
                 if g_had_fetch:
                     group_piped_fetch = True
-                    if group_fetch_stack:
-                        group_fetch_stack[-1] = True
+                    if group_state_stack:
+                        group_state_stack[-1][2] = True
         for _ in range(op.subshell_closes):
             if subshell_dir_stack:
-                cur_dir, prev_dir, in_temp_dir = subshell_dir_stack.pop()
+                cur_dir, prev_dir, in_temp_dir, shell_vars = subshell_dir_stack.pop()
 
         if next_op in PIPE_OPS:
             if group_piped_fetch:
                 pipe_has_remote_fetch = True
         else:
-            pipe_has_remote_fetch = False
-            pipe_heredocs.clear()
-            pipe_arg_tokens.clear()
+            pipe_has_remote_fetch = any(frame[0] for frame in group_state_stack)
+            pipe_fetched_kind = ""
+            for frame in reversed(group_state_stack):
+                if frame[1]:
+                    pipe_fetched_kind = frame[1]
+                    break
+            if not group_state_stack:
+                pipe_stdin_payloads.clear()
+                pipe_arg_tokens.clear()
 
     return None
 

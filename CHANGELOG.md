@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.3 (2026-12-26)
+
+Security, crash-resistance, ReDoS, and symlink-isolation release closing 35 reproduction-verified findings in `skillvet` (part of a 42-finding independent 3-way cold-start adversarial audit of `v0.3.2`):
+
+- **Shared component-by-component symlink containment (`_fs_boundary.py`, `scanner.py`, `safe_add.py`)**:
+  - Extracted `skillvet._fs_boundary.check_contained_symlink()` to walk relative symlink hops strictly inside `root_real`, replacing the duplicate lexical `normpath` + Windows `ntpath.realpath` fallback from `550b8be`. Blocks chained symlink escapes (`a/b/up/../skill` and Windows `up/../../outside.txt`) while preserving POSIX `/` relative symlinks and Windows 8.3 short-path compatibility.
+- **Pre-scan Git isolation & `safe-add` hardening (`safe_add.py`, `cli.py`)**:
+  - Scrubbed `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG*`, `GIT_SSH*`, `GIT_ASKPASS`, `SSH_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_EXEC_PATH`, and editor vars in `_build_isolated_git_env()` so inherited env vars can no longer trigger custom `filter.<name>.smudge` execution before static scanning.
+  - Added `-c http.followRedirects=false` to `build_isolated_git_clone_cmd()` to prevent HTTP 302 redirects past `normalize_source()` domain/scheme checks; wrapped malformed URL `ValueError` as `SafeAddError` to preserve `--format json` and exit code `2`.
+  - Fixed case-insensitive filesystem (`APFS`/`NTFS`) multi-skill collisions (`MySkill` vs `myskill`), rejected directories without a `SKILL.md`, and made `--force` replacement rollback-safe via sibling staging + backup restore on I/O error.
+- **Scanner crash resistance, linear-time ReDoS elimination, and lexer/AST hardening (`scanner.py`)**:
+  - Eliminated unhandled crashes on non-dict `package.json` (`[]`/`null`), 2 KB deeply nested `hooks.json` (converted `_iter_plugin_hook_commands` to an iterative stack with depth/node bounds), `\u0000` in `node_modules/*/package.json` entry paths, and unreadable (`chmod 000`) single-file scan targets (`HIGH_RISK` `UNSCANNABLE_SCRIPT`).
+  - Eliminated 6 confirmed $O(N^2)$/$O(N^3)$ ReDoS vectors (`_scan_mktemp_indirect_exec`, `CURL_UPLOAD_RE`, linear `_iter_html_comments` replacing `HTML_COMMENT_RE`, `SKILL_MD_SCRIPT_PATH_RE`, `MD_REF_IMG_*_RE`, `PROC_TREE_INSPECT_RE`) plus secondary backtracking (`UNPINNED_PKG_EXEC_RE`, `JS_UNSAFE_EXEC_RE`, `JS_EVAL_RE`, `EPHEMERAL_STATIC_HOST_RE`, `PLACEHOLDER_URL_RE`) — all 9 adversarial benchmarks verified at 5–27 ms.
+  - Fixed multi-language comment lexer desync in JS/TS (`(1) / 2; const s = \``), PHP (`<<<EOF` Heredoc/Nowdoc), PowerShell (`@"..."@` Here-String), and Rust (`cr#"..."#` / `br#"..."#` raw C/byte strings).
+  - Fixed `v0.3.2` regressions (`1 ? eval(src) : class {}` ternary + `globalThis["eval"]`, `curl -fsSLo`), hardened `REMOTE_PIPE_EXEC` (local `command`/`xargs`, `sudo -u`/`env -u`, `bash -e -c`, raw IPv4/`ftp://`/`$VAR` piggybacking), Python/JS AST (YAML `all()` MRO & shadowing, comment-stripped loopback + non-loopback `HTTPConnection`/`https.request` checks, `dict(**os.environ)`, `shell=1`, module `__dict__`), Markdown/frontmatter (`Action-Required` defensive bypass, YAML `...` delimiter, fenced `<!--` blanking, HTML block backtick flush), `mktemp` `LC_ALL=C` env prefixes, `SKILL.md` `--long-flag` & backslash refs, nested/root `node_modules` & `.node`/`.wasm` binaries, soft-hyphen `U+00AD`/ZWSP word-splitting, split-line IMDS, case-insensitive `package.json`, and unknown-ext UTF-16/NUL/>1 MiB single-file fail-closed handling.
+- **Runtime guard parser, pipeline, and $O(N^2)$ hardening (`guard.py`)**:
+  - Fixed POSIX shell `-c` boolean-flag parsing (`sh -c --`, `bash -c -e`, `zsh -c -f`) and `pwsh -Command -` stdin mode; added `echo`/`printf`/`base64 -d | sh` payload inspection and `GUARD_SELF_TAMPER` checks on `cat <<EOF | python3`.
+  - Fixed tokenizer prefix-keyword `(`/`{` gluing (`! (...)`, `time (...)`), preserved `pipe_has_remote_fetch` across piped compound groups (`{ true; sh; }`, `(true; sh)`, `if`/`for`), and added `while`/`until`/`case`/function defs/`arch`/`caffeinate`/`script`/`awk system`.
+  - Closed split fetch-exec chains (`python3 -c`/`node -e` fetchers piped to shell, nested `<(cat <(curl ...))`, `cat`/`tar -C` download taint), rewrote `_extract_subst_cmds_from_expr` to linear $O(N)$ (`2784 ms -> 4–7 ms`) and bounded `GUARD_INLINE_MUTATE_RE` (`2227 ms -> 13–21 ms`).
+  - Expanded `GUARD_SELF_TAMPER` (`ruby -i`, `find -delete`, `ditto`, `tar -C`, globs, `.gemini/config` join, `env -C`/`sudo -D` chdir, same-command literal var tracking) and `INLINE_REMOTE_FETCH_EXEC` (`getattr`, `from os import system`, `requests.Session().get`, `globalThis['Function']`, `const f = fetch`, `php -r` var, strict fail-closed Python AST loopback verification).
+- **Host forensics & CLI polish (`host_audit.py`, `cli.py`)**:
+  - Expanded `scrub_secrets` to cover quoted values with spaces, single-token URL userinfo (`glpat-...@`), `Authorization: Basic/Token` & `X-API-Key`, and `curl -u`/`wget --password`.
+  - Hardened history forensics (single `&` background separator, `surge.sh` trailing `;|&,`, aligned `fetch`/`nodejs`/`powershell` prefilters, `fish_history` `\n` unescaping), added non-blocking `S_ISREG` + 2 MiB size caps on lockfiles (blocking FIFO hangs & `/dev/zero` OOM), caught `OSError` on `mnt_root.iterdir()`, added `.expanduser()` to CLI output/hook paths, wrapped malformed `hook` JSON as clean exit code `2`, and deduplicated `<plugin-root>` in `scan --discover-skills`.
+
 ## 0.3.2 (2026-12-25)
 
 Security, performance, and precision patch closing 24 reproduction-verified findings from an independent cold-start dual-agent audit of `v0.3.1`:

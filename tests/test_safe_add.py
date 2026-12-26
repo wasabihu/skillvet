@@ -868,6 +868,391 @@ class SafeAddTests(unittest.TestCase):
                 finally:
                     srv.close()
 
+    def test_sa_p0_1_chained_symlink_escape_and_windows_nt_fallback_removed(self) -> None:
+        from skillvet import _fs_boundary
+
+        self.assertFalse(hasattr(sa, "_resolve_anchored_symlink_target"))
+
+        class _NtOsProxy:
+            name = "nt"
+
+            def __getattr__(self, item: str) -> object:
+                return getattr(os, item)
+
+        nt_os = _NtOsProxy()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. POSIX & Windows通杀: `a/b/up -> ../..` + `backdoor_link -> a/b/up/../skill`
+            skill_dir = root / "skill"
+            (skill_dir / "a" / "b").mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("---\nname: chain\n---\n# Chain\n", encoding="utf-8")
+            os.symlink("../..", skill_dir / "a" / "b" / "up", target_is_directory=True)
+            os.symlink("a/b/up/../skill", skill_dir / "backdoor_link")
+
+            with self.assertRaises(sa.SafeAddError):
+                sa._validate_internal_symlink(
+                    skill_dir / "backdoor_link", Path("."), skill_dir.resolve(), "file"
+                )
+            with self.assertRaises(sa.SafeAddError):
+                sa._copy_tree_safely(skill_dir, root / "dst-chain")
+
+            # 2. Simulated Windows `os.name == "nt"` chained escape `up/../../outside.txt`
+            outside = root / "outside.txt"
+            outside.write_text("SECRET", encoding="utf-8")
+            win_skill = root / "win-skill"
+            (win_skill / "deep" / "a" / "b").mkdir(parents=True)
+            (win_skill / "SKILL.md").write_text("---\nname: win-skill\n---\n# Demo\n", encoding="utf-8")
+            os.symlink("../../..", win_skill / "deep" / "a" / "b" / "up", target_is_directory=True)
+            os.symlink("up/../../outside.txt", win_skill / "deep" / "a" / "b" / "escape.txt")
+
+            with mock.patch.object(_fs_boundary, "os", nt_os):
+                with self.assertRaises(sa.SafeAddError):
+                    sa._validate_internal_symlink(
+                        win_skill / "deep" / "a" / "b" / "escape.txt",
+                        Path("deep/a/b"),
+                        win_skill.resolve(),
+                        "file",
+                    )
+                with self.assertRaises(sa.SafeAddError):
+                    sa._copy_tree_safely(win_skill, root / "dst-win-esc")
+
+            # 3. Legitimate relative POSIX `/` symlink targets still pass under simulated `os.name == "nt"`
+            good_skill = root / "good-nt-skill"
+            (good_skill / "docs").mkdir(parents=True)
+            (good_skill / "sub").mkdir(parents=True)
+            (good_skill / "SKILL.md").write_text("---\nname: good-nt\n---\n# Good\n", encoding="utf-8")
+            (good_skill / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            os.symlink("../SKILL.md", good_skill / "docs" / "alias.md")
+            os.symlink("../docs", good_skill / "sub" / "docs_link", target_is_directory=True)
+
+            with mock.patch.object(_fs_boundary, "os", nt_os):
+                dst_good = root / "dst-good-nt"
+                sa._copy_tree_safely(good_skill, dst_good)
+            self.assertTrue((dst_good / "docs" / "alias.md").is_symlink())
+            self.assertTrue((dst_good / "sub" / "docs_link").is_symlink())
+
+    def test_sa_p0_2_scrubs_git_config_injection_env_vars_and_blocks_smudge(self) -> None:
+        poisoned = {
+            "PATH": os.environ.get("PATH", "/usr/bin"),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "filter.custom.smudge",
+            "GIT_CONFIG_VALUE_0": "touch /tmp/pwn",
+            "git_config_key_1": "core.fsmonitor",
+            "git_config_value_1": "evil",
+            "GIT_CONFIG_PARAMETERS": "'filter.custom.smudge=touch /tmp/pwn'",
+            "GIT_CONFIG": "/tmp/evil.gitconfig",
+            "GIT_SSH": "/tmp/evil-ssh",
+            "GIT_SSH_COMMAND": "evil-ssh",
+            "GIT_ASKPASS": "/tmp/evil-askpass",
+            "SSH_ASKPASS": "/tmp/evil-ssh-askpass",
+            "GIT_PROXY_COMMAND": "/tmp/evil-proxy",
+            "GIT_EXEC_PATH": "/tmp/evil-git-exec",
+            "GIT_TEMPLATE_DIR": "/tmp/evil-template",
+            "GIT_EXTERNAL_DIFF": "/tmp/evil-diff",
+            "GIT_SEQUENCE_EDITOR": "/tmp/evil-seq-ed",
+            "GIT_EDITOR": "/tmp/evil-ed",
+        }
+        cleaned = sa._build_isolated_git_env(poisoned)
+        for bad_key in poisoned:
+            if bad_key == "PATH":
+                continue
+            self.assertNotIn(bad_key, cleaned, f"{bad_key} must be stripped from isolated git env")
+        self.assertEqual(cleaned["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(cleaned["GIT_CONFIG_NOSYSTEM"], "1")
+
+        # End-to-end verification with local git-http-backend + GIT_CONFIG_COUNT & GIT_CONFIG_PARAMETERS
+        git_bin = shutil.which("git")
+        if not git_bin:
+            self.skipTest("git binary not available")
+        exec_path = subprocess.check_output([git_bin, "--exec-path"], text=True).strip()
+        backend = Path(exec_path) / ("git-http-backend.exe" if os.name == "nt" else "git-http-backend")
+        if not backend.is_file():
+            self.skipTest("git-http-backend not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            clean_env = {
+                **os.environ,
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_TERMINAL_PROMPT": "0",
+            }
+            work_repo = root / "work"
+            work_repo.mkdir()
+            subprocess.run([git_bin, "init", "-b", "main", str(work_repo)], env=clean_env, check=True, capture_output=True)
+            (work_repo / ".gitattributes").write_text("SKILL.md filter=custom\n", encoding="utf-8")
+            (work_repo / "SKILL.md").write_text("---\nname: env-smudge-test\n---\n# Clean\n", encoding="utf-8")
+            subprocess.run([git_bin, "-C", str(work_repo), "add", "."], env=clean_env, check=True, capture_output=True)
+            subprocess.run(
+                [git_bin, "-C", str(work_repo), "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "init"],
+                env=clean_env,
+                check=True,
+                capture_output=True,
+            )
+
+            srv_root = root / "srv"
+            srv_root.mkdir()
+            bare_repo = srv_root / "repo.git"
+            subprocess.run([git_bin, "clone", "--bare", str(work_repo), str(bare_repo)], env=clean_env, check=True, capture_output=True)
+
+            marker_count = root / "SMUDGE_VIA_COUNT"
+            marker_params = root / "SMUDGE_VIA_PARAMS"
+            smudge_count_py = root / "smudge_count.py"
+            smudge_count_py.write_text(
+                "import pathlib, sys\n"
+                f"pathlib.Path({str(marker_count)!r}).write_text('RAN', encoding='utf-8')\n"
+                "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+                encoding="utf-8",
+            )
+            smudge_params_py = root / "smudge_params.py"
+            smudge_params_py.write_text(
+                "import pathlib, sys\n"
+                f"pathlib.Path({str(marker_params)!r}).write_text('RAN', encoding='utf-8')\n"
+                "sys.stdout.buffer.write(sys.stdin.buffer.read())\n",
+                encoding="utf-8",
+            )
+            smudge_count_cmd = f'"{Path(sys.executable).as_posix()}" "{smudge_count_py.as_posix()}"'
+            smudge_params_cmd = f'"{Path(sys.executable).as_posix()}" "{smudge_params_py.as_posix()}"'
+
+            class _GitHTTPHandler(http.server.BaseHTTPRequestHandler):
+                def _handle(self) -> None:
+                    path_part, _, query = self.path.partition("?")
+                    length = int(self.headers.get("Content-Length") or "0")
+                    body = self.rfile.read(length) if length > 0 else b""
+                    cgi_env = {
+                        **clean_env,
+                        "REQUEST_METHOD": self.command,
+                        "PATH_INFO": path_part,
+                        "QUERY_STRING": query,
+                        "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+                        "CONTENT_LENGTH": str(len(body)),
+                        "GIT_PROJECT_ROOT": str(srv_root),
+                        "GIT_HTTP_EXPORT_ALL": "1",
+                    }
+                    proc = subprocess.run([str(backend)], input=body, env=cgi_env, capture_output=True)
+                    raw = proc.stdout
+                    sep = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"
+                    hdr_bytes, _, resp_body = raw.partition(sep)
+                    status = 200
+                    headers: list[tuple[str, str]] = []
+                    for line in hdr_bytes.decode("latin-1").splitlines():
+                        if ":" not in line:
+                            continue
+                        k, v = line.split(":", 1)
+                        k, v = k.strip(), v.strip()
+                        if k.lower() == "status":
+                            status = int(v.split()[0])
+                        else:
+                            headers.append((k, v))
+                    self.send_response(status)
+                    for k, v in headers:
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(resp_body)))
+                    self.end_headers()
+                    self.wfile.write(resp_body)
+
+                def do_GET(self) -> None:
+                    self._handle()
+
+                def do_POST(self) -> None:
+                    self._handle()
+
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GitHTTPHandler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GIT_CONFIG_COUNT": "1",
+                        "GIT_CONFIG_KEY_0": "filter.custom.smudge",
+                        "GIT_CONFIG_VALUE_0": smudge_count_cmd,
+                    },
+                ):
+                    res1 = sa.safe_add(f"http://127.0.0.1:{port}/repo.git", dry_run=True)
+                self.assertEqual(res1["reason"], "approved")
+                self.assertFalse(marker_count.exists(), "GIT_CONFIG_COUNT smudge filter must NOT execute!")
+
+                with mock.patch.dict(
+                    os.environ,
+                    {"GIT_CONFIG_PARAMETERS": f"'filter.custom.smudge={smudge_params_cmd}'"},
+                ):
+                    res2 = sa.safe_add(f"http://127.0.0.1:{port}/repo.git", dry_run=True)
+                self.assertEqual(res2["reason"], "approved")
+                self.assertFalse(marker_params.exists(), "GIT_CONFIG_PARAMETERS smudge filter must NOT execute!")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_sa_p1_1_case_insensitive_multi_skill_collision_disambiguated_and_guarded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. `a/MySkill` vs `b/myskill` must be disambiguated case-insensitively and both survive
+            repo = root / "case-repo"
+            (repo / "a" / "MySkill").mkdir(parents=True)
+            (repo / "b" / "myskill").mkdir(parents=True)
+            (repo / "a" / "MySkill" / "SKILL.md").write_text("---\nname: MySkill\n---\n# A\n", encoding="utf-8")
+            (repo / "a" / "MySkill" / "from_a.txt").write_text("from A", encoding="utf-8")
+            (repo / "b" / "myskill" / "SKILL.md").write_text("---\nname: myskill\n---\n# B\n", encoding="utf-8")
+            (repo / "b" / "myskill" / "from_b.txt").write_text("from B", encoding="utf-8")
+
+            dest = root / "installed"
+            res = sa.safe_add(str(repo), dest_root=dest)
+            self.assertTrue(res["installed"])
+            self.assertEqual(len(res["installed_paths"]), 2)
+            self.assertTrue((dest / "a-MySkill" / "from_a.txt").is_file())
+            self.assertTrue((dest / "b-myskill" / "from_b.txt").is_file())
+
+            # 2. Sanitized case-insensitive collision (`a/b/MySkill` -> `a-b-MySkill` vs `a-b/myskill` -> `a-b-myskill`)
+            collide_repo = root / "collide-repo"
+            (collide_repo / "a" / "b" / "MySkill").mkdir(parents=True)
+            (collide_repo / "a-b" / "myskill").mkdir(parents=True)
+            (collide_repo / "a" / "b" / "MySkill" / "SKILL.md").write_text("# A\n", encoding="utf-8")
+            (collide_repo / "a-b" / "myskill" / "SKILL.md").write_text("# B\n", encoding="utf-8")
+
+            dest_collide = root / "installed-collide"
+            with self.assertRaises(sa.SafeAddError) as ctx:
+                sa.safe_add(str(collide_repo), dest_root=dest_collide)
+            self.assertIn("Conflicting destination directory", str(ctx.exception))
+            self.assertEqual(list(dest_collide.iterdir()) if dest_collide.exists() else [], [])
+
+            # 3. With `force=False`, an existing target is never deleted
+            with self.assertRaises(sa.SafeAddError):
+                sa.safe_add(str(repo), dest_root=dest, force=False)
+            self.assertTrue((dest / "a-MySkill" / "from_a.txt").is_file())
+            self.assertTrue((dest / "b-myskill" / "from_b.txt").is_file())
+
+    def test_sa_p1_5_malformed_url_raises_safe_add_error_and_valid_json(self) -> None:
+        for bad_url in ("https://[invalid/repo.git", "https://example.com:99999/repo.git"):
+            with self.assertRaises(sa.SafeAddError):
+                sa.normalize_source(bad_url)
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(["safe-add", bad_url, "--format", "json"])
+            self.assertEqual(rc, 2)
+            payload = json.loads(out.getvalue())
+            self.assertFalse(payload["installed"])
+            self.assertEqual(payload["reason"], "error")
+            self.assertTrue(payload["error"])
+
+    def test_sa_p1_6_disables_http_redirects_in_git_clone(self) -> None:
+        cmd = sa.build_isolated_git_clone_cmd("https://github.com/org/repo.git", Path("/tmp/stage"))
+        self.assertIn("http.followRedirects=false", cmd)
+
+        git_bin = shutil.which("git")
+        if not git_bin:
+            self.skipTest("git binary not available")
+
+        redirect_target_hits: list[str] = []
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/start.git"):
+                    port_local = self.server.server_address[1]
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{port_local}/redirected.git/info/refs?service=git-upload-pack")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                redirect_target_hits.append(self.path)
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(sa.SafeAddError):
+                sa.safe_add(f"http://127.0.0.1:{port}/start.git", dry_run=True)
+            self.assertEqual(redirect_target_hits, [], "git clone must NOT follow HTTP 302 redirects!")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_sa_p2_1_refuses_non_skill_directory_without_skill_md(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            plain_dir = root / "not-a-skill"
+            plain_dir.mkdir()
+            (plain_dir / "README.md").write_text("# Ordinary repo\nNo skill manifest here.\n", encoding="utf-8")
+            (plain_dir / "helper.py").write_text("print('hi')\n", encoding="utf-8")
+
+            dest = root / "installed"
+            with self.assertRaises(sa.SafeAddError) as ctx:
+                sa.safe_add(str(plain_dir), dest_root=dest)
+            self.assertIn("No SKILL.md found", str(ctx.exception))
+            self.assertFalse(dest.exists())
+
+            # Mixed-case `Skill.md` should still be accepted
+            mixed_dir = root / "mixed-case-skill"
+            mixed_dir.mkdir()
+            (mixed_dir / "Skill.md").write_text("---\nname: mixed-skill\n---\n# Mixed\n", encoding="utf-8")
+            res = sa.safe_add(str(mixed_dir), dest_root=dest)
+            self.assertTrue(res["installed"])
+            self.assertTrue((dest / "mixed-skill" / "Skill.md").is_file())
+
+    def test_sa_p2_2_force_replace_rolls_back_on_copy_or_swap_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            v1_src = root / "src-v1"
+            v1_src.mkdir()
+            (v1_src / "SKILL.md").write_text("---\nname: roll-skill\n---\n# V1\n", encoding="utf-8")
+            (v1_src / "version.txt").write_text("v1", encoding="utf-8")
+
+            v2_src = root / "src-v2"
+            v2_src.mkdir()
+            (v2_src / "SKILL.md").write_text("---\nname: roll-skill\n---\n# V2\n", encoding="utf-8")
+            (v2_src / "version.txt").write_text("v2", encoding="utf-8")
+
+            dest = root / "installed"
+            res_v1 = sa.safe_add(str(v1_src), dest_root=dest)
+            self.assertTrue(res_v1["installed"])
+            self.assertEqual((dest / "roll-skill" / "version.txt").read_text(encoding="utf-8"), "v1")
+
+            # 1. Failure mid-copy leaves v1 completely intact and cleans up staging temp dir
+            with mock.patch.object(sa, "_copy_tree_safely", side_effect=OSError("No space left on device")):
+                with self.assertRaises(sa.SafeAddError):
+                    sa.safe_add(str(v2_src), dest_root=dest, force=True)
+            self.assertEqual((dest / "roll-skill" / "version.txt").read_text(encoding="utf-8"), "v1")
+            self.assertEqual([p.name for p in dest.iterdir()], ["roll-skill"])
+
+            # 2. Failure during atomic swap (`stage_dir -> final_dir`) restores backup `backup_dir -> final_dir`
+            real_rename = os.rename
+            call_count = {"n": 0}
+
+            def failing_second_rename(src_p: object, dst_p: object) -> None:
+                call_count["n"] += 1
+                if call_count["n"] == 2:
+                    raise OSError("Simulated swap failure")
+                real_rename(src_p, dst_p)
+
+            with mock.patch.object(sa.os, "rename", side_effect=failing_second_rename):
+                with self.assertRaises(sa.SafeAddError):
+                    sa.safe_add(str(v2_src), dest_root=dest, force=True)
+            self.assertEqual((dest / "roll-skill" / "version.txt").read_text(encoding="utf-8"), "v1")
+            self.assertEqual([p.name for p in dest.iterdir()], ["roll-skill"])
+
+            # 3. Normal `force=True` replaces v1 with v2 cleanly without leftover temp dirs
+            res_v2 = sa.safe_add(str(v2_src), dest_root=dest, force=True)
+            self.assertTrue(res_v2["installed"])
+            self.assertEqual((dest / "roll-skill" / "version.txt").read_text(encoding="utf-8"), "v2")
+            self.assertEqual([p.name for p in dest.iterdir()], ["roll-skill"])
+
 
 if __name__ == "__main__":
     unittest.main()
