@@ -2,9 +2,9 @@
 
 **Real-world static evaluation of `skillvet` across popular `skills.sh` and high-star GitHub AI Agent Skill repositories.**
 
-> **Flagship Reports**: See **[State of AI Agent Skill Security (140 Repos / 8,102 Skills)](SECURITY_REPORT_100_REPOS.md)** · **[中文完整报告](SECURITY_REPORT_100_REPOS_ZH.md)** · **[Threat & Telemetry Ledger](THREAT_AND_TELEMETRY_LEDGER.md)**.
+> **Flagship Reports**: See **[State of AI Agent Skill Security — Wave 4 & Cumulative 240 Repos / 13,193 Skills](SECURITY_REPORT_240_REPOS.md)** ([中文完整报告](SECURITY_REPORT_240_REPOS_ZH.md)) · **[Historical 140-Repo Report (Waves 1–3)](SECURITY_REPORT_100_REPOS.md)** ([中文版](SECURITY_REPORT_100_REPOS_ZH.md)) · **[Threat & Telemetry Ledger](THREAT_AND_TELEMETRY_LEDGER.md)**.
 >
-> **Status**: Completed across **140 unique repositories (8,102 skills, 42,472 files, 5,957 scripts, 2,533 static findings)** — spanning **78 Popular / Official Vendor / High-Star repositories** (`4,072` skills across Batches 1–3 on `v0.2.1` and Wave 3 Popular on `v0.2.2`), **54 `skills.sh/audits` red-flagged repositories** (`4,008` skills across Audits Wave 1 and Wave 3 Audits on `v0.2.2`), **8 unflagged community/indie/`*-kit` repositories** (`22` skills on `v0.2.2`), the **`v0.2.2` 7-repository calibration re-scan** (`-63.6%` Medium+ FPs, `12 -> 0` duplicate labels), and the **`v0.3.0` 14-repository blind-spot & precision re-scan** (`71/71` unit tests, `42/42` self-tests).
+> **Status**: Completed across **240 unique repositories (13,193 skills, 77,942 files, 12,150 scripts, 3,789 static findings)** — spanning the initial **140-repository baseline** (`8,102` skills across 78 Popular/Official Vendor repos, 54 `skills.sh/audits` red-flagged repos, and 8 unflagged community repos, plus the `v0.2.2` 7-repo calibration re-scan and `v0.3.0` 14-repo blind-spot re-scan) and **Wave 4 (2026-12-26: +100 zero-overlap high-risk & Chinese repositories / 5,091 skills on immutable `v0.4.0`, `354.79s` wall time, `p50 = 5.299s`, `0` crashes)** feeding **`skillvet v0.5.0`** (`236` unit tests, `42` self-tests, 9/9 CI matrix).
 
 ---
 
@@ -343,4 +343,44 @@ Re-scanning 14 calibration and blind-spot repositories under **`skillvet v0.3.0`
 | `AceDataCloud/Skills` | `170P, 3H` | `171P, 2H` | Eliminated `xhs-dm` Chinese anti-injection & `x` UX FPs |
 | `JimLiu/baoyu-skills` | `17P, 6H` | `18P, 5H` | Eliminated 2 `COVERT_BYPASS_DIRECTIVE` FPs; preserved 5 `execSync` alerts |
 | `google/skills` | `222P, 2R, 25H, 2B` (`47H`) | `223P, 2R, 24H, 2B` (`43H`) | Eliminated `/$ENV/` & `yaml.load` FPs; kept fail-closed `\| python3 -c` & SSH base64 `exec` `BLOCK`s |
+
+---
+
+## 11. Wave 4 Expansion (2026-12-26 — +100 High-Risk & Chinese Repos, 5,091 Skills on Immutable `v0.4.0`) & Cumulative 240-Repo Benchmark
+
+To validate `skillvet v0.4.0`'s pure-Python performance overhaul (single-pass Python AST indexing, SHA-256 SQLite WAL caching, `forkserver` parallelism) and extend coverage into high-risk automation domains and the Chinese AI Agent Skill ecosystem, **Wave 4** scanned **100 additional zero-overlap public repositories** (`50` overseas high-risk + `50` Chinese domestic) read-only on an immutable **`v0.4.0`** baseline. Full narrative analysis and source-verified case studies appear in **[SECURITY_REPORT_240_REPOS.md](SECURITY_REPORT_240_REPOS.md)** ([中文版](SECURITY_REPORT_240_REPOS_ZH.md)).
+
+### 11.1 Wave 4 Throughput & Operational Reliability (`v0.4.0`)
+
+| Throughput / Reliability Metric | Wave 4 All (100 Repos) | Overseas High-Risk (50 Repos) | Chinese Domestic (50 Repos) |
+|---|---:|---:|---:|
+| Baseline engine | Immutable `v0.4.0` | Immutable `v0.4.0` | Immutable `v0.4.0` |
+| Overlap with prior 140 repos | **`0`** | `0` | `0` |
+| Total wall-clock time (`concurrency = 6`, `90s` timeout) | **`354.79s`** (`334.42s` initial + `20.37s` top-up) | — | — |
+| Sum worker compute time | `793.28s` | `467.49s` | `325.79s` |
+| Per-repo latency (`mean` / `p50` / `p90` / `max`) | **`7.933s` / `5.299s` / `17.624s` / `40.627s`** | `9.350s` / `5.732s` / `22.228s` / `40.627s` | `6.516s` / `5.189s` / `10.656s` / `30.016s` |
+| Scanner crashes | **`0`** | `0` | `0` |
+| Non-completed discovery attempts (excluded) | `79` (`73` clone/network errors + `6` timeouts) | `43` | `36` |
+
+### 11.2 Cumulative 240-Repository / 13,193-Skill Summary
+
+| Cohort / Wave | Baseline Version | Unique Repos | All-`PASS` Repos | Skills | Files | Scripts | `PASS` | `REVIEW` | `HIGH_RISK` | `BLOCK` | `H+B` Rate | Findings (`C`/`H`/`M`/`L`/`I`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Waves 1–3 Baseline** | `v0.2.1` (30) + `v0.2.2` (110) | **140** | 68 (48.57%) | **8,102** | 42,472 | 5,957 | 7,506 (92.64%) | 41 (0.51%) | 479 (5.91%) | 76 (0.94%) | 6.85% | **2,533** (`174`/`1,201`/`260`/`863`/`35`) |
+| Wave 4 — Overseas High-Risk | `v0.4.0` | 50 | 23 (46.00%) | 4,557 | 31,546 | 4,711 | 4,261 (93.50%) | 31 (0.68%) | 239 (5.24%) | 26 (0.57%) | 5.82% | **1,057** (`58`/`612`/`215`/`152`/`20`) |
+| Wave 4 — Chinese Domestic | `v0.4.0` | 50 | 24 (48.00%) | 534 | 3,924 | 1,482 | 468 (87.64%) | 5 (0.94%) | 55 (10.30%) | 6 (1.12%) | 11.42% | **199** (`7`/`146`/`15`/`20`/`11`) |
+| **Wave 4 Subtotal** | **`v0.4.0`** | **100** | **47 (47.00%)** | **5,091** | **35,470** | **6,193** | **4,729 (92.89%)** | **36 (0.71%)** | **294 (5.77%)** | **32 (0.63%)** | **6.40%** | **1,256** (`65`/`758`/`230`/`172`/`31`) |
+| **Cumulative Grand Total (Waves 1–4)** | **`v0.2.1`–`v0.4.0`** | **240** | **115 (47.92%)** | **13,193** | **77,942** | **12,150** | **12,235 (92.74%)** | **77 (0.58%)** | **773 (5.86%)** | **108 (0.82%)** | **6.68%** | **3,789** (`239`/`1,959`/`490`/`1,035`/`66`) |
+
+> **Important Wave 4 cohort caveat**: Although Chinese skills showed a higher raw `v0.4.0` non-`PASS` rate (`12.36%` vs. `6.50%` overseas, `1.90×`), repo-level parity slightly favored the Chinese cohort (`48.0%` vs. `46.0%` all-`PASS`; `6.0%` vs. `10.0%` `BLOCK`). The raw skill gap was driven by an `8.5×` smaller skill denominator (`534` vs. `4,557`, median `1` vs. `19` skills/repo) plus two concentrated `v0.4.0` FP buckets: **44 Feishu/WeChat copy-paste `U+200B` hits** (`22.1%` of CN findings; `7` pure-`ZW` skills) and **`JimmyLv/bibigpt-skill`'s 4 `echo` `CRITICAL` FPs** (leaving `1` genuine operational `BLOCK` across 534 CN skills after also separating `zrt-ai-lab/opencode-skills`'s unit-test fixture). Wave 4 remains archived on immutable `v0.4.0`; no unmeasured `v0.5.0` full-corpus re-scan pass rates are extrapolated.
+
+### 11.3 `v0.5.0` Architectural & Wave 4 Calibration Milestone (2026-12-26)
+
+| `v0.5.0` Pillar | Capability / Calibration Shipped | Verification Signal |
+|---|---|---|
+| **Shared `skillvet/core/` SSOT** | Consolidated canonical URL/loopback/`*.surge.sh` policy (`net_policy.py`) and shell tokenizer/wrapper/`mktemp` parser (`shell_parser.py`) across `guard`, `host_audit`, `safe_add`, and `scanner` (>2,500 duplicated lines removed); closed malformed-IPv6 basename & WHATWG control-char URL smuggling. | `skillvet hook run` cold startup preserved at ~18–23 ms; Python 3.9–3.14 parity. |
+| **Cross-File Capability Graph & AST Folding** | Multi-hop Python & JS/TS/CJS/ESM import graph (`CROSS_FILE_EXFIL_COMBO`), bounded Python AST string concat / `getattr` folding & comprehension env-harvesting, plus zero-disk `scan_blob_tree()` / `discover_blob_skill_roots()`. | `100.00%` finding parity between in-memory blob scans and disk scans. |
+| **Bare Git Zero-Disk Pre-Gate (`safe-add`)** | Defaults to fail-closed `git clone --bare --depth=1` + `ls-tree -z` + `cat-file --batch` (opt-out `--no-bare`): **zero** untrusted working-tree files or symlinks hit disk on `--dry-run` or rejection, with virtual `120000` symlink containment & byte/entry caps. | Blocks committed `.venv` escapes (e.g., `Pluviobyte/rnskill`) before any working-tree checkout. |
+| **Merkle Lockfile, Read-Only Installs & `skillvet verify`** | Writes `.skillvet-lock.json` (SHA-256 per-file digests, commit SHA, symlink targets, capabilities) + default POSIX `chmod -R a-w` hardening (`--writable` opt-out); `skillvet verify` flags tampering, `WRITABLE_DRIFT`, injected/missing files, and symlink escapes. | ~12 ms verification for 200 files; non-zero exit code `2` on drift/tampering. |
+| **Wave 4 Six-Class FP Calibration** | Calibrated negated `COVERT_BYPASS_DIRECTIVE`, pure `echo` install hints, `sh -c ... > "$0"` wrappers, non-credential `~/.aws/atx/.../*.zip`, local Swift `xattr -cr` before active `codesign -s`, and pure CJK copy-paste `U+200B`. | Verified green on **`236` unit tests**, **`42` built-in self-tests**, and **9/9 CI matrix** (Ubuntu / macOS / Windows × Python 3.9 / 3.11 / 3.13). |
 

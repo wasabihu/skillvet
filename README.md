@@ -181,6 +181,15 @@ python3 -m skillvet self-test
 
 ---
 
+## Reports & Threat Ledger
+
+- **[State of AI Agent Skill Security — Wave 4 & Cumulative 240 Repos / 13,193 Skills](docs/SECURITY_REPORT_240_REPOS.md)** · **[中文版](docs/SECURITY_REPORT_240_REPOS_ZH.md)**
+- **[Historical 140-Repository Security Report (Waves 1–3, 8,102 Skills)](docs/SECURITY_REPORT_100_REPOS.md)** · **[中文版](docs/SECURITY_REPORT_100_REPOS_ZH.md)**
+- **[Wild Skill Threat & Telemetry Ledger (Waves 1–4)](docs/THREAT_AND_TELEMETRY_LEDGER.md)**
+- **[Wild Scan Benchmark & Throughput Tables (240 Repos)](docs/WILD_SCAN_BENCHMARK.md)**
+
+---
+
 ## License
 
 MIT © 2026 Wasabi (`wasabihu`).

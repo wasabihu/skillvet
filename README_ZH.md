@@ -115,6 +115,15 @@ skillvet self-test
 
 ---
 
+## 实测报告与威胁台账
+
+- **[AI Agent Skill 生态安全实测报告（Wave 4 与累计 240 仓 / 13,193 技能）](docs/SECURITY_REPORT_240_REPOS_ZH.md)** · **[English](docs/SECURITY_REPORT_240_REPOS.md)**
+- **[历史 140 仓基线安全实测报告（Wave 1–3 / 8,102 技能）](docs/SECURITY_REPORT_100_REPOS_ZH.md)** · **[English](docs/SECURITY_REPORT_100_REPOS.md)**
+- **[野生 Skill 威胁与遥测台账（Wave 1–4）](docs/THREAT_AND_TELEMETRY_LEDGER.md)**
+- **[野生扫描吞吐与基准数据表（累计 240 仓）](docs/WILD_SCAN_BENCHMARK.md)**
+
+---
+
 ## 开源协议
 
 MIT © 2026 Wasabi (`wasabihu`)
