@@ -3341,14 +3341,14 @@ class Phase1OptimizationAndParityTests(unittest.TestCase):
                 # 2. Same-mtime AND same-size content mutation MUST invalidate cache (zero stale-mtime hazard)
                 py_file = d1 / 'scripts' / 'run.py'
                 orig_stat = py_file.stat()
-                benign_same_len = 'import os\ndef f(u):\n    return 12345\n'
-                # Pad/trim to exact original byte length
+                benign_bytes = b'import os\ndef f(u):\n    return 12345\n'
+                # Pad/trim to exact original byte length (use write_bytes to avoid Windows CRLF growth)
                 orig_len = orig_stat.st_size
-                if len(benign_same_len.encode('utf-8')) < orig_len:
-                    benign_same_len += ' ' * (orig_len - len(benign_same_len.encode('utf-8')))
+                if len(benign_bytes) < orig_len:
+                    benign_bytes += b' ' * (orig_len - len(benign_bytes))
                 else:
-                    benign_same_len = benign_same_len[:orig_len]
-                py_file.write_text(benign_same_len, encoding='utf-8')
+                    benign_bytes = benign_bytes[:orig_len]
+                py_file.write_bytes(benign_bytes)
                 os.utime(py_file, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
                 self.assertEqual(py_file.stat().st_size, orig_len)
                 self.assertEqual(py_file.stat().st_mtime_ns, orig_stat.st_mtime_ns)
