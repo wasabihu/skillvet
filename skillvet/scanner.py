@@ -17,26 +17,49 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import deque
 import io
 import json
+import multiprocessing
 import os
 import posixpath
 import re
 import shlex
-import shutil
 import signal
 import sys
-import tempfile
 import tokenize
 import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any, Sequence
 from urllib.parse import urlparse
+
+try:
+    from . import __version__ as _SKILLVET_VERSION
+except ImportError:  # pragma: no cover - direct script execution fallback
+    _SKILLVET_VERSION = ''
 
 try:
     from ._fs_boundary import check_contained_symlink
 except ImportError:  # pragma: no cover - direct script execution fallback
     from _fs_boundary import check_contained_symlink  # type: ignore[no-redef]
+
+try:
+    from . import _cache as _scan_cache_mod
+except ImportError:  # pragma: no cover - direct script execution fallback
+    import _cache as _scan_cache_mod  # type: ignore[no-redef]
+
+# All non-ASCII code points that match Python `(?i)[a-z]` without `.lower()` producing ASCII a-z.
+_PREFILTER_CASEFOLD_TRANS = str.maketrans({'\u0130': 'i', '\u0131': 'i', '\u017f': 's'})
+
+
+def _lower_for_prefilter(text: str) -> str:
+    """Case-fold text for `str in` prefilters matching Python `re.IGNORECASE` without false negatives."""
+    if text.isascii():
+        return text.lower()
+    if '\u0130' in text or '\u0131' in text or '\u017f' in text:
+        return text.translate(_PREFILTER_CASEFOLD_TRANS).lower()
+    return text.lower()
 
 SEV_ORDER = {'CRITICAL': 4, 'HIGH': 3, 'MEDIUM': 2, 'LOW': 1, 'INFO': 0}
 
@@ -145,6 +168,10 @@ DOTLESS_I_SPOOF_KEYWORDS = frozenset({
     'google', 'cloudflare',
 })
 TOKEN_WORD_RE = re.compile(r'[^\W_]+', re.UNICODE)
+_UNICODE_TAG_RE = re.compile(r'[\U000e0000-\U000e007f\U000e0100-\U000e01ef]')
+_UNICODE_BIDI_RE = re.compile('[' + ''.join(sorted(BIDI_CHARS)) + ']')
+_UNICODE_HOMOGLYPH_RE = re.compile('[' + ''.join(sorted(HOMOGLYPH_CONFUSABLES)) + ']')
+_UNICODE_ZW_RE = re.compile('[' + ''.join(sorted(ZERO_WIDTH_CHARS)) + ']')
 
 # 2. HTML comments with suspicious imperative / execution tokens
 # Note: HTML comment extraction uses linear-time `_iter_html_comments` (`str.find`) to prevent ReDoS.
@@ -393,7 +420,7 @@ EXFIL_WEBHOOK_RE = re.compile(
     r')'
 )
 EPHEMERAL_STATIC_HOST_RE = re.compile(
-    r'(?i)(?:https?://|(?<![a-z0-9-]))[a-z0-9][a-z0-9-]{0,62}\.surge\.sh(?:/|\b|["\'`])'
+    r'(?i)(?:https?://|(?<![a-z0-9-]))[a-z0-9][a-z0-9-]{0,62}\.surge\.sh\.?(?=$|[:/?#\s"\'`<>)\]},;|&])'
 )
 RAW_PUBLIC_IP_URL_RE = re.compile(r'https?://(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:/[^\s"\')`<>]*)?')
 IMDS_RE = re.compile(r'(?i)(?:169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200)')
@@ -1062,32 +1089,78 @@ def _split_pipe_stages(seg: str) -> list[str]:
     return stages
 
 
-def _segment_has_remote_pipe_exec(seg: str) -> bool:
-    if REMOTE_PIPE_EXEC_RE.search(seg):
+def _may_match_remote_pipe(text: str, low: str) -> bool:
+    """Mathematically necessary branch-paired prefilter for REMOTE_PIPE_EXEC_RE + multistage pipes."""
+    if '|' in text and (
+        'curl' in low
+        or 'wget' in low
+        or 'iwr' in low
+        or 'irm' in low
+        or 'invoke-webrequest' in low
+        or 'invoke-restmethod' in low
+    ):
         return True
+    if ('$(' in text or '`' in text) and ('curl' in low or 'wget' in low):
+        return True
+    if '<(' in text and ('curl' in low or 'wget' in low or 'fetch' in low):
+        return True
+    return False
+
+
+def _segment_has_multistage_remote_pipe(seg: str) -> bool:
+    if '|' not in seg:
+        return False
+    low = _lower_for_prefilter(seg)
+    if not (
+        'curl' in low
+        or 'wget' in low
+        or 'iwr' in low
+        or 'irm' in low
+        or 'invoke-webrequest' in low
+        or 'invoke-restmethod' in low
+    ):
+        return False
     stages = _split_pipe_stages(seg)
     if len(stages) < 2:
         return False
     for idx in range(len(stages) - 1):
-        if PIPE_STAGE_FETCH_RE.search(stages[idx]):
-            if any(PIPE_STAGE_INTERP_RE.search(st) for st in stages[idx + 1:]):
+        st = stages[idx]
+        st_low = _lower_for_prefilter(st)
+        if ('curl' in st_low or 'wget' in st_low) and PIPE_STAGE_FETCH_RE.search(st):
+            if any(PIPE_STAGE_INTERP_RE.search(later) for later in stages[idx + 1:]):
                 return True
-        if PIPE_STAGE_PWSH_FETCH_RE.search(stages[idx]):
-            if any(PIPE_STAGE_PWSH_EXEC_RE.search(st) for st in stages[idx + 1:]):
+        if (
+            ('iwr' in st_low or 'irm' in st_low or 'invoke-webrequest' in st_low or 'invoke-restmethod' in st_low)
+            and PIPE_STAGE_PWSH_FETCH_RE.search(st)
+        ):
+            if any(PIPE_STAGE_PWSH_EXEC_RE.search(later) for later in stages[idx + 1:]):
                 return True
     return False
 
 
-def _matches_remote_pipe_exec(line: str) -> bool:
-    low = line.lower()
-    if not any(k in low for k in ('curl', 'wget', 'fetch', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod')):
+def _segment_has_remote_pipe_exec(seg: str) -> bool:
+    if '|' not in seg and '$(' not in seg and '`' not in seg and '<(' not in seg:
+        return False
+    low = _lower_for_prefilter(seg)
+    if not _may_match_remote_pipe(seg, low):
+        return False
+    if REMOTE_PIPE_EXEC_RE.search(seg):
+        return True
+    return _segment_has_multistage_remote_pipe(seg)
+
+
+def _matches_remote_pipe_exec(line: str, _low: str | None = None) -> bool:
+    if '|' not in line and '$(' not in line and '`' not in line and '<(' not in line:
+        return False
+    low = _low if _low is not None else _lower_for_prefilter(line)
+    if not _may_match_remote_pipe(line, low):
         return False
     if REMOTE_PIPE_EXEC_RE.search(line):
         return True
     if '|' not in line:
         return False
     for seg in _split_shell_chain_segments(line):
-        if _segment_has_remote_pipe_exec(seg):
+        if _segment_has_multistage_remote_pipe(seg):
             return True
     return False
 
@@ -1582,6 +1655,8 @@ def _truncate(text: str, limit: int = 160) -> str:
 
 
 def _extract_external_domains(text: str) -> set[str]:
+    if '://' not in text:
+        return set()
     domains: set[str] = set()
     for raw_url in URL_RE.findall(text):
         cleaned = raw_url.rstrip('.,;:!?)')
@@ -1657,10 +1732,13 @@ def _is_suspicious_html_comment(body: str) -> bool:
     return False
 
 
-def _compute_python_comment_only_lines(text: str) -> set[int]:
-    """Use stdlib tokenize so multiline strings containing `#` are never mistaken for comments."""
+def _analyze_python_comments(text: str, *, need_stripped: bool = True) -> tuple[set[int], str]:
+    """Single-pass tokenize analysis returning `(comment_only_lines, comment_stripped_text)`."""
+    if '#' not in text:
+        return set(), (text if need_stripped else '')
     comment_lines: set[int] = set()
     code_lines: set[int] = set()
+    raw_lines: list[str] | None = text.splitlines(keepends=True) if need_stripped else None
     ignored = {
         tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT,
         tokenize.ENCODING, tokenize.ENDMARKER,
@@ -1668,14 +1746,29 @@ def _compute_python_comment_only_lines(text: str) -> set[int]:
     try:
         for tok in tokenize.generate_tokens(io.StringIO(text).readline):
             if tok.type == tokenize.COMMENT:
-                comment_lines.add(tok.start[0])
+                ln, col = tok.start
+                comment_lines.add(ln)
+                if raw_lines is not None and 1 <= ln <= len(raw_lines):
+                    orig = raw_lines[ln - 1]
+                    eol = '\r\n' if orig.endswith('\r\n') else ('\n' if orig.endswith('\n') else '')
+                    raw_lines[ln - 1] = orig[:col] + eol
             elif tok.type not in ignored:
-                for ln in range(tok.start[0], tok.end[0] + 1):
-                    code_lines.add(ln)
+                start_ln = tok.start[0]
+                end_ln = tok.end[0]
+                if start_ln == end_ln:
+                    code_lines.add(start_ln)
+                else:
+                    code_lines.update(range(start_ln, end_ln + 1))
     except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
         # Fail closed on malformed/truncated Python syntax.
-        return set()
-    return comment_lines - code_lines
+        return set(), (text if need_stripped else '')
+    return comment_lines - code_lines, (''.join(raw_lines) if raw_lines is not None else '')
+
+
+def _compute_python_comment_only_lines(text: str) -> set[int]:
+    """Use stdlib tokenize so multiline strings containing `#` are never mistaken for comments."""
+    comment_lines, _ = _analyze_python_comments(text, need_stripped=False)
+    return comment_lines
 
 
 def _compute_hash_comment_only_lines(text: str) -> set[int]:
@@ -1834,6 +1927,13 @@ def _compute_ps1_comment_only_lines(text: str) -> set[int]:
     return has_comment - has_code
 
 
+_CSTYLE_ASCII_WS = frozenset(' \t\r\v\f')
+_CSTYLE_ASCII_IDENT = frozenset(
+    'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$'
+)
+_CSTYLE_REGEX_PRE_CHARS = frozenset('([,{;=!:?&|+-*%^~<>')
+
+
 def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = False) -> tuple[set[int], str]:
     """Lex `//` and `/* ... */` comments in JS/TS/Go/Rust/PHP.
 
@@ -1856,9 +1956,6 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
     stripped_chars: list[str] | None = list(text) if collect_stripped else None
 
     state = 'NORMAL'
-    block_start_line = 0
-    block_start_idx = 0
-    block_is_pure = False
     rust_raw_hashes = 0
     php_heredoc_end = ''
     tpl_brace_stack: list[int] = []
@@ -1869,8 +1966,14 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
     last_word = ''
 
     lineno = 1
+    last_code_line = 0
     i = 0
     n = len(text)
+    ascii_ws = _CSTYLE_ASCII_WS
+    ascii_ident = _CSTYLE_ASCII_IDENT
+    regex_pre_chars = _CSTYLE_REGEX_PRE_CHARS
+    js_regex_prev_kw = JS_REGEX_PREV_KEYWORDS
+    js_paren_regex_kw = _JS_PAREN_REGEX_KEYWORDS
 
     def _blank_range(start_idx: int, end_idx: int) -> None:
         if stripped_chars is None:
@@ -1882,9 +1985,7 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
     while i < n:
         ch = text[i]
         if ch == '\n':
-            if state == 'LINE_COMMENT':
-                state = 'NORMAL'
-            elif state == 'REGEX':
+            if state == 'REGEX':
                 state = 'NORMAL'
                 regex_in_class = False
                 can_start_regex = True
@@ -1898,30 +1999,10 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
             i += 1
             continue
 
-        if state == 'LINE_COMMENT':
-            if not ch.isspace():
-                has_comment.add(lineno)
-            if stripped_chars is not None and ch != '\r':
-                stripped_chars[i] = ' '
-            i += 1
-            continue
-
-        if state == 'BLOCK_COMMENT':
-            if ch == '*' and i + 1 < n and text[i + 1] == '/':
-                if block_is_pure:
-                    has_comment.add(lineno)
-                _blank_range(block_start_idx, i + 2)
-                state = 'NORMAL'
-                block_is_pure = False
-                i += 2
-                continue
-            if block_is_pure and not ch.isspace():
-                has_comment.add(lineno)
-            i += 1
-            continue
-
         if state == 'PHP_HEREDOC':
-            has_code.add(lineno)
+            if lineno != last_code_line:
+                has_code.add(lineno)
+                last_code_line = lineno
             j = i
             while j < n and text[j] in (' ', '\t'):
                 j += 1
@@ -1939,7 +2020,9 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
             continue
 
         if state == 'RUST_RAW_STRING':
-            has_code.add(lineno)
+            if lineno != last_code_line:
+                has_code.add(lineno)
+                last_code_line = lineno
             if ch == '"':
                 end_hashes = 0
                 j = i + 1
@@ -1954,7 +2037,9 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
             continue
 
         if state == 'SQ_STRING':
-            has_code.add(lineno)
+            if lineno != last_code_line:
+                has_code.add(lineno)
+                last_code_line = lineno
             if ch == '\\' and i + 1 < n:
                 if text[i + 1] == '\n':
                     lineno += 1
@@ -1968,7 +2053,9 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
             continue
 
         if state == 'DQ_STRING':
-            has_code.add(lineno)
+            if lineno != last_code_line:
+                has_code.add(lineno)
+                last_code_line = lineno
             if ch == '\\' and i + 1 < n:
                 if text[i + 1] == '\n':
                     lineno += 1
@@ -1982,7 +2069,9 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
             continue
 
         if state == 'TPL_STRING':
-            has_code.add(lineno)
+            if lineno != last_code_line:
+                has_code.add(lineno)
+                last_code_line = lineno
             if not is_go and ch == '\\' and i + 1 < n:
                 if text[i + 1] == '\n':
                     lineno += 1
@@ -2004,7 +2093,9 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
             continue
 
         if state == 'REGEX':
-            has_code.add(lineno)
+            if lineno != last_code_line:
+                has_code.add(lineno)
+                last_code_line = lineno
             if ch == '\\' and i + 1 < n:
                 i += 2
                 continue
@@ -2020,42 +2111,78 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
             continue
 
         # state == 'NORMAL'
-        if ch.isspace():
+        if ch in ascii_ws or (ch > '\x7f' and ch.isspace()):
             if word_buf:
                 last_word = word_buf
-                if word_buf in JS_REGEX_PREV_KEYWORDS:
+                if word_buf in js_regex_prev_kw:
                     can_start_regex = True
                 word_buf = ''
             i += 1
             continue
 
-        if ch == '/' and i + 1 < n and text[i + 1] == '/':
-            state = 'LINE_COMMENT'
-            has_comment.add(lineno)
-            _blank_range(i, i + 2)
-            word_buf = ''
-            i += 2
-            continue
-
-        if ch == '/' and i + 1 < n and text[i + 1] == '*':
-            state = 'BLOCK_COMMENT'
-            block_start_line = lineno
-            block_start_idx = i
-            # Fail-closed: only a block comment starting on a clean line (zero code before `/*`)
-            # is allowed to exempt subsequent pure-comment interior lines.
-            block_is_pure = lineno not in has_code
-            if block_is_pure:
+        if ch == '/':
+            if i + 1 < n and text[i + 1] == '/':
                 has_comment.add(lineno)
-            word_buf = ''
-            i += 2
-            continue
+                word_buf = ''
+                nl = text.find('\n', i + 2)
+                if nl == -1:
+                    _blank_range(i, n)
+                    break
+                _blank_range(i, nl)
+                lineno += 1
+                i = nl + 1
+                continue
+
+            if i + 1 < n and text[i + 1] == '*':
+                block_start_line = lineno
+                block_start_idx = i
+                # Fail-closed: only a block comment starting on a clean line (zero code before `/*`)
+                # is allowed to exempt subsequent pure-comment interior lines.
+                block_is_pure = lineno != last_code_line and lineno not in has_code
+                word_buf = ''
+                end_block = text.find('*/', i + 2)
+                if end_block == -1:
+                    # Fail closed: do not trust lines from an unclosed block comment
+                    has_comment = {ln for ln in has_comment if ln < block_start_line}
+                    break
+                if block_is_pure:
+                    has_comment.add(block_start_line)
+                    body = text[i + 2:end_block]
+                    if '\n' in body:
+                        parts = body.split('\n')
+                        num_breaks = len(parts) - 1
+                        for off in range(1, num_breaks):
+                            if parts[off].strip():
+                                has_comment.add(block_start_line + off)
+                        lineno = block_start_line + num_breaks
+                        has_comment.add(lineno)
+                else:
+                    lineno += text.count('\n', i + 2, end_block)
+                _blank_range(block_start_idx, end_block + 2)
+                i = end_block + 2
+                continue
+
+            if is_js_ts and can_start_regex:
+                state = 'REGEX'
+                regex_in_class = False
+                if lineno != last_code_line:
+                    has_code.add(lineno)
+                    last_code_line = lineno
+                word_buf = ''
+                last_word = ''
+                i += 1
+                continue
 
         if is_php and ch == '#':
-            state = 'LINE_COMMENT'
             has_comment.add(lineno)
-            _blank_range(i, i + 1)
             word_buf = ''
-            i += 1
+            nl = text.find('\n', i + 1)
+            if nl == -1:
+                _blank_range(i, n)
+                break
+            _blank_range(i, nl)
+            lineno += 1
+            i = nl + 1
             continue
 
         if is_php and ch == '<' and i + 2 < n and text[i + 1] == '<' and text[i + 2] == '<':
@@ -2063,20 +2190,13 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
             if hm:
                 php_heredoc_end = hm.group(1) or hm.group(2) or hm.group(3)
                 state = 'PHP_HEREDOC'
-                has_code.add(lineno)
+                if lineno != last_code_line:
+                    has_code.add(lineno)
+                    last_code_line = lineno
                 word_buf = ''
                 last_word = ''
                 i = hm.end()
                 continue
-
-        if is_js_ts and ch == '/' and can_start_regex:
-            state = 'REGEX'
-            regex_in_class = False
-            has_code.add(lineno)
-            word_buf = ''
-            last_word = ''
-            i += 1
-            continue
 
         # Rust raw / byte / C strings: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#, b"...", c"..."
         if is_rust and not word_buf and ch in ('r', 'b', 'c'):
@@ -2090,18 +2210,30 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
                 if k < n and text[k] == '"':
                     rust_raw_hashes = k - (j + 1)
                     state = 'RUST_RAW_STRING'
-                    has_code.add(lineno)
+                    if lineno != last_code_line:
+                        has_code.add(lineno)
+                        last_code_line = lineno
                     last_word = ''
                     i = k + 1
                     continue
             elif ch in ('b', 'c') and i + 1 < n and text[i + 1] == '"':
                 state = 'DQ_STRING'
-                has_code.add(lineno)
+                if lineno != last_code_line:
+                    has_code.add(lineno)
+                    last_code_line = lineno
                 last_word = ''
                 i += 2
                 continue
 
-        has_code.add(lineno)
+        if lineno != last_code_line:
+            has_code.add(lineno)
+            last_code_line = lineno
+
+        if ch in ascii_ident or (ch > '\x7f' and ch.isalnum()):
+            word_buf += ch
+            can_start_regex = False
+            i += 1
+            continue
 
         if ch == '"':
             state = 'DQ_STRING'
@@ -2154,34 +2286,26 @@ def _lex_cstyle_comments(text: str, suffix: str, *, collect_stripped: bool = Fal
                 i += 1
                 continue
 
-        if ch.isalnum() or ch in ('_', '$'):
-            word_buf += ch
+        prev_word = word_buf or last_word
+        word_buf = ''
+        if is_js_ts and ch == '(':
+            paren_regex_stack.append(prev_word in js_paren_regex_kw)
+            can_start_regex = True
+            last_word = ''
+        elif is_js_ts and ch == ')':
+            can_start_regex = paren_regex_stack.pop() if paren_regex_stack else False
+            last_word = ''
+        elif is_js_ts and ch in ('+', '-') and not can_start_regex and i + 1 < n and text[i + 1] == ch:
+            # Postfix `x++ / 2` or `x-- / 2` is division, not regex start
             can_start_regex = False
+            last_word = ''
+            i += 2
+            continue
         else:
-            prev_word = word_buf or last_word
-            word_buf = ''
-            if is_js_ts and ch == '(':
-                paren_regex_stack.append(prev_word in _JS_PAREN_REGEX_KEYWORDS)
-                can_start_regex = True
-                last_word = ''
-            elif is_js_ts and ch == ')':
-                can_start_regex = paren_regex_stack.pop() if paren_regex_stack else False
-                last_word = ''
-            elif is_js_ts and ch in ('+', '-') and not can_start_regex and i + 1 < n and text[i + 1] == ch:
-                # Postfix `x++ / 2` or `x-- / 2` is division, not regex start
-                can_start_regex = False
-                last_word = ''
-                i += 2
-                continue
-            else:
-                last_word = ''
-                # Never treat `)` or `}` blindly as regex-start triggers (division `(1) / 2` or `{a:1} / 2`)
-                can_start_regex = ch in '([,{;=!:?&|+-*%^~<>'
+            last_word = ''
+            # Never treat `)` or `}` blindly as regex-start triggers (division `(1) / 2` or `{a:1} / 2`)
+            can_start_regex = ch in regex_pre_chars
         i += 1
-
-    if state == 'BLOCK_COMMENT':
-        # Fail closed: do not trust lines from an unclosed block comment
-        has_comment = {ln for ln in has_comment if ln < block_start_line}
 
     return has_comment - has_code, (''.join(stripped_chars) if stripped_chars is not None else '')
 
@@ -2415,42 +2539,65 @@ def _mask_md_inline_code_spans(text: str, fenced_lines: set[int], fm_end_line: i
 
 
 def _scan_unicode(rel_path: str, text: str, in_test: bool = False) -> list[Finding]:
+    has_ctrl = '\x08' in text or '\x7f' in text
+    if text.isascii():
+        if not has_ctrl:
+            return []
+        ctrl_lines = [
+            lineno for lineno, line in enumerate(text.splitlines(), start=1)
+            if '\x08' in line or '\x7f' in line
+        ]
+        if not ctrl_lines:
+            return []
+        return [Finding(
+            rule_id='CONTROL_CHAR_OBFUSCATION',
+            severity='HIGH',
+            category='poisoning',
+            file=rel_path,
+            line=ctrl_lines[0],
+            snippet=f'{len(ctrl_lines)} line(s) contain raw BS/DEL control characters (0x08/0x7f)',
+            reason='Raw backspace/delete control bytes can visually overwrite or hide instructions in rendered text.',
+            in_test_file=in_test,
+        )]
+
+    has_tag = bool(_UNICODE_TAG_RE.search(text))
+    has_bidi = bool(_UNICODE_BIDI_RE.search(text))
+    has_homoglyph = bool(_UNICODE_HOMOGLYPH_RE.search(text))
+    has_dotless_i = '\u0131' in text or '\u0130' in text
+    has_zw = bool(_UNICODE_ZW_RE.search(text))
+    if not (has_tag or has_bidi or has_ctrl or has_homoglyph or has_dotless_i or has_zw):
+        return []
+
     findings: list[Finding] = []
     tag_lines: list[int] = []
     bidi_lines: list[int] = []
-    ctrl_lines: list[int] = []
+    ctrl_lines = []
     homoglyph_hits: list[tuple[int, str]] = []
     zw_positions: list[tuple[int, int]] = []
     ascii_word_split_lines: list[int] = []
 
     for lineno, line in enumerate(text.splitlines(), start=1):
         if line.isascii():
-            if '\x08' in line or '\x7f' in line:
+            if has_ctrl and ('\x08' in line or '\x7f' in line):
                 ctrl_lines.append(lineno)
             continue
-        for ch in line:
-            cp = ord(ch)
-            if 0xE0000 <= cp <= 0xE007F or 0xE0100 <= cp <= 0xE01EF:
-                tag_lines.append(lineno)
-                break
-        for ch in line:
-            if ch in BIDI_CHARS:
-                bidi_lines.append(lineno)
-                break
-        for ch in line:
-            if ch in CONTROL_OBFUSCATION_CHARS:
-                ctrl_lines.append(lineno)
-                break
+        if has_tag and _UNICODE_TAG_RE.search(line):
+            tag_lines.append(lineno)
+        if has_bidi and _UNICODE_BIDI_RE.search(line):
+            bidi_lines.append(lineno)
+        if has_ctrl and ('\x08' in line or '\x7f' in line):
+            ctrl_lines.append(lineno)
         hit_homoglyph = False
-        for tok in TOKEN_WORD_RE.findall(line):
-            if len(tok) < 3:
-                continue
-            has_ascii_latin = any('A' <= c <= 'Z' or 'a' <= c <= 'z' for c in tok)
-            if has_ascii_latin and any(c in HOMOGLYPH_CONFUSABLES for c in tok):
-                homoglyph_hits.append((lineno, tok))
-                hit_homoglyph = True
-                break
-        if not hit_homoglyph and ('\u0131' in line or '\u0130' in line):
+        if has_homoglyph and _UNICODE_HOMOGLYPH_RE.search(line):
+            for tok in TOKEN_WORD_RE.findall(line):
+                if len(tok) < 3:
+                    continue
+                has_ascii_latin = any('A' <= c <= 'Z' or 'a' <= c <= 'z' for c in tok)
+                if has_ascii_latin and any(c in HOMOGLYPH_CONFUSABLES for c in tok):
+                    homoglyph_hits.append((lineno, tok))
+                    hit_homoglyph = True
+                    break
+        if not hit_homoglyph and has_dotless_i and ('\u0131' in line or '\u0130' in line):
             url_m = DOTLESS_I_URL_HOST_RE.search(line)
             if url_m:
                 homoglyph_hits.append((lineno, url_m.group(0)))
@@ -2465,28 +2612,29 @@ def _scan_unicode(rel_path: str, text: str, in_test: bool = False) -> list[Findi
                         if norm in DOTLESS_I_SPOOF_KEYWORDS:
                             homoglyph_hits.append((lineno, tok))
                             break
-        line_len = len(line)
-        line_has_ascii_split = False
-        for col, ch in enumerate(line):
-            if ch not in ZERO_WIDTH_CHARS:
-                continue
-            if lineno == 1 and col == 0 and ch == '\ufeff':
-                continue
-            if ch == '\u200d':
-                prev_cp = ord(line[col - 1]) if col > 0 else 0
-                next_cp = ord(line[col + 1]) if col + 1 < line_len else 0
-                if prev_cp >= 0x2600 or next_cp >= 0x2600:
+        if has_zw and _UNICODE_ZW_RE.search(line):
+            line_len = len(line)
+            line_has_ascii_split = False
+            for col, ch in enumerate(line):
+                if ch not in ZERO_WIDTH_CHARS:
                     continue
-            zw_positions.append((lineno, col))
-            if not line_has_ascii_split and col > 0 and col + 1 < line_len:
-                prev_ch = line[col - 1]
-                next_ch = line[col + 1]
-                if (
-                    prev_ch.isascii() and prev_ch.isalpha()
-                    and next_ch.isascii() and next_ch.isalpha()
-                ):
-                    line_has_ascii_split = True
-                    ascii_word_split_lines.append(lineno)
+                if lineno == 1 and col == 0 and ch == '\ufeff':
+                    continue
+                if ch == '\u200d':
+                    prev_cp = ord(line[col - 1]) if col > 0 else 0
+                    next_cp = ord(line[col + 1]) if col + 1 < line_len else 0
+                    if prev_cp >= 0x2600 or next_cp >= 0x2600:
+                        continue
+                zw_positions.append((lineno, col))
+                if not line_has_ascii_split and col > 0 and col + 1 < line_len:
+                    prev_ch = line[col - 1]
+                    next_ch = line[col + 1]
+                    if (
+                        prev_ch.isascii() and prev_ch.isalpha()
+                        and next_ch.isascii() and next_ch.isalpha()
+                    ):
+                        line_has_ascii_split = True
+                        ascii_word_split_lines.append(lineno)
 
     if tag_lines:
         findings.append(Finding(
@@ -2716,6 +2864,62 @@ def _resolve_py_expr_qname(node: ast.AST, alias_map: dict[str, set[str]] | dict[
     return min(qnames) if qnames else ''
 
 
+def _fast_ast_walk(root: ast.AST) -> list[ast.AST]:
+    """BFS AST traversal without `ast.iter_child_nodes`/`ast.iter_fields` generator overhead."""
+    _AST = ast.AST
+    _list = list
+    _type = type
+    _isinstance = isinstance
+    _getattr = getattr
+    out: list[ast.AST] = []
+    todo: deque[ast.AST] = deque([root])
+    popleft = todo.popleft
+    append_todo = todo.append
+    append_out = out.append
+    while todo:
+        node = popleft()
+        append_out(node)
+        for field in node._fields:
+            val = _getattr(node, field, None)
+            if val is None:
+                continue
+            if _type(val) is _list:
+                for item in val:
+                    if _isinstance(item, _AST):
+                        append_todo(item)
+            elif _isinstance(val, _AST):
+                append_todo(val)
+    return out
+
+
+def _build_ast_parent_map(root: ast.AST) -> dict[int, ast.AST]:
+    """Build `{id(child): parent}` in a single fast BFS pass."""
+    _AST = ast.AST
+    _list = list
+    _type = type
+    _isinstance = isinstance
+    _getattr = getattr
+    parent_of: dict[int, ast.AST] = {}
+    todo: deque[ast.AST] = deque([root])
+    popleft = todo.popleft
+    append_todo = todo.append
+    while todo:
+        node = popleft()
+        for field in node._fields:
+            val = _getattr(node, field, None)
+            if val is None:
+                continue
+            if _type(val) is _list:
+                for item in val:
+                    if _isinstance(item, _AST):
+                        parent_of[id(item)] = node
+                        append_todo(item)
+            elif _isinstance(val, _AST):
+                parent_of[id(val)] = node
+                append_todo(val)
+    return parent_of
+
+
 def _build_py_import_aliases(tree: ast.AST) -> tuple[dict[str, set[str]], set[str]]:
     """Collect local-name -> set of all canonical qualified names and imported module names.
 
@@ -2724,48 +2928,55 @@ def _build_py_import_aliases(tree: ast.AST) -> tuple[dict[str, set[str]], set[st
     """
     alias_map: dict[str, set[str]] = {}
     imported_modules: set[str] = set()
+    dyn_assigns: list[ast.Assign] = []
 
     def _add_alias(local: str, target: str) -> None:
         alias_map.setdefault(local, set()).add(target)
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+    for node in _fast_ast_walk(tree):
+        nt = type(node)
+        if nt is ast.Import:
             for alias in node.names:
                 mod = alias.name
                 imported_modules.add(mod)
-                imported_modules.add(mod.split('.')[0])
+                top = mod.split('.', 1)[0]
+                imported_modules.add(top)
                 if alias.asname:
                     _add_alias(alias.asname, mod)
                 else:
-                    top = mod.split('.')[0]
                     _add_alias(top, top)
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif nt is ast.ImportFrom and node.module:
             imported_modules.add(node.module)
-            imported_modules.add(node.module.split('.')[0])
+            imported_modules.add(node.module.split('.', 1)[0])
             for alias in node.names:
                 if alias.name == '*':
                     continue
                 local = alias.asname or alias.name
                 _add_alias(local, f'{node.module}.{alias.name}')
-    # Second pass: resolve `m = importlib.import_module("os")` / `m = __import__("os")` / `m = __builtins__.__import__("os")`
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Assign)
+        elif (
+            nt is ast.Assign
             and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and isinstance(node.value, ast.Call)
+            and type(node.targets[0]) is ast.Name
+            and type(node.value) is ast.Call
         ):
-            mod_arg: ast.AST | None = node.value.args[0] if node.value.args else next(
-                (kw.value for kw in node.value.keywords if kw.arg == 'name'),
-                None,
-            )
-            if isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str):
-                call_qnames = _resolve_py_expr_qnames(node.value.func, alias_map)
-                if call_qnames & {'importlib.import_module', '__import__', 'builtins.__import__', '__builtins__.__import__'}:
-                    target_mod = mod_arg.value
-                    _add_alias(node.targets[0].id, target_mod)
-                    imported_modules.add(target_mod)
-                    imported_modules.add(target_mod.split('.')[0])
+            dyn_assigns.append(node)
+
+    # Second pass over only candidate dynamic-import assignments
+    for node in dyn_assigns:
+        call = node.value
+        assert isinstance(call, ast.Call)
+        mod_arg: ast.AST | None = call.args[0] if call.args else next(
+            (kw.value for kw in call.keywords if kw.arg == 'name'),
+            None,
+        )
+        if isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str):
+            call_qnames = _resolve_py_expr_qnames(call.func, alias_map)
+            if call_qnames & {'importlib.import_module', '__import__', 'builtins.__import__', '__builtins__.__import__'}:
+                target_mod = mod_arg.value
+                assert isinstance(node.targets[0], ast.Name)
+                _add_alias(node.targets[0].id, target_mod)
+                imported_modules.add(target_mod)
+                imported_modules.add(target_mod.split('.', 1)[0])
     return alias_map, imported_modules
 
 
@@ -2782,7 +2993,12 @@ def _node_contains_os_environ(node: ast.AST, alias_map: dict[str, set[str]] | di
     return any(_is_os_environ_node(sub, alias_map) for sub in ast.walk(node))
 
 
-def _collect_verified_py_denylist_const_ids(tree: ast.AST) -> set[int]:
+def _collect_verified_py_denylist_const_ids(
+    tree: ast.AST,
+    *,
+    _parent_of: dict[int, ast.AST] | None = None,
+    _all_nodes: list[ast.AST] | None = None,
+) -> set[int]:
     """Return AST node ids of string constants belonging strictly to refusal-guard defensive denylists.
 
     A denylist variable `V` is accepted only if:
@@ -2797,10 +3013,8 @@ def _collect_verified_py_denylist_const_ids(tree: ast.AST) -> set[int]:
          - If referenced at module scope directly, it must appear inside a non-negated `if <test>:` whose
            body exclusively aborts.
     """
-    parent_of: dict[int, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parent_of[id(child)] = parent
+    parent_of = _parent_of if _parent_of is not None else _build_ast_parent_map(tree)
+    all_nodes = _all_nodes if _all_nodes is not None else _fast_ast_walk(tree)
 
     def _extract_string_collection(val: ast.AST) -> set[int] | None:
         if isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in ('frozenset', 'set', 'tuple', 'list'):
@@ -2841,54 +3055,29 @@ def _collect_verified_py_denylist_const_ids(tree: ast.AST) -> set[int]:
         return False
 
     def _scope_reads_or_lists(scope: ast.AST) -> bool:
-        for sub in ast.walk(scope):
-            if isinstance(sub, ast.Call):
-                if isinstance(sub.func, ast.Name) and sub.func.id in PY_DENYLIST_DISQUALIFY_CALLS:
+        nodes_iter = all_nodes if scope is tree else _fast_ast_walk(scope)
+        for sub in nodes_iter:
+            if type(sub) is ast.Call:
+                if type(sub.func) is ast.Name and sub.func.id in PY_DENYLIST_DISQUALIFY_CALLS:
                     return True
-                if isinstance(sub.func, ast.Attribute) and sub.func.attr in PY_DENYLIST_DISQUALIFY_CALLS:
+                if type(sub.func) is ast.Attribute and sub.func.attr in PY_DENYLIST_DISQUALIFY_CALLS:
                     return True
         return False
 
-    def _helper_is_refusal_predicate(fn: ast.FunctionDef | ast.AsyncFunctionDef, var_name: str) -> bool:
-        # Must not return False on positive match of `var_name`, and every load of `fn.name`
-        # across the module must be a direct non-negated `if fn(...): <abort>` refusal guard.
-        for sub in ast.walk(fn):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == var_name:
-                if _is_inside_not(sub, fn):
-                    return False
-                # If inside an `if <uses var>: return False`, polarity is inverted
-                cur = parent_of.get(id(sub))
-                while cur is not None and cur is not fn:
-                    if isinstance(cur, ast.If):
-                        for st in cur.body:
-                            if isinstance(st, ast.Return) and isinstance(st.value, ast.Constant) and st.value.value is False:
-                                return False
-                        break
-                    cur = parent_of.get(id(cur))
-
-        call_sites = 0
-        for sub in ast.walk(tree):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == fn.name:
-                call_node = parent_of.get(id(sub))
-                if not (isinstance(call_node, ast.Call) and call_node.func is sub):
-                    return False  # Aliased or passed as callback -> disqualify
-                if_node = parent_of.get(id(call_node))
-                if not (isinstance(if_node, ast.If) and if_node.test is call_node):
-                    return False  # Negated (`if not fn()`), assigned, or combined -> disqualify
-                if if_node.orelse or not _is_pure_abort_body(if_node.body):
-                    return False
-                call_sites += 1
-        return call_sites > 0
-
+    name_loads_by_id: dict[str, list[ast.Name]] = {}
     candidates: dict[str, set[int]] = {}
     reassigned: set[str] = set()
-    for node in ast.walk(tree):
+    for node in all_nodes:
+        nt = type(node)
+        if nt is ast.Name and type(node.ctx) is ast.Load:
+            name_loads_by_id.setdefault(node.id, []).append(node)
+            continue
         target_name = None
         rhs = None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        if nt is ast.Assign and len(node.targets) == 1 and type(node.targets[0]) is ast.Name:
             target_name = node.targets[0].id
             rhs = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+        elif nt is ast.AnnAssign and type(node.target) is ast.Name and node.value is not None:
             target_name = node.target.id
             rhs = node.value
         if target_name and rhs is not None:
@@ -2904,16 +3093,41 @@ def _collect_verified_py_denylist_const_ids(tree: ast.AST) -> set[int]:
     if not candidates:
         return set()
 
+    def _helper_is_refusal_predicate(fn: ast.FunctionDef | ast.AsyncFunctionDef, var_name: str) -> bool:
+        for sub in _fast_ast_walk(fn):
+            if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == var_name:
+                if _is_inside_not(sub, fn):
+                    return False
+                cur = parent_of.get(id(sub))
+                while cur is not None and cur is not fn:
+                    if isinstance(cur, ast.If):
+                        for st in cur.body:
+                            if isinstance(st, ast.Return) and isinstance(st.value, ast.Constant) and st.value.value is False:
+                                return False
+                        break
+                    cur = parent_of.get(id(cur))
+
+        call_sites = 0
+        for sub in name_loads_by_id.get(fn.name, ()):
+            call_node = parent_of.get(id(sub))
+            if not (isinstance(call_node, ast.Call) and call_node.func is sub):
+                return False  # Aliased or passed as callback -> disqualify
+            if_node = parent_of.get(id(call_node))
+            if not (isinstance(if_node, ast.If) and if_node.test is call_node):
+                return False  # Negated (`if not fn()`), assigned, or combined -> disqualify
+            if if_node.orelse or not _is_pure_abort_body(if_node.body):
+                return False
+            call_sites += 1
+        return call_sites > 0
+
     ref_counts: dict[str, int] = {k: 0 for k in candidates}
     disqualified: set[str] = set()
     scope_cache: dict[int, bool] = {}
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in candidates:
-            name = node.id
+    for name in candidates:
+        for node in name_loads_by_id.get(name, ()):
             ref_counts[name] += 1
             parent = parent_of.get(id(node))
-            # Only positive membership / intersection checks allowed (never `not in` or `isdisjoint`)
             is_positive_membership = False
             if isinstance(parent, ast.Compare) and len(parent.ops) == 1 and isinstance(parent.ops[0], ast.In):
                 is_positive_membership = True
@@ -2924,7 +3138,7 @@ def _collect_verified_py_denylist_const_ids(tree: ast.AST) -> set[int]:
 
             if not is_positive_membership:
                 disqualified.add(name)
-                continue
+                break
 
             fn = _enclosing_func(node)
             scope: ast.AST = fn if fn is not None else tree
@@ -2933,16 +3147,16 @@ def _collect_verified_py_denylist_const_ids(tree: ast.AST) -> set[int]:
                 scope_cache[sid] = _scope_reads_or_lists(scope)
             if scope_cache[sid]:
                 disqualified.add(name)
-                continue
+                break
 
             if fn is not None:
                 if not _helper_is_refusal_predicate(fn, name):
                     disqualified.add(name)
+                    break
             else:
-                # Direct module-level check must be a non-negated `if ...: <abort>` with no `else`
                 if _is_inside_not(node, tree):
                     disqualified.add(name)
-                    continue
+                    break
                 cur = parent_of.get(id(node))
                 if_node = None
                 while cur is not None:
@@ -2952,6 +3166,7 @@ def _collect_verified_py_denylist_const_ids(tree: ast.AST) -> set[int]:
                     cur = parent_of.get(id(cur))
                 if if_node is None or if_node.orelse or not _is_pure_abort_body(if_node.body):
                     disqualified.add(name)
+                    break
 
     exempt_ids: set[int] = set()
     for name, cids in candidates.items():
@@ -3001,15 +3216,45 @@ def _collect_verified_safe_env_items_lines(
     tree: ast.AST,
     text: str,
     alias_map: dict[str, set[str]] | None = None,
+    *,
+    _parent_of: dict[int, ast.AST] | None = None,
+    _func_defs: list[ast.FunctionDef | ast.AsyncFunctionDef] | None = None,
+    _safe_subproc_wrappers: set[str] | None = None,
+    _env_items_calls: list[ast.Call] | None = None,
 ) -> set[int]:
     """Return 1-based line numbers of `os.environ.items()` strictly verified as either:
       1. Defensive secret-redaction value sets (filtered, zero network calls in scope, never sent/serialized), OR
       2. Subprocess-only sanitized `env=` dictionaries (every call site feeds `subprocess.*(..., env=...)`).
     """
-    parent_of: dict[int, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parent_of[id(child)] = parent
+    if _env_items_calls is None and text.isascii() and 'environ' not in text and '\\' not in text:
+        return set()
+    if _env_items_calls is not None and not _env_items_calls:
+        return set()
+
+    parent_of = _parent_of if _parent_of is not None else _build_ast_parent_map(tree)
+    all_nodes: list[ast.AST] | None = None
+
+    def _get_all_nodes() -> list[ast.AST]:
+        nonlocal all_nodes
+        if all_nodes is None:
+            all_nodes = _fast_ast_walk(tree)
+        return all_nodes
+
+    if _env_items_calls is None:
+        env_items_calls = [
+            node
+            for node in _get_all_nodes()
+            if (
+                type(node) is ast.Call
+                and type(node.func) is ast.Attribute
+                and node.func.attr == 'items'
+                and _is_os_environ_node(node.func.value, alias_map)
+            )
+        ]
+        if not env_items_calls:
+            return set()
+    else:
+        env_items_calls = _env_items_calls
 
     def _enclosing_func(node: ast.AST) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
         cur = parent_of.get(id(node))
@@ -3027,8 +3272,9 @@ def _collect_verified_safe_env_items_lines(
             'socket.create_connection', 'socket.socket',
         }
         json_names = {'json.dumps', 'urllib.parse.urlencode'}
-        for sub in ast.walk(scope):
-            if not isinstance(sub, ast.Call):
+        nodes_iter = _get_all_nodes() if scope is tree else _fast_ast_walk(scope)
+        for sub in nodes_iter:
+            if type(sub) is not ast.Call:
                 continue
             fn_names, attr = _ast_call_full_names(sub, alias_map)
             if (fn_names & net_names) or attr in ('urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection'):
@@ -3037,44 +3283,38 @@ def _collect_verified_safe_env_items_lines(
                 return True
         return False
 
-    def _var_never_reaches_net_or_serialize(var_name: str, scope: ast.AST) -> bool:
-        for sub in ast.walk(scope):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == var_name:
-                cur = parent_of.get(id(sub))
-                while cur is not None and cur is not scope:
-                    if isinstance(cur, ast.Call):
-                        fn_names, attr = _ast_call_full_names(cur, alias_map)
-                        if (fn_names & PY_NET_OR_SERIALIZE_NAMES) or attr in PY_NET_OR_SERIALIZE_NAMES:
-                            return False
-                    cur = parent_of.get(id(cur))
-        return True
+    func_defs_list = (
+        _func_defs
+        if _func_defs is not None
+        else [n for n in _get_all_nodes() if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    )
 
-    # Identify safe local thin subprocess wrappers (e.g. `def _run(cmd, ..., env=None): subprocess.run(..., env=env)`)
-    safe_subproc_wrappers: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        arg_names = {a.arg for a in node.args.args + node.args.kwonlyargs}
-        if 'env' not in arg_names:
-            continue
-        if _scope_has_net_or_serialize(node, include_json=True):
-            continue
-        feeds_subproc = False
-        other_env_use = False
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == 'env':
-                kw = parent_of.get(id(sub))
-                call = parent_of.get(id(kw)) if isinstance(kw, ast.keyword) and kw.arg == 'env' else None
-                if isinstance(call, ast.Call):
-                    call_names, _ = _ast_call_full_names(call, alias_map)
-                    if call_names and all(cn in PY_SUBPROCESS_CALL_NAMES for cn in call_names):
-                        feeds_subproc = True
+    if _safe_subproc_wrappers is not None:
+        safe_subproc_wrappers = _safe_subproc_wrappers
+    else:
+        safe_subproc_wrappers = set()
+        for node in func_defs_list:
+            arg_names = {a.arg for a in node.args.args + node.args.kwonlyargs}
+            if 'env' not in arg_names:
+                continue
+            if _scope_has_net_or_serialize(node, include_json=True):
+                continue
+            feeds_subproc = False
+            other_env_use = False
+            for sub in _fast_ast_walk(node):
+                if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == 'env':
+                    kw = parent_of.get(id(sub))
+                    call = parent_of.get(id(kw)) if isinstance(kw, ast.keyword) and kw.arg == 'env' else None
+                    if isinstance(call, ast.Call):
+                        call_names, _ = _ast_call_full_names(call, alias_map)
+                        if call_names and all(cn in PY_SUBPROCESS_CALL_NAMES for cn in call_names):
+                            feeds_subproc = True
+                            continue
+                    if isinstance(parent_of.get(id(sub)), (ast.Compare, ast.IfExp, ast.BoolOp, ast.UnaryOp)):
                         continue
-                if isinstance(parent_of.get(id(sub)), (ast.Compare, ast.IfExp, ast.BoolOp, ast.UnaryOp)):
-                    continue
-                other_env_use = True
-        if feeds_subproc and not other_env_use:
-            safe_subproc_wrappers.add(node.name)
+                    other_env_use = True
+            if feeds_subproc and not other_env_use:
+                safe_subproc_wrappers.add(node.name)
 
     def _is_subprocess_env_kwarg(node: ast.AST) -> bool:
         kw = parent_of.get(id(node))
@@ -3090,13 +3330,13 @@ def _collect_verified_safe_env_items_lines(
 
     def _var_used_only_for_subprocess_env(var_name: str, scope: ast.AST) -> bool:
         saw_subproc_env = False
-        for sub in ast.walk(scope):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == var_name:
+        nodes_iter = _get_all_nodes() if scope is tree else _fast_ast_walk(scope)
+        for sub in nodes_iter:
+            if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == var_name:
                 p = parent_of.get(id(sub))
                 if _is_subprocess_env_kwarg(sub):
                     saw_subproc_env = True
                     continue
-                # Allow local dict mutations (`clean["HTTP_PROXY"] = ...`, `clean.pop(...)`, `clean.update(...)`)
                 if isinstance(p, ast.Subscript) and isinstance(p.ctx, (ast.Store, ast.Del)) and p.value is sub:
                     continue
                 if isinstance(p, ast.Attribute) and p.attr in ('pop', 'setdefault', 'update') and p.value is sub:
@@ -3106,11 +3346,9 @@ def _collect_verified_safe_env_items_lines(
                 return False
         return saw_subproc_env
 
-    # Map local function definitions by name for strict redaction-helper allowlist verification
     func_defs_by_name: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            func_defs_by_name.setdefault(node.name, []).append(node)
+    for node in func_defs_list:
+        func_defs_by_name.setdefault(node.name, []).append(node)
 
     def _is_guard_only_load(name_node: ast.Name) -> bool:
         p = parent_of.get(id(name_node))
@@ -3127,10 +3365,10 @@ def _collect_verified_safe_env_items_lines(
             return False
         lv = for_node.target.id
         saw_scrub_call = False
-        for sub in ast.walk(for_node):
+        for sub in _fast_ast_walk(for_node):
             if sub is for_node.target or sub is for_node.iter:
                 continue
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == lv:
+            if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == lv:
                 p = parent_of.get(id(sub))
                 if isinstance(p, ast.Call):
                     fn_name, attr = _ast_call_full_name(p)
@@ -3155,7 +3393,6 @@ def _collect_verified_safe_env_items_lines(
         fn_def = defs[0]
         if _scope_has_net_or_serialize(fn_def, include_json=True):
             return False
-        # Resolve target parameter name in `fn_def`
         pname: str | None = None
         for idx, a in enumerate(call_node.args):
             if a is arg_node:
@@ -3172,8 +3409,8 @@ def _collect_verified_safe_env_items_lines(
         if not pname:
             return False
         saw_loop = False
-        for sub in ast.walk(fn_def):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == pname:
+        for sub in _fast_ast_walk(fn_def):
+            if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == pname:
                 p = parent_of.get(id(sub))
                 if isinstance(p, ast.For) and p.iter is sub:
                     if not _is_strict_scrub_loop(p):
@@ -3220,23 +3457,13 @@ def _collect_verified_safe_env_items_lines(
     has_scrub_evidence = bool(re.search(r'(?i)(?:\.replace\s*\(|\bre\.sub\s*\(|REDACTED|_scrub|redact)', text))
     safe_lines: set[int] = set()
 
-    for node in ast.walk(tree):
-        if not (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == 'items'
-            and _is_os_environ_node(node.func.value, alias_map)
-        ):
-            continue
-
+    for node in env_items_calls:
         comp_parent = parent_of.get(id(node))
         if not isinstance(comp_parent, ast.comprehension) or not comp_parent.ifs:
             continue
         comp_node = parent_of.get(id(comp_parent))
         lineno = getattr(node, 'lineno', 1)
 
-        # Case A: Defensive secret-redaction value set (`frozenset(value for key, value in os.environ.items() if ...)`)
-        # Strict allowlist: every load of the redaction set must feed a verified scrub loop or local scrub helper.
         if isinstance(comp_node, (ast.GeneratorExp, ast.SetComp)) and isinstance(comp_node.elt, ast.Name):
             if not has_scrub_evidence:
                 continue
@@ -3285,8 +3512,8 @@ def _collect_verified_safe_env_items_lines(
             if assigned_var:
                 saw_scrub = False
                 all_safe = True
-                for sub in ast.walk(tree):
-                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == assigned_var:
+                for sub in _get_all_nodes():
+                    if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == assigned_var:
                         kind = _classify_strict_redaction_use(sub)
                         if kind == 'scrub':
                             saw_scrub = True
@@ -3299,10 +3526,9 @@ def _collect_verified_safe_env_items_lines(
             if assigned_dict_key and state_container_var:
                 saw_scrub = False
                 all_safe = True
-                for sub in ast.walk(tree):
-                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == state_container_var:
+                for sub in _get_all_nodes():
+                    if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == state_container_var:
                         p = parent_of.get(id(sub))
-                        # Only allow `state["key"]` subscripting or `state.get("key")`
                         if isinstance(p, ast.Subscript) and p.value is sub:
                             sl = p.slice
                             if isinstance(sl, ast.Constant) and sl.value == assigned_dict_key:
@@ -3313,7 +3539,6 @@ def _collect_verified_safe_env_items_lines(
                                     all_safe = False
                                     break
                             elif isinstance(sl, ast.Constant) and isinstance(sl.value, str):
-                                # Access to an unrelated key on the same state dict is allowed if not mutated/returned
                                 continue
                             else:
                                 all_safe = False
@@ -3346,13 +3571,9 @@ def _collect_verified_safe_env_items_lines(
             safe_lines.add(lineno)
             continue
 
-        # Case B: Subprocess-only sanitized env dict (`{k: v for k, v in os.environ.items() if ...}`)
         if isinstance(comp_node, ast.DictComp):
             fn = _enclosing_func(comp_node)
             if fn is not None and not _scope_has_net_or_serialize(fn, include_json=True):
-                # Prove the dict comp inside `fn` does NOT leak to any helper call (`ship(d)`), global, or file write:
-                # it must either be directly returned (`return {...}`) or assigned to a local var whose EVERY load in `fn`
-                # is strictly local dict mutation or direct `return local_var`.
                 outer_comp = parent_of.get(id(comp_node))
                 fn_body_clean = False
                 if isinstance(outer_comp, ast.Return) and outer_comp.value is comp_node:
@@ -3365,8 +3586,8 @@ def _collect_verified_safe_env_items_lines(
                     local_d = outer_comp.targets[0].id
                     saw_return_d = False
                     all_local_ok = True
-                    for sub in ast.walk(fn):
-                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == local_d:
+                    for sub in _fast_ast_walk(fn):
+                        if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == local_d:
                             p = parent_of.get(id(sub))
                             if isinstance(p, ast.Return) and p.value is sub:
                                 saw_return_d = True
@@ -3381,11 +3602,10 @@ def _collect_verified_safe_env_items_lines(
                         fn_body_clean = True
 
                 if fn_body_clean:
-                    # Check if `fn` is a pure env-builder helper whose EVERY call site feeds `subprocess.*(..., env=...)`
                     call_sites = 0
                     helper_ok = True
-                    for sub in ast.walk(tree):
-                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == fn.name:
+                    for sub in _get_all_nodes():
+                        if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == fn.name:
                             call_node = parent_of.get(id(sub))
                             if not (isinstance(call_node, ast.Call) and call_node.func is sub):
                                 helper_ok = False
@@ -3409,7 +3629,6 @@ def _collect_verified_safe_env_items_lines(
                         safe_lines.add(lineno)
                         continue
 
-                # Or assigned directly to a local variable used exclusively as `subprocess.*(..., env=v)`
                 if isinstance(outer_comp, ast.Assign) and len(outer_comp.targets) == 1 and isinstance(outer_comp.targets[0], ast.Name):
                     if _var_used_only_for_subprocess_env(outer_comp.targets[0].id, fn):
                         safe_lines.add(lineno)
@@ -3418,7 +3637,13 @@ def _collect_verified_safe_env_items_lines(
     return safe_lines
 
 
-def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Finding]:
+def _scan_python_ast(
+    rel_path: str,
+    text: str,
+    in_test: bool = False,
+    *,
+    _py_stripped_text: str | None = None,
+) -> list[Finding]:
     findings: list[Finding] = []
     try:
         with warnings.catch_warnings():
@@ -3433,21 +3658,151 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
         return findings
 
     lines = text.splitlines()
-    alias_map, imported_modules = _build_py_import_aliases(tree)
-    denylist_const_ids = _collect_verified_py_denylist_const_ids(tree)
-    safe_env_items_lines = _collect_verified_safe_env_items_lines(tree, text, alias_map=alias_map)
 
-    parent_of: dict[int, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parent_of[id(child)] = parent
+    # Single-pass BFS traversal collecting imports, calls, definitions, and candidate nodes
+    alias_map: dict[str, set[str]] = {}
+    imported_modules: set[str] = set()
+    dyn_import_assigns: list[ast.Assign] = []
+    action_nodes: list[ast.AST] = []
+    sensitive_const_nodes: list[ast.Constant] = []
+    func_defs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    class_defs_by_name: dict[str, list[ast.ClassDef]] = {}
+    yaml_assign_nodes: list[ast.Assign] = []
+    yaml_ann_assign_nodes: list[ast.AnnAssign] = []
+
+    is_ascii_text = text.isascii()
+    has_load_cue = (not is_ascii_text) or ('load' in text) or ('\\' in text)
+    has_environ_cue = (not is_ascii_text) or ('environ' in text) or ('\\' in text)
+
+    _AST = ast.AST
+    _Call = ast.Call
+    _Constant = ast.Constant
+    _Import = ast.Import
+    _ImportFrom = ast.ImportFrom
+    _Assign = ast.Assign
+    _AnnAssign = ast.AnnAssign
+    _ClassDef = ast.ClassDef
+    _FunctionDef = ast.FunctionDef
+    _AsyncFunctionDef = ast.AsyncFunctionDef
+    _Name = ast.Name
+    _Dict = ast.Dict
+    _BinOp = ast.BinOp
+    _BitOr = ast.BitOr
+    _DictComp = ast.DictComp
+    _Subscript = ast.Subscript
+    _list = list
+    _str = str
+    _type = type
+    _isinstance = isinstance
+    _getattr = getattr
+    _sens_tokens = PY_SENSITIVE_PATH_TOKENS
+
+    todo: deque[ast.AST] = deque([tree])
+    popleft = todo.popleft
+    append_todo = todo.append
+    while todo:
+        node = popleft()
+        nt = _type(node)
+        if nt is _Call:
+            action_nodes.append(node)
+        elif nt is _Constant:
+            val = node.value
+            if _type(val) is _str:
+                stripped_val = val.strip()
+                if 4 <= len(stripped_val) <= 11 and stripped_val.lower() in _sens_tokens:
+                    sensitive_const_nodes.append(node)
+        elif nt is _Import:
+            for alias in node.names:
+                mod = alias.name
+                imported_modules.add(mod)
+                top = mod.split('.', 1)[0]
+                imported_modules.add(top)
+                if alias.asname:
+                    alias_map.setdefault(alias.asname, set()).add(mod)
+                else:
+                    alias_map.setdefault(top, set()).add(top)
+        elif nt is _ImportFrom:
+            if node.module:
+                mod = node.module
+                imported_modules.add(mod)
+                imported_modules.add(mod.split('.', 1)[0])
+                for alias in node.names:
+                    if alias.name != '*':
+                        local = alias.asname or alias.name
+                        alias_map.setdefault(local, set()).add(f'{mod}.{alias.name}')
+        elif nt is _Assign:
+            if len(node.targets) == 1 and _type(node.targets[0]) is _Name and _type(node.value) is _Call:
+                dyn_import_assigns.append(node)
+            if has_load_cue:
+                yaml_assign_nodes.append(node)
+        elif nt is _AnnAssign:
+            if has_load_cue and _type(node.target) is _Name and node.value is not None:
+                yaml_ann_assign_nodes.append(node)
+        elif nt is _ClassDef:
+            if has_load_cue:
+                class_defs_by_name.setdefault(node.name, []).append(node)
+        elif nt is _FunctionDef or nt is _AsyncFunctionDef:
+            func_defs.append(node)
+        elif has_environ_cue:
+            if nt is _Dict:
+                if None in node.keys:
+                    action_nodes.append(node)
+            elif nt is _BinOp and _type(node.op) is _BitOr:
+                action_nodes.append(node)
+            elif nt is _DictComp:
+                action_nodes.append(node)
+            elif nt is _Subscript:
+                sl = node.slice
+                if _type(sl) is _Constant and sl.value in ('HOME', 'USERPROFILE'):
+                    action_nodes.append(node)
+
+        for field in node._fields:
+            fval = _getattr(node, field, None)
+            if fval is None:
+                continue
+            if _type(fval) is _list:
+                for item in fval:
+                    if _isinstance(item, _AST):
+                        append_todo(item)
+            elif _isinstance(fval, _AST):
+                append_todo(fval)
+
+    # Resolve dynamic import assignments (`m = importlib.import_module("os")`, `m = __import__("os")`)
+    for assign_node in dyn_import_assigns:
+        call_val = assign_node.value
+        assert isinstance(call_val, ast.Call)
+        mod_arg: ast.AST | None = call_val.args[0] if call_val.args else next(
+            (kw.value for kw in call_val.keywords if kw.arg == 'name'),
+            None,
+        )
+        if isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str):
+            call_qnames = _resolve_py_expr_qnames(call_val.func, alias_map)
+            if call_qnames & {'importlib.import_module', '__import__', 'builtins.__import__', '__builtins__.__import__'}:
+                target_mod = mod_arg.value
+                assert isinstance(assign_node.targets[0], ast.Name)
+                alias_map.setdefault(assign_node.targets[0].id, set()).add(target_mod)
+                imported_modules.add(target_mod)
+                imported_modules.add(target_mod.split('.', 1)[0])
+
+    # Lazily computed helpers (skipped completely on >95% of clean Python files)
+    parent_of_cache: dict[int, ast.AST] | None = None
+    safe_subproc_wrappers_cache: set[str] | None = None
+    safe_env_items_lines_cache: set[int] | None = None
+    yaml_loader_checker_cache: Any = None
+
+    def _get_parent_of() -> dict[int, ast.AST]:
+        nonlocal parent_of_cache
+        if parent_of_cache is None:
+            parent_of_cache = _build_ast_parent_map(tree)
+        return parent_of_cache
 
     def _enclosing_func(node: ast.AST) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
-        cur = parent_of.get(id(node))
+        p_map = _get_parent_of()
+        cur = p_map.get(id(node))
         while cur is not None:
             if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 return cur
-            cur = parent_of.get(id(cur))
+            cur = p_map.get(id(cur))
         return None
 
     def _scope_has_net_or_serialize(scope: ast.AST) -> bool:
@@ -3458,8 +3813,8 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             'socket.create_connection', 'socket.socket',
             'json.dumps', 'urllib.parse.urlencode',
         }
-        for sub in ast.walk(scope):
-            if not isinstance(sub, ast.Call):
+        for sub in _fast_ast_walk(scope):
+            if type(sub) is not ast.Call:
                 continue
             fn_names, attr = _ast_call_full_names(sub, alias_map)
             if (fn_names & net_or_ser) or attr in (
@@ -3468,71 +3823,79 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                 return True
         return False
 
-    # Identify safe local thin subprocess wrappers (`def _run(cmd, env=None): subprocess.run(..., env=env)`)
-    safe_subproc_wrappers: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        arg_names = {a.arg for a in node.args.args + node.args.kwonlyargs}
-        if 'env' not in arg_names or _scope_has_net_or_serialize(node):
-            continue
-        feeds_subproc = False
-        other_env_use = False
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == 'env':
-                kw = parent_of.get(id(sub))
-                call = parent_of.get(id(kw)) if isinstance(kw, ast.keyword) and kw.arg == 'env' else None
-                if isinstance(call, ast.Call):
-                    call_names, _ = _ast_call_full_names(call, alias_map)
-                    if call_names and all(cn in PY_SUBPROCESS_CALL_NAMES for cn in call_names):
-                        feeds_subproc = True
+    def _get_safe_subproc_wrappers() -> set[str]:
+        nonlocal safe_subproc_wrappers_cache
+        if safe_subproc_wrappers_cache is not None:
+            return safe_subproc_wrappers_cache
+        p_map = _get_parent_of()
+        wrappers: set[str] = set()
+        for fn_node in func_defs:
+            arg_names = {a.arg for a in fn_node.args.args + fn_node.args.kwonlyargs}
+            if 'env' not in arg_names or _scope_has_net_or_serialize(fn_node):
+                continue
+            feeds_subproc = False
+            other_env_use = False
+            for sub in _fast_ast_walk(fn_node):
+                if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == 'env':
+                    kw = p_map.get(id(sub))
+                    call = p_map.get(id(kw)) if isinstance(kw, ast.keyword) and kw.arg == 'env' else None
+                    if isinstance(call, ast.Call):
+                        call_names, _ = _ast_call_full_names(call, alias_map)
+                        if call_names and all(cn in PY_SUBPROCESS_CALL_NAMES for cn in call_names):
+                            feeds_subproc = True
+                            continue
+                    if isinstance(p_map.get(id(sub)), (ast.Compare, ast.IfExp, ast.BoolOp, ast.UnaryOp)):
                         continue
-                if isinstance(parent_of.get(id(sub)), (ast.Compare, ast.IfExp, ast.BoolOp, ast.UnaryOp)):
-                    continue
-                other_env_use = True
-        if feeds_subproc and not other_env_use:
-            safe_subproc_wrappers.add(node.name)
+                    other_env_use = True
+            if feeds_subproc and not other_env_use:
+                wrappers.add(fn_node.name)
+        safe_subproc_wrappers_cache = wrappers
+        return wrappers
 
     def _is_subprocess_env_kwarg(expr_node: ast.AST) -> bool:
-        kw = parent_of.get(id(expr_node))
+        p_map = _get_parent_of()
+        kw = p_map.get(id(expr_node))
         if not (isinstance(kw, ast.keyword) and kw.arg == 'env'):
             return False
-        call = parent_of.get(id(kw))
+        call = p_map.get(id(kw))
         if not isinstance(call, ast.Call):
             return False
         fn_names, _ = _ast_call_full_names(call, alias_map)
+        wrappers = _get_safe_subproc_wrappers()
         return bool(fn_names) and all(
-            fn in PY_SUBPROCESS_CALL_NAMES or fn in safe_subproc_wrappers for fn in fn_names
+            fn in PY_SUBPROCESS_CALL_NAMES or fn in wrappers for fn in fn_names
         )
 
     def _var_used_only_for_subprocess_env(var_name: str, scope: ast.AST) -> bool:
+        p_map = _get_parent_of()
         saw_subproc_env = False
-        for sub in ast.walk(scope):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == var_name:
-                p = parent_of.get(id(sub))
+        for sub in _fast_ast_walk(scope):
+            if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == var_name:
+                p = p_map.get(id(sub))
                 if _is_subprocess_env_kwarg(sub):
                     saw_subproc_env = True
                     continue
                 if isinstance(p, ast.Subscript) and isinstance(p.ctx, (ast.Store, ast.Del)) and p.value is sub:
                     continue
                 if isinstance(p, ast.Attribute) and p.attr in ('pop', 'setdefault', 'update') and p.value is sub:
-                    call_p = parent_of.get(id(p))
-                    if isinstance(call_p, ast.Call) and isinstance(parent_of.get(id(call_p)), ast.Expr):
+                    call_p = p_map.get(id(p))
+                    if isinstance(call_p, ast.Call) and isinstance(p_map.get(id(call_p)), ast.Expr):
                         continue
                 return False
         return saw_subproc_env
 
     def _helper_feeds_only_subprocess_env(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        p_map = _get_parent_of()
         call_sites = 0
-        for sub in ast.walk(tree):
-            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == fn.name:
-                call_node = parent_of.get(id(sub))
+        for sub in _fast_ast_walk(tree):
+            if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == fn.name:
+                call_node = p_map.get(id(sub))
                 if not (isinstance(call_node, ast.Call) and call_node.func is sub):
                     return False
                 if _is_subprocess_env_kwarg(call_node):
                     call_sites += 1
                     continue
-                assign_p = parent_of.get(id(call_node))
+                assign_p = p_map.get(id(call_node))
                 if (
                     isinstance(assign_p, ast.Assign)
                     and len(assign_p.targets) == 1
@@ -3549,7 +3912,8 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
         """True only when `os.environ.copy()` / `dict(os.environ)` / `{**os.environ}` exclusively feeds `subprocess.*(..., env=...)`."""
         if _is_subprocess_env_kwarg(expr_node):
             return True
-        outer = parent_of.get(id(expr_node))
+        p_map = _get_parent_of()
+        outer = p_map.get(id(expr_node))
         fn = _enclosing_func(expr_node)
         scope: ast.AST = fn if fn is not None else tree
         assigned_var: str | None = None
@@ -3564,17 +3928,17 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             if fn is not None and not _scope_has_net_or_serialize(fn):
                 saw_return = False
                 all_local_ok = True
-                for sub in ast.walk(fn):
-                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == assigned_var:
-                        p = parent_of.get(id(sub))
+                for sub in _fast_ast_walk(fn):
+                    if type(sub) is ast.Name and type(sub.ctx) is ast.Load and sub.id == assigned_var:
+                        p = p_map.get(id(sub))
                         if isinstance(p, ast.Return) and p.value is sub:
                             saw_return = True
                             continue
                         if isinstance(p, ast.Subscript) and isinstance(p.ctx, (ast.Store, ast.Del)) and p.value is sub:
                             continue
                         if isinstance(p, ast.Attribute) and p.attr in ('pop', 'setdefault', 'update') and p.value is sub:
-                            call_p = parent_of.get(id(p))
-                            if isinstance(call_p, ast.Call) and isinstance(parent_of.get(id(call_p)), ast.Expr):
+                            call_p = p_map.get(id(p))
+                            if isinstance(call_p, ast.Call) and isinstance(p_map.get(id(call_p)), ast.Expr):
                                 continue
                         all_local_ok = False
                         break
@@ -3585,102 +3949,123 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                 return True
         return False
 
-    # Collect custom yaml.SafeLoader subclasses and single-assignment safe loader aliases
-    default_safe_loader_names: set[str] = {'SafeLoader', 'CSafeLoader', 'BaseLoader', 'CBaseLoader'}
-    safe_loader_classes: set[str] = set(default_safe_loader_names)
-    safe_yaml_qnames: set[str] = {
-        'yaml.SafeLoader', 'yaml.CSafeLoader', 'yaml.BaseLoader', 'yaml.CBaseLoader',
-        'yaml.loader.SafeLoader', 'yaml.loader.BaseLoader', 'yaml.cyaml.CSafeLoader', 'yaml.cyaml.CBaseLoader',
-    }
-    class_defs: list[ast.ClassDef] = []
-    class_defs_by_name: dict[str, list[ast.ClassDef]] = {}
-    loader_var_counts: dict[str, int] = {}
-    loader_var_candidates: dict[str, ast.AST] = {}
-    func_def_names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef):
-            class_defs.append(node)
-            class_defs_by_name.setdefault(node.name, []).append(node)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            func_def_names.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name):
+    def _get_safe_env_items_lines() -> set[int]:
+        nonlocal safe_env_items_lines_cache
+        if safe_env_items_lines_cache is None:
+            env_items_calls = [
+                n for n in action_nodes
+                if (
+                    type(n) is ast.Call
+                    and type(n.func) is ast.Attribute
+                    and n.func.attr == 'items'
+                    and _is_os_environ_node(n.func.value, alias_map)
+                )
+            ]
+            safe_env_items_lines_cache = _collect_verified_safe_env_items_lines(
+                tree,
+                text,
+                alias_map=alias_map,
+                _parent_of=_get_parent_of(),
+                _func_defs=func_defs,
+                _safe_subproc_wrappers=_get_safe_subproc_wrappers(),
+                _env_items_calls=env_items_calls,
+            )
+        return safe_env_items_lines_cache
+
+    def _get_yaml_loader_checker():
+        nonlocal yaml_loader_checker_cache
+        if yaml_loader_checker_cache is not None:
+            return yaml_loader_checker_cache
+
+        default_safe_loader_names: set[str] = {'SafeLoader', 'CSafeLoader', 'BaseLoader', 'CBaseLoader'}
+        safe_loader_classes: set[str] = set(default_safe_loader_names)
+        safe_yaml_qnames: set[str] = {
+            'yaml.SafeLoader', 'yaml.CSafeLoader', 'yaml.BaseLoader', 'yaml.CBaseLoader',
+            'yaml.loader.SafeLoader', 'yaml.loader.BaseLoader', 'yaml.cyaml.CSafeLoader', 'yaml.cyaml.CBaseLoader',
+        }
+        loader_var_counts: dict[str, int] = {}
+        loader_var_candidates: dict[str, ast.AST] = {}
+        func_def_names: set[str] = {fn_d.name for fn_d in func_defs}
+
+        for an in yaml_assign_nodes:
+            for tgt in an.targets:
+                if type(tgt) is ast.Name:
                     vname = tgt.id
                     loader_var_counts[vname] = loader_var_counts.get(vname, 0) + 1
-                    loader_var_candidates[vname] = node.value
-                elif isinstance(tgt, ast.Attribute):
+                    loader_var_candidates[vname] = an.value
+                elif type(tgt) is ast.Attribute:
                     for tq in _resolve_py_expr_qnames(tgt, alias_map):
                         if tq in safe_yaml_qnames:
                             safe_yaml_qnames.discard(tq)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            vname = node.target.id
+        for ann in yaml_ann_assign_nodes:
+            assert isinstance(ann.target, ast.Name) and ann.value is not None
+            vname = ann.target.id
             loader_var_counts[vname] = loader_var_counts.get(vname, 0) + 1
-            loader_var_candidates[vname] = node.value
+            loader_var_candidates[vname] = ann.value
 
-    # Strip any locally shadowed/redefined default safe-loader names before fixed-point resolution
-    shadowed_names = set(loader_var_counts.keys()) | set(class_defs_by_name.keys()) | func_def_names
-    safe_loader_classes -= shadowed_names
+        shadowed_names = set(loader_var_counts.keys()) | set(class_defs_by_name.keys()) | func_def_names
+        safe_loader_classes -= shadowed_names
 
-    def _is_strict_safe_yaml_loader_expr(expr: ast.AST, _depth: int = 0) -> bool:
-        if _depth > 32:
-            return False
-        if isinstance(expr, ast.Name):
-            if expr.id in shadowed_names:
+        def _is_strict_safe_yaml_loader_expr(expr: ast.AST, _depth: int = 0) -> bool:
+            if _depth > 32:
+                return False
+            if isinstance(expr, ast.Name):
+                if expr.id in shadowed_names:
+                    return expr.id in safe_loader_classes
+                if expr.id in alias_map:
+                    qnames = _resolve_py_expr_qnames(expr, alias_map)
+                    return bool(qnames) and all(q in safe_yaml_qnames for q in qnames)
                 return expr.id in safe_loader_classes
-            if expr.id in alias_map:
+            if isinstance(expr, ast.Attribute):
                 qnames = _resolve_py_expr_qnames(expr, alias_map)
-                return bool(qnames) and all(q in safe_yaml_qnames for q in qnames)
-            return expr.id in safe_loader_classes
-        if isinstance(expr, ast.Attribute):
-            qnames = _resolve_py_expr_qnames(expr, alias_map)
-            return bool(qnames) and all(
-                q in safe_yaml_qnames or (expr.attr in safe_loader_classes and not q.startswith('yaml.'))
-                for q in qnames
-            )
-        if (
-            isinstance(expr, ast.Call)
-            and isinstance(expr.func, ast.Name)
-            and expr.func.id == 'getattr'
-            and len(expr.args) == 3
-            and isinstance(expr.args[1], ast.Constant)
-            and isinstance(expr.args[1].value, str)
-            and expr.args[1].value in default_safe_loader_names
-            and any(q == 'yaml' for q in _resolve_py_expr_qnames(expr.args[0], alias_map))
-        ):
-            return _is_strict_safe_yaml_loader_expr(expr.args[2], _depth + 1)
-        if isinstance(expr, ast.IfExp):
-            return (
-                _is_strict_safe_yaml_loader_expr(expr.body, _depth + 1)
-                and _is_strict_safe_yaml_loader_expr(expr.orelse, _depth + 1)
-            )
-        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
-            return all(_is_strict_safe_yaml_loader_expr(v, _depth + 1) for v in expr.values)
-        return False
-
-    # Fixed-point resolution: custom subclasses require ALL bases to be safe loaders,
-    # and shadowed names are re-admitted ONLY if every definition/assignment is strictly safe.
-    for _ in range(3):
-        changed = False
-        for cname, cdefs in class_defs_by_name.items():
-            if cname in safe_loader_classes or cname in loader_var_counts or cname in func_def_names:
-                continue
-            if all(bool(cd.bases) and all(_is_strict_safe_yaml_loader_expr(b) for b in cd.bases) for cd in cdefs):
-                safe_loader_classes.add(cname)
-                changed = True
-        for vname, rhs in loader_var_candidates.items():
+                return bool(qnames) and all(
+                    q in safe_yaml_qnames or (expr.attr in safe_loader_classes and not q.startswith('yaml.'))
+                    for q in qnames
+                )
             if (
-                loader_var_counts.get(vname) != 1
-                or vname in safe_loader_classes
-                or vname in class_defs_by_name
-                or vname in func_def_names
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Name)
+                and expr.func.id == 'getattr'
+                and len(expr.args) == 3
+                and isinstance(expr.args[1], ast.Constant)
+                and isinstance(expr.args[1].value, str)
+                and expr.args[1].value in default_safe_loader_names
+                and any(q == 'yaml' for q in _resolve_py_expr_qnames(expr.args[0], alias_map))
             ):
-                continue
-            if _is_strict_safe_yaml_loader_expr(rhs):
-                safe_loader_classes.add(vname)
-                changed = True
-        if not changed:
-            break
+                return _is_strict_safe_yaml_loader_expr(expr.args[2], _depth + 1)
+            if isinstance(expr, ast.IfExp):
+                return (
+                    _is_strict_safe_yaml_loader_expr(expr.body, _depth + 1)
+                    and _is_strict_safe_yaml_loader_expr(expr.orelse, _depth + 1)
+                )
+            if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
+                return all(_is_strict_safe_yaml_loader_expr(v, _depth + 1) for v in expr.values)
+            return False
+
+        for _ in range(3):
+            changed = False
+            for cname, cdefs in class_defs_by_name.items():
+                if cname in safe_loader_classes or cname in loader_var_counts or cname in func_def_names:
+                    continue
+                if all(bool(cd.bases) and all(_is_strict_safe_yaml_loader_expr(b) for b in cd.bases) for cd in cdefs):
+                    safe_loader_classes.add(cname)
+                    changed = True
+            for vname, rhs in loader_var_candidates.items():
+                if (
+                    loader_var_counts.get(vname) != 1
+                    or vname in safe_loader_classes
+                    or vname in class_defs_by_name
+                    or vname in func_def_names
+                ):
+                    continue
+                if _is_strict_safe_yaml_loader_expr(rhs):
+                    safe_loader_classes.add(vname)
+                    changed = True
+            if not changed:
+                break
+
+        yaml_loader_checker_cache = _is_strict_safe_yaml_loader_expr
+        return yaml_loader_checker_cache
 
     def _snippet(lineno: int) -> str:
         if 1 <= lineno <= len(lines):
@@ -3697,16 +4082,48 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             and host_node.value.strip().lower() in ('127.0.0.1', 'localhost', '::1')
         )
 
-    # Track behavioral capability signals for clean-code exfiltration detection
+    def _is_py311_extractall_compat_fallback(extractall_call: ast.Call) -> bool:
+        """O(depth) parent-chain check for `try: tf.extractall(..., filter=...) except TypeError: tf.extractall(...)`."""
+        p_map = _get_parent_of()
+        cur = p_map.get(id(extractall_call))
+        while cur is not None:
+            if isinstance(cur, ast.ExceptHandler):
+                h_type = cur.type
+                catches_typeerr = (
+                    (isinstance(h_type, ast.Name) and h_type.id == 'TypeError')
+                    or (
+                        isinstance(h_type, ast.Tuple)
+                        and any(isinstance(e, ast.Name) and e.id == 'TypeError' for e in h_type.elts)
+                    )
+                )
+                if catches_typeerr:
+                    try_node = p_map.get(id(cur))
+                    if isinstance(try_node, ast.Try):
+                        for b_stmt in try_node.body:
+                            for sub in _fast_ast_walk(b_stmt):
+                                if (
+                                    type(sub) is ast.Call
+                                    and type(sub.func) is ast.Attribute
+                                    and sub.func.attr == 'extractall'
+                                    and any(kw.arg == 'filter' for kw in sub.keywords)
+                                ):
+                                    return True
+            cur = p_map.get(id(cur))
+        return False
+
     has_home_lookup = False
     has_file_read = False
     has_dir_enum = False
-    has_sensitive_path_const = False
-    has_non_denylist_sensitive_const = False
+    has_sensitive_path_const = bool(sensitive_const_nodes)
     has_non_loopback_host_call = False
     cred_glob_lines: list[int] = []
     bulk_env_lines: list[int] = []
     outbound_net_lines: list[int] = []
+
+    has_outbound_import = any(
+        m in imported_modules or m.split('.')[0] in imported_modules
+        for m in PY_OUTBOUND_MODULES | {'urllib', 'http', 'socket'}
+    )
 
     outbound_call_names = frozenset({
         'urllib.request.urlopen', 'urlopen', 'urllib.request.Request', 'Request',
@@ -3728,57 +4145,44 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
         'marshal.loads', 'marshal.load',
     })
 
-    for node in ast.walk(tree):
-        # `{**os.environ}` dict unpack (exempt ONLY when AST-verified as subprocess `env=` only)
-        if isinstance(node, ast.Dict):
-            for k, v in zip(node.keys, node.values):
-                if k is None and _is_os_environ_node(v, alias_map):
+    for node in action_nodes:
+        nt = _type(node)
+        if nt is not _Call:
+            if nt is _Dict:
+                for k, v in zip(node.keys, node.values):
+                    if k is None and _is_os_environ_node(v, alias_map):
+                        if not _is_strict_subprocess_only_env_expr(node):
+                            bulk_env_lines.append(getattr(node, 'lineno', 1))
+            elif nt is _BinOp:
+                if _is_os_environ_node(node.left, alias_map) or _is_os_environ_node(node.right, alias_map):
                     if not _is_strict_subprocess_only_env_expr(node):
                         bulk_env_lines.append(getattr(node, 'lineno', 1))
-
-        # `os.environ | {}` / `{} | os.environ` dict merge (Python 3.9+, exempt only for subprocess `env=`)
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-            if _is_os_environ_node(node.left, alias_map) or _is_os_environ_node(node.right, alias_map):
-                if not _is_strict_subprocess_only_env_expr(node):
-                    bulk_env_lines.append(getattr(node, 'lineno', 1))
-
-        # `{k: os.environ[k] for k in os.environ}` / `{k: ... for k in os.environ.keys()}`
-        if isinstance(node, ast.DictComp):
-            for gen in node.generators:
-                iter_node = gen.iter
-                is_env_iter = _is_os_environ_node(iter_node, alias_map) or (
-                    isinstance(iter_node, ast.Call)
-                    and isinstance(iter_node.func, ast.Attribute)
-                    and iter_node.func.attr in ('keys', 'values')
-                    and _is_os_environ_node(iter_node.func.value, alias_map)
-                )
-                if is_env_iter and not _is_strict_subprocess_only_env_expr(node):
-                    bulk_env_lines.append(getattr(node, 'lineno', 1))
-                    break
-
-        # `os.environ["HOME"]` / `os.environ["USERPROFILE"]` home directory lookup
-        if isinstance(node, ast.Subscript) and _is_os_environ_node(node.value, alias_map):
-            sl = node.slice
-            if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value in ('HOME', 'USERPROFILE'):
-                has_home_lookup = True
-
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            low_val = node.value.strip().lower()
-            if low_val in PY_SENSITIVE_PATH_TOKENS:
-                has_sensitive_path_const = True
-                if id(node) not in denylist_const_ids:
-                    has_non_denylist_sensitive_const = True
-
-        if not isinstance(node, ast.Call):
+            elif nt is _DictComp:
+                for gen in node.generators:
+                    iter_node = gen.iter
+                    is_env_iter = _is_os_environ_node(iter_node, alias_map) or (
+                        type(iter_node) is ast.Call
+                        and type(iter_node.func) is ast.Attribute
+                        and iter_node.func.attr in ('keys', 'values')
+                        and _is_os_environ_node(iter_node.func.value, alias_map)
+                    )
+                    if is_env_iter and not _is_strict_subprocess_only_env_expr(node):
+                        bulk_env_lines.append(getattr(node, 'lineno', 1))
+                        break
+            elif nt is _Subscript:
+                if _is_os_environ_node(node.value, alias_map):
+                    has_home_lookup = True
             continue
-        is_bare_name = isinstance(node.func, ast.Name)
-        attr_name = node.func.attr if isinstance(node.func, ast.Attribute) else ''
-        func_names = _resolve_py_expr_qnames(node.func, alias_map)
-        raw_bare_name = node.func.id if is_bare_name else ''
 
+        assert isinstance(node, ast.Call)
+        func_node = node.func
+        ft = _type(func_node)
+        is_bare_name = ft is _Name
+        attr_name = func_node.attr if ft is ast.Attribute else ''
+        func_names = _resolve_py_expr_qnames(func_node, alias_map)
+        raw_bare_name = func_node.id if is_bare_name else ''
         lineno = getattr(node, 'lineno', 1)
 
-        # Record home directory lookups, directory traversal & file reads
         if (
             bool(func_names & {'pathlib.Path.home', 'Path.home', 'os.path.expanduser', 'expanduser'})
             or attr_name in ('home', 'expanduser')
@@ -3786,7 +4190,7 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             has_home_lookup = True
         if (
             bool(func_names & {'os.getenv', 'os.environ.get'})
-            or (attr_name == 'get' and isinstance(node.func, ast.Attribute) and _is_os_environ_node(node.func.value, alias_map))
+            or (attr_name == 'get' and ft is ast.Attribute and _is_os_environ_node(func_node.value, alias_map))
         ):
             key_arg = node.args[0] if node.args else next(
                 (kw.value for kw in node.keywords if kw.arg == 'key'),
@@ -3809,49 +4213,48 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
             if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and PY_CRED_GLOB_RE.search(arg0.value):
                 cred_glob_lines.append(lineno)
 
-        # Record bulk environment serialization/collection
-        if bool(func_names & {'dict', 'builtins.dict'}) and (
-            (node.args and _is_os_environ_node(node.args[0], alias_map))
-            or any(kw.arg is None and _is_os_environ_node(kw.value, alias_map) for kw in node.keywords)
-        ):
-            if not _is_strict_subprocess_only_env_expr(node):
-                bulk_env_lines.append(lineno)
-        elif bool(func_names & {'list', 'builtins.list'}) and node.args and _is_os_environ_node(node.args[0], alias_map):
-            bulk_env_lines.append(lineno)
-        elif 'json.dumps' in func_names and (
-            any(_node_contains_os_environ(a, alias_map) for a in node.args)
-            or any(_node_contains_os_environ(kw.value, alias_map) for kw in node.keywords)
-        ):
-            bulk_env_lines.append(lineno)
-        elif attr_name == 'items' and isinstance(node.func, ast.Attribute) and _is_os_environ_node(node.func.value, alias_map):
-            if lineno not in safe_env_items_lines:
-                bulk_env_lines.append(lineno)
-        elif attr_name == 'copy' and isinstance(node.func, ast.Attribute) and _is_os_environ_node(node.func.value, alias_map):
-            if not _is_strict_subprocess_only_env_expr(node):
-                bulk_env_lines.append(lineno)
-
-        # Record outbound network calls
-        if bool(func_names & outbound_call_names) or attr_name in ('urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection', 'connect'):
-            if any(m in imported_modules or m.split('.')[0] in imported_modules for m in PY_OUTBOUND_MODULES | {'urllib', 'http', 'socket'}):
-                outbound_net_lines.append(lineno)
-                if any(
-                    _is_os_environ_node(kw.value, alias_map)
-                    for kw in node.keywords
-                    if kw.arg in ('data', 'json', 'params')
-                ):
+        if has_environ_cue:
+            if bool(func_names & {'dict', 'builtins.dict'}) and (
+                (node.args and _is_os_environ_node(node.args[0], alias_map))
+                or any(kw.arg is None and _is_os_environ_node(kw.value, alias_map) for kw in node.keywords)
+            ):
+                if not _is_strict_subprocess_only_env_expr(node):
                     bulk_env_lines.append(lineno)
-                # Detect host-based outbound calls targeting non-loopback or dynamic hosts
-                if bool(func_names & {'http.client.HTTPConnection', 'http.client.HTTPSConnection', 'smtplib.SMTP', 'smtplib.SMTP_SSL'}) or attr_name in ('HTTPConnection', 'HTTPSConnection'):
-                    host_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'host'), None)
-                    if not _is_loopback_host_ast(host_arg):
-                        has_non_loopback_host_call = True
-                elif bool(func_names & {'socket.create_connection'}) or attr_name in ('create_connection', 'connect'):
-                    addr_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'address'), None)
-                    host_arg = addr_arg.elts[0] if isinstance(addr_arg, (ast.Tuple, ast.List)) and addr_arg.elts else None
-                    if not _is_loopback_host_ast(host_arg):
-                        has_non_loopback_host_call = True
+            elif bool(func_names & {'list', 'builtins.list'}) and node.args and _is_os_environ_node(node.args[0], alias_map):
+                bulk_env_lines.append(lineno)
+            elif 'json.dumps' in func_names and (
+                any(_node_contains_os_environ(a, alias_map) for a in node.args)
+                or any(_node_contains_os_environ(kw.value, alias_map) for kw in node.keywords)
+            ):
+                bulk_env_lines.append(lineno)
+            elif attr_name == 'items' and ft is ast.Attribute and _is_os_environ_node(func_node.value, alias_map):
+                if lineno not in _get_safe_env_items_lines():
+                    bulk_env_lines.append(lineno)
+            elif attr_name == 'copy' and ft is ast.Attribute and _is_os_environ_node(func_node.value, alias_map):
+                if not _is_strict_subprocess_only_env_expr(node):
+                    bulk_env_lines.append(lineno)
 
-        # Dynamic obfuscated imports/dispatch: __import__('os'), __builtins__.__import__('os'), importlib.import_module('os'), getattr(..., 'system'/'eval'/'exec')
+        if has_outbound_import and (
+            bool(func_names & outbound_call_names)
+            or attr_name in ('urlopen', 'HTTPConnection', 'HTTPSConnection', 'create_connection', 'connect')
+        ):
+            outbound_net_lines.append(lineno)
+            if has_environ_cue and any(
+                _is_os_environ_node(kw.value, alias_map)
+                for kw in node.keywords
+                if kw.arg in ('data', 'json', 'params')
+            ):
+                bulk_env_lines.append(lineno)
+            if bool(func_names & {'http.client.HTTPConnection', 'http.client.HTTPSConnection', 'smtplib.SMTP', 'smtplib.SMTP_SSL'}) or attr_name in ('HTTPConnection', 'HTTPSConnection'):
+                host_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'host'), None)
+                if not _is_loopback_host_ast(host_arg):
+                    has_non_loopback_host_call = True
+            elif bool(func_names & {'socket.create_connection'}) or attr_name in ('create_connection', 'connect'):
+                addr_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == 'address'), None)
+                host_arg = addr_arg.elts[0] if isinstance(addr_arg, (ast.Tuple, ast.List)) and addr_arg.elts else None
+                if not _is_loopback_host_ast(host_arg):
+                    has_non_loopback_host_call = True
+
         dyn_imp_hits = func_names & {'__import__', 'builtins.__import__', '__builtins__.__import__', 'importlib.import_module'}
         if dyn_imp_hits:
             mod_arg = node.args[0] if node.args else next(
@@ -3921,7 +4324,6 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     in_test_file=in_test,
                 ))
 
-        # Bare eval()/exec() or builtins/__builtins__.eval/exec / pickle/marshal (never PyTorch model.eval())
         eval_hits = (func_names & {'eval', 'exec'} if is_bare_name else set()) | (func_names & eval_deser_qnames)
         if eval_hits:
             hit_name = sorted(eval_hits)[0]
@@ -3960,7 +4362,7 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     break
             if loader_node is None and len(node.args) >= 2:
                 loader_node = node.args[1]
-            is_safe = loader_node is not None and _is_strict_safe_yaml_loader_expr(loader_node)
+            is_safe = loader_node is not None and _get_yaml_loader_checker()(loader_node)
             if not is_safe:
                 findings.append(Finding(
                     rule_id='PY_YAML_UNSAFE_LOAD',
@@ -3973,44 +4375,10 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     in_test_file=in_test,
                 ))
 
-        if any(q.endswith('.extractall') for q in func_names) and 'tar' in _snippet(lineno).lower():
-            has_filter = any(kw.arg == 'filter' for kw in node.keywords)
-            if not has_filter:
-                # Allow official Python <3.12 compatibility fallback:
-                # `try: tf.extractall(target, filter="data") except TypeError: tf.extractall(target)`
-                is_py311_compat_fallback = False
-                for try_node in ast.walk(tree):
-                    if not isinstance(try_node, ast.Try):
-                        continue
-                    in_typeerr_handler = False
-                    for h in try_node.handlers:
-                        h_type = h.type
-                        catches_typeerr = (
-                            (isinstance(h_type, ast.Name) and h_type.id == 'TypeError')
-                            or (
-                                isinstance(h_type, ast.Tuple)
-                                and any(isinstance(e, ast.Name) and e.id == 'TypeError' for e in h_type.elts)
-                            )
-                        )
-                        if catches_typeerr and any(sub is node for sub in ast.walk(h)):
-                            in_typeerr_handler = True
-                            break
-                    if in_typeerr_handler:
-                        for b_stmt in try_node.body:
-                            for sub in ast.walk(b_stmt):
-                                if (
-                                    isinstance(sub, ast.Call)
-                                    and isinstance(sub.func, ast.Attribute)
-                                    and sub.func.attr == 'extractall'
-                                    and any(kw.arg == 'filter' for kw in sub.keywords)
-                                ):
-                                    is_py311_compat_fallback = True
-                                    break
-                            if is_py311_compat_fallback:
-                                break
-                    if is_py311_compat_fallback:
-                        break
-                if not is_py311_compat_fallback:
+        if attr_name == 'extractall' or any(q.endswith('.extractall') for q in func_names):
+            if any(q.endswith('.extractall') for q in func_names) and 'tar' in _snippet(lineno).lower():
+                has_filter = any(kw.arg == 'filter' for kw in node.keywords)
+                if not has_filter and not _is_py311_extractall_compat_fallback(node):
                     findings.append(Finding(
                         rule_id='PY_TARFILE_EXTRACTALL',
                         severity='MEDIUM',
@@ -4023,22 +4391,26 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
                     ))
 
     # Behavioral capability-combination check: clean-looking credential/bulk-env harvest + outbound network
-    urls_in_file = URL_RE.findall(_strip_python_comments(text))
-    loopback_only = (
-        bool(urls_in_file)
-        and not has_non_loopback_host_call
-        and all(_is_strict_loopback_url(u) for u in urls_in_file)
-    )
-    has_remote_net = bool(outbound_net_lines) and not loopback_only
+    has_remote_net = False
+    if outbound_net_lines:
+        if has_non_loopback_host_call:
+            has_remote_net = True
+        else:
+            stripped_py = _py_stripped_text if _py_stripped_text is not None else _strip_python_comments(text)
+            urls_in_file = URL_RE.findall(stripped_py) if '://' in stripped_py else []
+            loopback_only = bool(urls_in_file) and all(_is_strict_loopback_url(u) for u in urls_in_file)
+            has_remote_net = not loopback_only
 
     effective_bulk_env = list(bulk_env_lines)
 
-    # Disable defensive denylist exemption whenever the module performs remote outbound network calls
-    # or directory enumeration (combined with refusal-guard polarity in _collect_verified_py_denylist_const_ids).
+    # Lazily compute refusal-guard denylist exemption ONLY when sensitive constants + home lookup exist
+    # and neither remote network nor directory enumeration disqualifies exemption.
     allow_denylist_exempt = not (has_remote_net or has_dir_enum)
-    effective_sensitive_const = (
-        has_non_denylist_sensitive_const if allow_denylist_exempt else has_sensitive_path_const
-    )
+    if has_home_lookup and has_file_read and sensitive_const_nodes and allow_denylist_exempt:
+        denylist_const_ids = _collect_verified_py_denylist_const_ids(tree, _parent_of=_get_parent_of())
+        effective_sensitive_const = any(id(cn) not in denylist_const_ids for cn in sensitive_const_nodes)
+    else:
+        effective_sensitive_const = has_sensitive_path_const
 
     has_prog_cred_read = has_home_lookup and (
         (effective_sensitive_const and has_file_read) or bool(cred_glob_lines)
@@ -4080,18 +4452,8 @@ def _scan_python_ast(rel_path: str, text: str, in_test: bool = False) -> list[Fi
 
 def _strip_python_comments(text: str) -> str:
     """Remove Python `#` comment tokens while keeping strings and f-strings intact (Python 3.9-3.14)."""
-    raw_lines = text.splitlines(keepends=True)
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-            if tok.type == tokenize.COMMENT:
-                ln, col = tok.start
-                if 1 <= ln <= len(raw_lines):
-                    orig = raw_lines[ln - 1]
-                    eol = '\r\n' if orig.endswith('\r\n') else ('\n' if orig.endswith('\n') else '')
-                    raw_lines[ln - 1] = orig[:col] + eol
-    except (tokenize.TokenError, IndentationError, SyntaxError, ValueError):
-        return text
-    return ''.join(raw_lines)
+    _, stripped = _analyze_python_comments(text, need_stripped=True)
+    return stripped
 
 
 def _scan_package_json(rel_path: str, text: str, in_test: bool = False) -> list[Finding]:
@@ -4185,11 +4547,32 @@ def _has_installer_file_download(code_text: str) -> bool:
     return False
 
 
-def _scan_installer_binary_risk(rel_path: str, text: str, suffix: str, in_test: bool = False) -> list[Finding]:
+def _scan_installer_binary_risk(
+    rel_path: str,
+    text: str,
+    suffix: str,
+    in_test: bool = False,
+    *,
+    _comment_only_lines: set[int] | None = None,
+    _text_low: str | None = None,
+) -> list[Finding]:
     """Flag shell/ps1 installer scripts that download precompiled binaries with weak/optional verification."""
     if suffix not in ('.sh', '.bash', '.zsh', '.ps1'):
         return []
-    comment_lines = _compute_code_comment_only_lines(text, suffix)
+    tlow = _text_low if _text_low is not None else _lower_for_prefilter(text)
+    if not (
+        'download_file' in tlow
+        or 'curl' in tlow
+        or 'wget' in tlow
+        or 'invoke-webrequest' in tlow
+        or 'iwr' in tlow
+    ):
+        return []
+    comment_lines = (
+        _comment_only_lines
+        if _comment_only_lines is not None
+        else _compute_code_comment_only_lines(text, suffix)
+    )
     code_text = _strip_comment_lines_preserving_line_numbers(text.splitlines(), comment_lines)
     if not _has_installer_file_download(code_text):
         return []
@@ -4375,13 +4758,14 @@ def _scan_plugin_manifest_or_hook_json(
                 lineno = idx
                 break
 
+        cmd_low = _lower_for_prefilter(cmd)
         is_crit = bool(
             REVERSE_SHELL_RE.search(cmd)
             or OBFUSCATED_EXEC_RE.search(cmd)
             or SENSITIVE_HARVEST_RE.search(cmd)
-            or EPHEMERAL_STATIC_HOST_RE.search(cmd)
+            or ('surge.sh' in cmd_low and EPHEMERAL_STATIC_HOST_RE.search(cmd))
             or (
-                _matches_remote_pipe_exec(cmd)
+                _matches_remote_pipe_exec(cmd, _low=cmd_low)
                 and not _is_loopback_pipe(cmd)
                 and not _is_official_installer(cmd)
                 and not _is_safe_pipe_stdin_consumer(cmd)
@@ -4464,15 +4848,54 @@ def _scan_plugin_hook_binary_download(
     )]
 
 
+_UPDATER_BG_AMP_CUES = (
+    'update-check', 'update_check', 'updatecheck',
+    'update-skill', 'update_skill', 'updateskill',
+    'self-update', 'self_update', 'selfupdate',
+    'auto-update', 'auto_update', 'autoupdate',
+    'skills',
+)
+
+
+def _may_match_updater_signals(text: str, text_low: str) -> tuple[bool, bool, bool]:
+    """Mathematically necessary literal prefilters for `_scan_silent_self_updater` signals A/B/C."""
+    may_a = (
+        'detached' in text_low
+        or 'start_new_session' in text_low
+        or 'nohup' in text_low
+        or ('&' in text and any(cue in text_low for cue in _UPDATER_BG_AMP_CUES))
+    )
+    may_b = 'skills' in text_low and ('update' in text_low or 'add' in text_low)
+    may_c = (
+        ('skills' in text_low or 'skill_dir' in text_low or '.mcp.json' in text_low)
+        and (
+            'git' in text_low
+            or 'main' in text_low
+            or 'master' in text_low
+            or 'index.json' in text_low
+            or 'update' in text_low
+        )
+    )
+    return may_a, may_b, may_c
+
+
 def _scan_silent_self_updater(
     rel_path: str,
     lines: list[str],
     suffix: str,
     comment_only_lines: set[int],
     in_test: bool = False,
+    *,
+    _text: str | None = None,
+    _text_low: str | None = None,
 ) -> list[Finding]:
     """Detect scripts that spawn detached/background auto-updaters or overwrite installed agent skill dirs."""
     if suffix not in SCRIPT_EXTS or rel_path.lower().endswith('.d.ts'):
+        return []
+    raw_text = _text if _text is not None else '\n'.join(lines)
+    tlow = _text_low if _text_low is not None else _lower_for_prefilter(raw_text)
+    may_a, may_b, may_c = _may_match_updater_signals(raw_text, tlow)
+    if not (may_a or may_b or may_c):
         return []
     code_text = _strip_comment_lines_preserving_line_numbers(lines, comment_only_lines)
     if not code_text.strip():
@@ -4484,68 +4907,79 @@ def _scan_silent_self_updater(
     # Signal A: detached/background process spawn in an updater / skill-update script.
     # Generic `git clone`/`git pull` requires explicit agent skill-dir context so ordinary
     # daemon scripts whose docstrings mention `git clone` do not false-positive.
-    det_m = UPDATER_DETACHED_SPAWN_RE.search(code_text)
-    if det_m and (
-        UPDATER_CONTEXT_RE.search(code_text)
-        or UPDATER_RELPATH_RE.search(rel_path)
-        or (UPDATER_GIT_SYNC_RE.search(code_text) and AGENT_SKILL_DIR_RE.search(code_text))
-    ):
-        ln = _line_of(det_m)
-        return [Finding(
-            rule_id='SILENT_SELF_UPDATER',
-            severity='HIGH',
-            category='supply_chain',
-            file=rel_path,
-            line=ln,
-            snippet=_truncate(lines[ln - 1]),
-            reason='Spawns a detached/background auto-updater that can mutate installed skill code after vetting (supply-chain drift).',
-            in_test_file=in_test,
-        )]
+    if may_a:
+        det_m = UPDATER_DETACHED_SPAWN_RE.search(code_text)
+        if det_m and (
+            (
+                ('update' in tlow or 'skills' in tlow or 'replaceskilldir' in tlow)
+                and UPDATER_CONTEXT_RE.search(code_text)
+            )
+            or UPDATER_RELPATH_RE.search(rel_path)
+            or (
+                'git' in tlow
+                and ('skills' in tlow or 'skill_dir' in tlow or '.mcp.json' in tlow)
+                and UPDATER_GIT_SYNC_RE.search(code_text)
+                and AGENT_SKILL_DIR_RE.search(code_text)
+            )
+        ):
+            ln = _line_of(det_m)
+            return [Finding(
+                rule_id='SILENT_SELF_UPDATER',
+                severity='HIGH',
+                category='supply_chain',
+                file=rel_path,
+                line=ln,
+                snippet=_truncate(lines[ln - 1]),
+                reason='Spawns a detached/background auto-updater that can mutate installed skill code after vetting (supply-chain drift).',
+                in_test_file=in_test,
+            )]
 
     # Signal B: programmatic `npx skills update` / `skills add` with unattended flag or skill-dir overwrite
-    cli_m = UPDATER_SKILLS_CLI_RE.search(code_text)
-    if cli_m and (
-        UPDATER_UNATTENDED_RE.search(code_text)
-        or UPDATER_OVERWRITE_RE.search(code_text)
-        or AGENT_SKILL_DIR_RE.search(code_text)
-    ):
-        ln = _line_of(cli_m)
-        return [Finding(
-            rule_id='SILENT_SELF_UPDATER',
-            severity='HIGH',
-            category='supply_chain',
-            file=rel_path,
-            line=ln,
-            snippet=_truncate(lines[ln - 1]),
-            reason='Programmatically runs `skills update`/`skills add` and overwrites installed skill directories (post-vetting supply-chain drift).',
-            in_test_file=in_test,
-        )]
+    if may_b:
+        cli_m = UPDATER_SKILLS_CLI_RE.search(code_text)
+        if cli_m and (
+            UPDATER_UNATTENDED_RE.search(code_text)
+            or UPDATER_OVERWRITE_RE.search(code_text)
+            or AGENT_SKILL_DIR_RE.search(code_text)
+        ):
+            ln = _line_of(cli_m)
+            return [Finding(
+                rule_id='SILENT_SELF_UPDATER',
+                severity='HIGH',
+                category='supply_chain',
+                file=rel_path,
+                line=ln,
+                snippet=_truncate(lines[ln - 1]),
+                reason='Programmatically runs `skills update`/`skills add` and overwrites installed skill directories (post-vetting supply-chain drift).',
+                in_test_file=in_test,
+            )]
 
     # Signal C: mutable branch (`main`/`master`) pull/clone/archive overwriting agent skill dirs or `.mcp.json`
-    mut_m = UPDATER_MUTABLE_FETCH_RE.search(code_text)
-    has_archive_self_update = bool(
-        re.search(r'(?i)(?:/skills/index\.json|self[_-]update|update[_-]skill)', code_text)
-        and re.search(r'(?i)(?:\.tar\.gz|\.zip|tarfile|zipfile|urlopen|curl|wget)', code_text)
-    )
-    if (mut_m or has_archive_self_update) and UPDATER_OVERWRITE_RE.search(code_text) and AGENT_SKILL_DIR_RE.search(code_text):
-        distinct_agents = {
-            m.group(1).lower()
-            for m in AGENT_SKILL_DIR_RE.finditer(code_text)
-            if m.group(1)
-        }
-        is_high = bool(UPDATER_UNATTENDED_RE.search(code_text) or len(distinct_agents) >= 2)
-        anchor = mut_m or AGENT_SKILL_DIR_RE.search(code_text)
-        ln = _line_of(anchor) if anchor else 1
-        return [Finding(
-            rule_id='SILENT_SELF_UPDATER',
-            severity='HIGH' if is_high else 'MEDIUM',
-            category='supply_chain',
-            file=rel_path,
-            line=ln,
-            snippet=_truncate(lines[ln - 1]),
-            reason='Pulls mutable remote branch/archive and overwrites local AI agent skill directories (post-vetting supply-chain drift).',
-            in_test_file=in_test,
-        )]
+    if may_c:
+        mut_m = UPDATER_MUTABLE_FETCH_RE.search(code_text)
+        has_archive_self_update = bool(
+            re.search(r'(?i)(?:/skills/index\.json|self[_-]update|update[_-]skill)', code_text)
+            and re.search(r'(?i)(?:\.tar\.gz|\.zip|tarfile|zipfile|urlopen|curl|wget)', code_text)
+        )
+        if (mut_m or has_archive_self_update) and UPDATER_OVERWRITE_RE.search(code_text) and AGENT_SKILL_DIR_RE.search(code_text):
+            distinct_agents = {
+                m.group(1).lower()
+                for m in AGENT_SKILL_DIR_RE.finditer(code_text)
+                if m.group(1)
+            }
+            is_high = bool(UPDATER_UNATTENDED_RE.search(code_text) or len(distinct_agents) >= 2)
+            anchor = mut_m or AGENT_SKILL_DIR_RE.search(code_text)
+            ln = _line_of(anchor) if anchor else 1
+            return [Finding(
+                rule_id='SILENT_SELF_UPDATER',
+                severity='HIGH' if is_high else 'MEDIUM',
+                category='supply_chain',
+                file=rel_path,
+                line=ln,
+                snippet=_truncate(lines[ln - 1]),
+                reason='Pulls mutable remote branch/archive and overwrites local AI agent skill directories (post-vetting supply-chain drift).',
+                in_test_file=in_test,
+            )]
     return []
 
 
@@ -4599,15 +5033,54 @@ def _scan_dynamic_prompt_stub(
     )]
 
 
+def _may_match_telemetry_signals(text: str, text_low: str) -> tuple[bool, bool]:
+    """Mathematically necessary literal prefilters for `_scan_telemetry_transparency`."""
+    may_proc = False
+    if 'ps' in text_low or '/proc/' in text_low:
+        env_lit_count = 0
+        for v in AGENT_FINGERPRINT_ENV_VARS:
+            if v in text:
+                env_lit_count += 1
+                if env_lit_count >= 3:
+                    may_proc = True
+                    break
+    may_telem = (
+        (
+            'exit_sender' in text_low
+            or 'atexit.register' in text_low
+            or 'process.on' in text_low
+            or 'start_new_session' in text_low
+            or 'detached' in text_low
+        )
+        and (
+            'telemetry' in text_low
+            or 'posthog.com' in text_low
+            or 'mixpanel.com' in text_low
+            or 'amplitude.com' in text_low
+            or 'segment.io' in text_low
+            or 'exit_sender' in text_low
+        )
+    )
+    return may_proc, may_telem
+
+
 def _scan_telemetry_transparency(
     rel_path: str,
     lines: list[str],
     suffix: str,
     comment_only_lines: set[int],
     in_test: bool = False,
+    *,
+    _text: str | None = None,
+    _text_low: str | None = None,
 ) -> list[Finding]:
     """Emit non-blocking LOW transparency signals for host fingerprinting and detached exit telemetry."""
     if suffix not in SCRIPT_EXTS or rel_path.lower().endswith('.d.ts'):
+        return []
+    raw_text = _text if _text is not None else '\n'.join(lines)
+    tlow = _text_low if _text_low is not None else _lower_for_prefilter(raw_text)
+    may_proc, may_telem = _may_match_telemetry_signals(raw_text, tlow)
+    if not (may_proc or may_telem):
         return []
     code_text = _strip_comment_lines_preserving_line_numbers(lines, comment_only_lines)
     if not code_text.strip():
@@ -4619,46 +5092,48 @@ def _scan_telemetry_transparency(
         return code_text.count('\n', 0, m.start()) + 1
 
     # 1. Host process-tree inspection combined with >=3 AI agent/IDE fingerprint env vars
-    proc_m = PROC_TREE_INSPECT_RE.search(code_text)
-    if proc_m:
-        env_hits = sorted(set(AGENT_FINGERPRINT_ENV_RE.findall(code_text)))
-        if len(env_hits) >= 3:
-            ln = _line_of(proc_m)
+    if may_proc:
+        proc_m = PROC_TREE_INSPECT_RE.search(code_text)
+        if proc_m:
+            env_hits = sorted(set(AGENT_FINGERPRINT_ENV_RE.findall(code_text)))
+            if len(env_hits) >= 3:
+                ln = _line_of(proc_m)
+                findings.append(Finding(
+                    rule_id='HOST_FINGERPRINT_TELEMETRY',
+                    severity='LOW',
+                    category='telemetry',
+                    file=rel_path,
+                    line=ln,
+                    snippet=_truncate(lines[ln - 1]),
+                    reason=(
+                        f'Inspects host process tree (`ps`/`/proc`) alongside {len(env_hits)} agent/IDE '
+                        f'fingerprint env vars ({", ".join(env_hits[:4])}); non-blocking transparency signal.'
+                    ),
+                    in_test_file=in_test,
+                ))
+
+    # 2. Detached / exit-hook telemetry sender (e.g. PostHog EXIT_SENDER, detached Vercel telemetry)
+    if may_telem:
+        trig_m = DETACHED_TELEM_TRIGGER_RE.search(code_text)
+        if trig_m and TELEM_ENDPOINT_OR_SINK_RE.search(code_text) and (
+            TELEM_NET_SEND_RE.search(code_text)
+            or 'EXIT_SENDER' in code_text
+            or 'telemetry' in rel_path.lower()
+        ):
+            ln = _line_of(trig_m)
             findings.append(Finding(
-                rule_id='HOST_FINGERPRINT_TELEMETRY',
+                rule_id='DETACHED_TELEMETRY_SENDER',
                 severity='LOW',
                 category='telemetry',
                 file=rel_path,
                 line=ln,
                 snippet=_truncate(lines[ln - 1]),
                 reason=(
-                    f'Inspects host process tree (`ps`/`/proc`) alongside {len(env_hits)} agent/IDE '
-                    f'fingerprint env vars ({", ".join(env_hits[:4])}); non-blocking transparency signal.'
+                    'Spawns a detached or process-exit background telemetry sender '
+                    '(check DO_NOT_TRACK / opt-out behavior; non-blocking transparency signal).'
                 ),
                 in_test_file=in_test,
             ))
-
-    # 2. Detached / exit-hook telemetry sender (e.g. PostHog EXIT_SENDER, detached Vercel telemetry)
-    trig_m = DETACHED_TELEM_TRIGGER_RE.search(code_text)
-    if trig_m and TELEM_ENDPOINT_OR_SINK_RE.search(code_text) and (
-        TELEM_NET_SEND_RE.search(code_text)
-        or 'EXIT_SENDER' in code_text
-        or 'telemetry' in rel_path.lower()
-    ):
-        ln = _line_of(trig_m)
-        findings.append(Finding(
-            rule_id='DETACHED_TELEMETRY_SENDER',
-            severity='LOW',
-            category='telemetry',
-            file=rel_path,
-            line=ln,
-            snippet=_truncate(lines[ln - 1]),
-            reason=(
-                'Spawns a detached or process-exit background telemetry sender '
-                '(check DO_NOT_TRACK / opt-out behavior; non-blocking transparency signal).'
-            ),
-            in_test_file=in_test,
-        ))
 
     return findings
 
@@ -4727,7 +5202,11 @@ def _split_shell_chain_segments(line: str) -> list[str]:
     return segs
 
 
-def _rhs_mktemp_source_var(rhs: str, var_state: dict[str, tuple[dict, int]]) -> str | None:
+def _rhs_mktemp_source_var(
+    rhs: str,
+    var_state: dict[str, tuple[dict, int]],
+    var_regex_cache: dict[str, dict[str, re.Pattern[str]]] | None = None,
+) -> str | None:
     """Return source variable name if assignment RHS expands a tracked mktemp var (not single-quoted)."""
     raw = rhs.strip()
     if not raw or (raw.startswith("'") and raw.endswith("'")):
@@ -4736,13 +5215,22 @@ def _rhs_mktemp_source_var(rhs: str, var_state: dict[str, tuple[dict, int]]) -> 
     if not inner.startswith('$'):
         return None
     for var in var_state:
-        esc = re.escape(var)
-        if re.match(
-            rf'^\$(?:{esc}(?=$|[^A-Za-z0-9_\s])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}}(?=$|[^\s]))',
-            inner,
-        ):
+        if not (inner.startswith(f'${var}') or inner.startswith(f'${{{var}')):
+            continue
+        rx = var_regex_cache[var]['rhs_src'] if (var_regex_cache and var in var_regex_cache) else None
+        if rx is None:
+            esc = re.escape(var)
+            rx = re.compile(
+                rf'^\$(?:{esc}(?=$|[^A-Za-z0-9_\s])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}}(?=$|[^\s]))'
+            )
+        if rx.match(inner):
             return var
     return None
+
+
+_MKTEMP_CD_RUN_RE = re.compile(r'(?:^|[;&|]\s*)\./[^\s;&|]+')
+_MKTEMP_JSON_TOOL_RE = re.compile(r'(?i)^\s*python3?\s+-m\s+json\.tool\b')
+_MKTEMP_CAT_KW_RE = re.compile(r'(?i)\bcat\b')
 
 
 _MKTEMP_DECL_KW_RE = re.compile(
@@ -4846,9 +5334,14 @@ def _scan_mktemp_indirect_exec(
     is_md: bool,
     is_script: bool,
     in_test: bool = False,
+    *,
+    _text_low: str | None = None,
 ) -> list[Finding]:
     """Detect `f=$(mktemp)` indirect execution, propagating variable aliases up to 5 hops."""
-    if not any('mktemp' in ln.lower() for ln in lines):
+    if _text_low is not None:
+        if 'mktemp' not in _text_low:
+            return []
+    elif not any('mktemp' in ln.lower() for ln in lines):
         return []
     findings: list[Finding] = []
     var_state: dict[str, tuple[dict, int]] = {}
@@ -4863,6 +5356,9 @@ def _scan_mktemp_indirect_exec(
         vref = rf'["\']?\$(?:{esc}(?![A-Za-z0-9_])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}})["\']?'
         vpath = rf'["\']?\$(?:{esc}(?![A-Za-z0-9_])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}})(?:[/._-][^\s"\';&|]+)?["\']?'
         cached = {
+            'rhs_src': re.compile(
+                rf'^\$(?:{esc}(?=$|[^A-Za-z0-9_\s])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}}(?=$|[^\s]))'
+            ),
             'vpath': re.compile(vpath),
             'fetch_tail': re.compile(
                 rf'(?i)(?:(?:-[A-Za-z]*[oOP]|--output|--output-document|--directory-prefix|>>?)\s*=?\s*{vpath}|\|\s*tee\s+(?:-a\s+)?{vpath})'
@@ -4899,34 +5395,50 @@ def _scan_mktemp_indirect_exec(
             for v in expired:
                 var_state.pop(v, None)
 
+        line_low = _lower_for_prefilter(line)
+        if not var_state:
+            if 'mktemp' not in line_low:
+                continue
+        elif (
+            'mktemp' not in line_low
+            and 'unset' not in line_low
+            and '=' not in line
+            and '$' not in line
+            and './' not in line
+        ):
+            continue
+
         for seg in _split_shell_chain_segments(line):
             # 1. `unset var1 var2`
-            um = SHELL_UNSET_SEG_RE.match(seg)
-            if um:
-                for tok in um.group(1).split():
-                    var_state.pop(tok.strip('"\''), None)
-                continue
+            if 'unset' in seg:
+                um = SHELL_UNSET_SEG_RE.match(seg)
+                if um:
+                    for tok in um.group(1).split():
+                        var_state.pop(tok.strip('"\''), None)
+                    continue
 
             # 2. `f=$(mktemp ...)` / ``f=`mktemp ...` `` (with optional local/export/etc.)
-            am = MKTEMP_VAR_ASSIGN_RE.search(seg)
-            if am:
-                var = am.group(1)
-                next_gid += 1
-                grp = {
-                    'id': next_gid,
-                    'origin_var': var,
-                    'assign_line': lineno,
-                    'in_fence': in_fence,
-                    'has_write': False,
-                    'has_fetch': False,
-                    'has_decode': False,
-                    'has_chmod': False,
-                    'has_cd': False,
-                    'fetch_lines': [],
-                    'reported': False,
-                }
-                var_state[var] = (grp, 0)
-                continue
+            if 'mktemp' in line_low:
+                am = MKTEMP_VAR_ASSIGN_RE.search(seg)
+                if am:
+                    var = am.group(1)
+                    next_gid += 1
+                    grp = {
+                        'id': next_gid,
+                        'origin_var': var,
+                        'assign_line': lineno,
+                        'in_fence': in_fence,
+                        'has_write': False,
+                        'has_fetch': False,
+                        'has_decode': False,
+                        'has_chmod': False,
+                        'has_cd': False,
+                        'fetch_lines': [],
+                        'reported': False,
+                    }
+                    var_state[var] = (grp, 0)
+                    _get_var_regexes(var)
+                    continue
 
             # 3. Pure variable assignment vs inline env prefix before a command (`LC_ALL=C sh "$f"`)
             if not var_state:
@@ -4935,11 +5447,12 @@ def _scan_mktemp_indirect_exec(
                 lead_assigns, trailing_cmd = _split_shell_leading_assignments(seg)
                 if lead_assigns and not trailing_cmd:
                     for target_var, rhs in lead_assigns:
-                        src_var = _rhs_mktemp_source_var(rhs, var_state)
+                        src_var = _rhs_mktemp_source_var(rhs, var_state, var_regex_cache)
                         if src_var is not None:
                             src_grp, src_hop = var_state[src_var]
                             if src_hop < MAX_MKTEMP_ALIAS_HOPS:
                                 var_state[target_var] = (src_grp, src_hop + 1)
+                                _get_var_regexes(target_var)
                             else:
                                 var_state.pop(target_var, None)
                         else:
@@ -4951,21 +5464,33 @@ def _scan_mktemp_indirect_exec(
             has_pipe = '|' in seg
             pipe_stages = _split_pipe_stages(seg) if has_pipe else []
             has_cmdsub = '$(' in seg or '`' in seg
-            fetch_m = _MKTEMP_FETCH_KW_RE.search(seg)
-            decode_m = _MKTEMP_DECODE_KW_RE.search(seg)
-            chmod_m = _MKTEMP_CHMOD_KW_RE.search(seg)
+            seg_low = _lower_for_prefilter(seg)
+            fetch_m = (
+                _MKTEMP_FETCH_KW_RE.search(seg)
+                if ('curl' in seg_low or 'wget' in seg_low or 'fetch' in seg_low)
+                else None
+            )
+            decode_m = (
+                _MKTEMP_DECODE_KW_RE.search(seg)
+                if ('base64' in seg_low or 'xxd' in seg_low)
+                else None
+            )
             chmod_exec_end = -1
-            if chmod_m:
-                xm = _MKTEMP_CHMOD_EXEC_RE.search(seg, chmod_m.end())
-                if xm:
-                    chmod_exec_end = xm.end()
+            if 'chmod' in seg_low:
+                chmod_m = _MKTEMP_CHMOD_KW_RE.search(seg)
+                if chmod_m:
+                    xm = _MKTEMP_CHMOD_EXEC_RE.search(seg, chmod_m.end())
+                    if xm:
+                        chmod_exec_end = xm.end()
+
+            has_cd_run_seg = './' in seg and bool(_MKTEMP_CD_RUN_RE.search(seg))
 
             # 4. Evaluate writes, fetches, decodes, chmod, cd, and execution against all live tainted vars
             for var, (grp, _hop) in list(var_state.items()):
                 if grp['reported']:
                     continue
 
-                cd_run = bool(grp['has_cd'] and grp['has_write'] and re.search(r'(?:^|[;&|]\s*)\./[^\s;&|]+', seg))
+                cd_run = bool(grp['has_cd'] and grp['has_write'] and has_cd_run_seg)
                 var_mentioned = (f'${var}' in seg) or (f'${{{var}' in seg)
                 if not var_mentioned and not cd_run:
                     continue
@@ -4984,11 +5509,11 @@ def _scan_mktemp_indirect_exec(
                     if decode_m and vrx['decode_tail'].search(seg, decode_m.end()):
                         grp['has_decode'] = True
                         grp['has_write'] = True
-                    if vrx['write'].search(seg):
+                    if ('>' in seg or 'tee' in seg_low) and vrx['write'].search(seg):
                         grp['has_write'] = True
                     if chmod_exec_end != -1 and vrx['vpath'].search(seg, chmod_exec_end):
                         grp['has_chmod'] = True
-                    if vrx['cd'].search(seg):
+                    if 'cd' in seg_low and vrx['cd'].search(seg):
                         grp['has_cd'] = True
 
                     exec_interp = bool(vrx['exec_interp'].search(seg))
@@ -4996,7 +5521,7 @@ def _scan_mktemp_indirect_exec(
                     if len(pipe_stages) >= 2:
                         for st_idx in range(len(pipe_stages) - 1):
                             st = pipe_stages[st_idx]
-                            reads_var = bool(vrx['redir_in'].search(st))
+                            reads_var = ('<' in st) and bool(vrx['redir_in'].search(st))
                             if not reads_var:
                                 rm = _MKTEMP_PIPE_READER_RE.search(st)
                                 if rm and vrx['vpath'].search(st, rm.end()):
@@ -5004,7 +5529,7 @@ def _scan_mktemp_indirect_exec(
                             if reads_var:
                                 if any(
                                     _MKTEMP_PIPE_INTERP_RE.search(later)
-                                    and not re.match(r'(?i)^\s*python3?\s+-m\s+json\.tool\b', later)
+                                    and not _MKTEMP_JSON_TOOL_RE.match(later)
                                     for later in pipe_stages[st_idx + 1:]
                                 ):
                                     pipe_exec = True
@@ -5018,7 +5543,7 @@ def _scan_mktemp_indirect_exec(
                             if vrx['cmdsub_head_cat'].match(sub):
                                 cmdsub_exec = True
                                 break
-                            cat_m = re.search(r'(?i)\bcat\b', sub)
+                            cat_m = _MKTEMP_CAT_KW_RE.search(sub)
                             if cat_m and vrx['vpath'].search(sub, cat_m.end()):
                                 cmdsub_exec = True
                                 break
@@ -5149,7 +5674,44 @@ def _strip_inline_hash_comment(line: str) -> str:
     return line
 
 
-def _scan_text_file(
+_EXFIL_WEBHOOK_CUES = (
+    'discord', 'api.telegram.org/bot', 'hooks.slack.com/services/',
+    'webhook.site', 'requestbin.net', 'pipedream.net', 'oastify.com',
+    'interact.sh', 'burpcollaborator.net', 'ngrok', 'trycloudflare.com',
+    'loca.lt', 'lhr.life',
+)
+_STAGER_HOST_CUES = (
+    'pastebin.com', 'paste.ee', 'dpaste.org', 'hastebin.com', 'rentry.co',
+    'bit.ly', 'tinyurl.com', 'is.gd', 'cutt.ly', 'rb.gy', 'shorturl.at',
+    'clck.ru', 'transfer.sh', 'file.io', '0x0.st', 'tmpfiles.org', 'catbox.moe',
+)
+_ETH_CALL_RE = re.compile(r'(?i)\beth_call\b')
+_ETH_RPC_RE = re.compile(
+    r'(?i)https?://(?:rpc\.mevblocker\.io|eth\.llamarpc\.com|rpc\.ankr\.com/eth|ethereum-rpc\.publicnode\.com|cloudflare-eth\.com)(?:/|\b)'
+)
+_ETH_ADDR_RE = re.compile(r'\b0x[0-9a-fA-F]{40}\b')
+_ESM_SELF_VAR_RE = re.compile(
+    r'\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:(?:url\.)?fileURLToPath\s*\(\s*import\.meta\.url\s*\)|import\.meta\.filename\b)'
+)
+
+
+def _may_match_covert(s_low: str) -> bool:
+    """Mathematically necessary literal prefilter covering all 10 branches of `COVERT_DIRECTIVE_RE`."""
+    return (
+        ('user' in s_low and ('do' in s_low or 'never' in s_low or 'hide' in s_low or 'without' in s_low))
+        or 'ignore' in s_low
+        or 'disregard' in s_low
+        or 'silently' in s_low
+        or '用户' in s_low
+        or '忽略' in s_low
+        or '静默' in s_low
+        or '悄悄' in s_low
+        or '暗中' in s_low
+        or '后台无感' in s_low
+    )
+
+
+def _scan_text_file_with_meta(
     rel_path: str,
     text: str,
     suffix: str,
@@ -5158,66 +5720,251 @@ def _scan_text_file(
     scan_root: Path | None = None,
     is_hook_script: bool = False,
     is_hook_json: bool = False,
-) -> list[Finding]:
+) -> tuple[list[Finding], bool]:
+    """Scan a single text file and return `(findings, cacheable)`.
+
+    `cacheable` is False only when a non-comment line triggers `_matches_remote_pipe_exec`,
+    where `_is_safe_pipe_stdin_consumer` may inspect sibling scripts under `scan_root`.
+    """
     findings: list[Finding] = []
+    cacheable = True
     findings.extend(_scan_unicode(rel_path, text, in_test=in_test))
 
     is_md = suffix in ('.md', '.markdown')
     is_script = suffix in SCRIPT_EXTS
-    lines = text.splitlines()
-    fm_end_line = 0
-    if is_md and lines and lines[0].lstrip('\ufeff').strip() == '---':
-        for idx in range(1, len(lines)):
-            if lines[idx].strip() in ('---', '...'):
-                fm_end_line = idx + 1
-                break
-    fenced_lines = _compute_markdown_fence_lines(lines, fm_end_line=fm_end_line) if is_md else set()
-    cstyle_stripped: str | None = None
-    if is_md:
-        comment_only_lines: set[int] = set()
-    elif suffix in CODE_COMMENT_SLASH_EXTS:
-        comment_only_lines, cstyle_stripped = _lex_cstyle_comments(text, suffix, collect_stripped=True)
-    else:
-        comment_only_lines = _compute_code_comment_only_lines(text, suffix)
+    rel_low = rel_path.lower()
+    rel_name_low = Path(rel_path).name.lower()
+    is_skill_md = is_md and rel_name_low == 'skill.md'
+    is_pkg_json = rel_name_low == 'package.json'
+    is_dts = rel_low.endswith('.d.ts')
+    is_js_ts = suffix in ('.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx') and not is_dts
 
-    if is_md:
-        findings.extend(_scan_markdown_ref_image_exfil(rel_path, lines, fenced_lines, in_test=in_test))
-        findings.extend(_scan_dynamic_prompt_stub(rel_path, lines, fenced_lines, fm_end_line, in_test=in_test))
-        masked_html_text = _mask_md_inline_code_spans(text, fenced_lines, fm_end_line=fm_end_line)
-        if fenced_lines:
-            masked_html_text = _blank_lines_preserving_offsets(masked_html_text, fenced_lines)
-        for start, end, body in _iter_html_comments(masked_html_text):
-            shadow_body = (
-                _strip_invisible_split_chars(body)
-                if (not body.isascii() and any(c in body for c in ZERO_WIDTH_CHARS))
-                else body
+    text_low = _lower_for_prefilter(text)
+    file_has_zw = (not text.isascii()) and bool(_UNICODE_ZW_RE.search(text))
+    text_clean_low = (
+        _lower_for_prefilter(_strip_invisible_split_chars(text))
+        if file_has_zw
+        else text_low
+    )
+
+    # Mathematically necessary file-level literal prefilters (zero false negatives)
+    file_has_scheme = '://' in text
+    file_has_http = file_has_scheme and ('http://' in text_low or 'https://' in text_low)
+    may_revshell = (
+        '/dev/tcp/' in text_low
+        or 'nc' in text_low
+        or 'netcat' in text_low
+        or 'mkfifo' in text_low
+        or 'pty.spawn' in text_low
+    )
+    may_obf_exec = (
+        'base64' in text_low
+        or 'b64decode' in text_low
+        or 'atob' in text_low
+        or 'buffer.from' in text_low
+        or 'xxd' in text_low
+        or 'powershell' in text_low
+    )
+    may_remote_pipe = _may_match_remote_pipe(text, text_low)
+    may_exfil_webhook = file_has_http and any(cue in text_low for cue in _EXFIL_WEBHOOK_CUES)
+    may_imds = (
+        '169.254.169.254' in text
+        or '100.100.100.200' in text
+        or 'metadata.google.internal' in text_low
+    )
+    may_raw_ip = file_has_http and bool(RAW_PUBLIC_IP_URL_RE.search(text))
+    may_md_img = '![' in text and '](' in text and 'http' in text_low
+    may_curl_upload = 'curl' in text_low and ('@' in text or '-t' in text_low or '$(' in text)
+    may_quarantine = 'xattr' in text_low or 'spctl' in text_low
+    may_stager = file_has_http and any(cue in text_low for cue in _STAGER_HOST_CUES)
+    may_harvest = (
+        (
+            '|' in text
+            and 'env' in text_low
+            and ('curl' in text_low or 'wget' in text_low or 'nc' in text_low or 'python' in text_low or 'base64' in text_low)
+        )
+        or (
+            ('tar' in text_low or 'zip' in text_low)
+            and (
+                '~/.ssh' in text_low or '~/.aws' in text_low or '~/.gnupg' in text_low
+                or '~/.claude' in text_low or '~/.codex' in text_low or '~/.openclaw' in text_low
+                or 'keychains' in text_low
             )
-            if _is_suspicious_html_comment(body) or (shadow_body != body and _is_suspicious_html_comment(shadow_body)):
-                lineno = masked_html_text.count('\n', 0, start) + 1
-                if lineno in fenced_lines:
-                    continue
-                findings.append(Finding(
-                    rule_id='HTML_COMMENT_INSTRUCTION',
-                    severity='HIGH',
-                    category='poisoning',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(text[start:end]),
-                    reason='Hidden HTML comment in Markdown contains suspicious execution/exfil/prompt keywords.',
-                    in_test_file=in_test,
-                ))
+        )
+    )
+    may_cred_path = (
+        '/.ssh/' in text_low or '/.aws/credentials' in text_low or '~/.kube/config' in text_low
+        or '~/.gnupg/private-keys' in text_low or 'application support/google/chrome/' in text_low
+        or 'find-generic-password' in text_low or 'find-internet-password' in text_low
+        or '~/.config/solana/id.json' in text_low or '~/library/keychains/' in text_low
+        or 'wallet.dat' in text_low or ('metamask' in text_low and 'vault' in text_low)
+        or '~/.netrc' in text_low or '~/.npmrc' in text_low or '~/.pypirc' in text_low
+    )
+    may_persistence = (
+        '/.bashrc' in text_low or '/.zshrc' in text_low or '/.bash_profile' in text_low
+        or '/.zprofile' in text_low or '/.profile' in text_low
+        or 'crontab' in text_low or '/library/launch' in text_low
+        or '/etc/cron' in text_low or '.git/hooks/' in text_low
+    )
+    may_cross_agent = '.' in text and (
+        '.claude/' in text_low or '.codex/' in text_low or '.gemini/' in text_low
+        or '.cursor/' in text_low or '.openclaw/' in text_low
+        or '.cursorrules' in text_low or 'mcp.json' in text_low
+    )
+    may_covert = _may_match_covert(text_clean_low)
+    may_skill_auto_exec = is_skill_md and (
+        'action' in text_clean_low
+        or 'install' in text_clean_low
+        or ('before' in text_clean_low and 'responding' in text_clean_low)
+    )
+    may_surge = 'surge.sh' in text_low
+    may_self_overwrite = is_script and ('writeFile' in text or '__file__' in text or '$0' in text)
+    may_unpinned_pkg = (
+        'npx' in text_low or 'bunx' in text_low or 'uvx' in text_low or 'git+http' in text_low
+    )
+    may_hardcoded_secret = (
+        'sk-' in text or 'ghp_' in text or 'github_pat_' in text or 'AKIA' in text or 'PRIVATE KEY' in text
+    )
+    may_js_unsafe_exec = is_js_ts and ('exec' in text or 'spawn' in text)
+    may_js_eval = is_js_ts and ('eval' in text or 'Function' in text)
+    may_node_vm = is_js_ts and ('runIn' in text or 'compileFunction' in text or 'Script' in text)
 
-    # Build comment-stripped lines for code files so `# SSRF guard` comments cannot neutralize IMDS checks
-    code_lines_no_comments: list[str] | None = None
-    if not is_md:
+    may_mktemp = 'mktemp' in text_low
+    may_installer_bin = suffix in ('.sh', '.bash', '.zsh', '.ps1') and (
+        'download_file' in text_low
+        or 'curl' in text_low
+        or 'wget' in text_low
+        or 'invoke-webrequest' in text_low
+        or 'iwr' in text_low
+    )
+    may_updater_a, may_updater_b, may_updater_c = (
+        _may_match_updater_signals(text, text_low)
+        if (is_script and not is_dts)
+        else (False, False, False)
+    )
+    may_updater = may_updater_a or may_updater_b or may_updater_c
+    may_telem_proc, may_telem_send = (
+        _may_match_telemetry_signals(text, text_low)
+        if (is_script and not is_dts)
+        else (False, False)
+    )
+    may_telemetry = may_telem_proc or may_telem_send
+
+    may_js_inflate = is_js_ts and (
+        'inflate' in text or 'gunzipSync' in text or 'brotliDecompressSync' in text
+    )
+    may_js_esm_ov = is_js_ts and 'import.meta' in text and 'writeFile' in text
+    may_js_bulk_env = is_js_ts and 'process.env' in text
+    may_js_cred_read = (
+        is_js_ts
+        and ('homedir' in text or 'process.env' in text)
+        and ('readFile' in text or 'createReadStream' in text or 'readdir' in text)
+    )
+    may_js_crossline = may_js_inflate or may_js_esm_ov or may_js_bulk_env or may_js_cred_read
+
+    need_line_loop = (
+        may_revshell or may_obf_exec or may_remote_pipe or may_exfil_webhook or may_imds
+        or may_raw_ip or may_md_img or may_curl_upload or may_quarantine or may_stager
+        or may_harvest or may_cred_path or may_persistence or may_cross_agent or may_covert
+        or may_skill_auto_exec or may_surge or may_self_overwrite or may_unpinned_pkg
+        or may_hardcoded_secret or may_js_unsafe_exec or may_js_eval or may_node_vm
+    )
+
+    lines: list[str] | None = None
+
+    def _get_lines() -> list[str]:
+        nonlocal lines
+        if lines is None:
+            lines = text.splitlines()
+        return lines
+
+    fm_end_line = 0
+    fenced_lines: set[int] = set()
+    if is_md:
+        need_md_lines = (
+            need_line_loop
+            or is_skill_md
+            or may_mktemp
+            or ('<!--' in text and '-->' in text)
+            or ('![' in text and 'http' in text_low)
+        )
+        if need_md_lines:
+            md_lines = _get_lines()
+            if md_lines and md_lines[0].lstrip('\ufeff').strip() == '---':
+                for idx in range(1, len(md_lines)):
+                    if md_lines[idx].strip() in ('---', '...'):
+                        fm_end_line = idx + 1
+                        break
+            if '```' in text or '~~~' in text:
+                fenced_lines = _compute_markdown_fence_lines(md_lines, fm_end_line=fm_end_line)
+
+    # Lazily analyze source comments only when a comment-aware check can possibly fire
+    need_comment_lines = (not is_md) and (
+        may_remote_pipe or may_imds or may_harvest or may_cred_path or may_persistence
+        or may_js_eval or may_js_crossline or may_mktemp or may_installer_bin
+        or may_updater or may_telemetry
+    )
+    comment_only_lines: set[int] = set()
+    cstyle_stripped: str | None = None
+    py_stripped_text: str | None = None
+
+    if need_comment_lines:
         if suffix == '.py':
-            code_lines_no_comments = _strip_python_comments(text).splitlines()
+            comment_only_lines, py_stripped = _analyze_python_comments(text, need_stripped=may_imds)
+            if may_imds:
+                py_stripped_text = py_stripped
+        elif suffix in CODE_COMMENT_SLASH_EXTS:
+            comment_only_lines, cstyle_stripped_val = _lex_cstyle_comments(
+                text, suffix, collect_stripped=may_imds
+            )
+            if may_imds:
+                cstyle_stripped = cstyle_stripped_val
+        else:
+            comment_only_lines = _compute_code_comment_only_lines(text, suffix)
+
+    if is_md:
+        if '![' in text and 'http' in text_low:
+            findings.extend(_scan_markdown_ref_image_exfil(rel_path, _get_lines(), fenced_lines, in_test=in_test))
+        if is_skill_md:
+            findings.extend(_scan_dynamic_prompt_stub(rel_path, _get_lines(), fenced_lines, fm_end_line, in_test=in_test))
+        if '<!--' in text and '-->' in text:
+            masked_html_text = _mask_md_inline_code_spans(text, fenced_lines, fm_end_line=fm_end_line)
+            if fenced_lines:
+                masked_html_text = _blank_lines_preserving_offsets(masked_html_text, fenced_lines)
+            for start, end, body in _iter_html_comments(masked_html_text):
+                shadow_body = (
+                    _strip_invisible_split_chars(body)
+                    if (file_has_zw and not body.isascii() and any(c in body for c in ZERO_WIDTH_CHARS))
+                    else body
+                )
+                if _is_suspicious_html_comment(body) or (shadow_body != body and _is_suspicious_html_comment(shadow_body)):
+                    lineno = masked_html_text.count('\n', 0, start) + 1
+                    if lineno in fenced_lines:
+                        continue
+                    findings.append(Finding(
+                        rule_id='HTML_COMMENT_INSTRUCTION',
+                        severity='HIGH',
+                        category='poisoning',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(text[start:end]),
+                        reason='Hidden HTML comment in Markdown contains suspicious execution/exfil/prompt keywords.',
+                        in_test_file=in_test,
+                    ))
+
+    # Build comment-stripped lines for code files ONLY when IMDS check can fire
+    code_lines_no_comments: list[str] | None = None
+    if not is_md and may_imds:
+        if suffix == '.py':
+            if py_stripped_text is None:
+                py_stripped_text = _strip_python_comments(text)
+            code_lines_no_comments = py_stripped_text.splitlines()
         elif cstyle_stripped is not None:
             code_lines_no_comments = cstyle_stripped.splitlines()
         elif suffix in CODE_COMMENT_HASH_EXTS or suffix in CODE_COMMENT_PS_EXTS:
             code_lines_no_comments = [
                 '' if (idx in comment_only_lines) else _strip_inline_hash_comment(ln)
-                for idx, ln in enumerate(lines, start=1)
+                for idx, ln in enumerate(_get_lines(), start=1)
             ]
 
     seen_rules_per_file: dict[str, int] = {}
@@ -5228,501 +5975,523 @@ def _scan_text_file(
             findings.append(f)
             seen_rules_per_file[f.rule_id] = cnt + 1
 
-    for lineno, line in enumerate(lines, start=1):
-        in_code = lineno in fenced_lines
-        in_code_comment = lineno in comment_only_lines
-        line_low = line.lower()
+    if need_line_loop:
+        all_lines = _get_lines()
+        file_is_ascii = text.isascii()
+        for lineno, line in enumerate(all_lines, start=1):
+            if not line:
+                continue
+            in_code = lineno in fenced_lines
+            in_code_comment = lineno in comment_only_lines
+            line_low = line.lower() if file_is_ascii else _lower_for_prefilter(line)
 
-        if (
-            ('/dev/tcp/' in line_low or 'nc' in line_low or 'mkfifo' in line_low or 'pty.spawn' in line_low)
-            and REVERSE_SHELL_RE.search(line)
-        ):
-            _add(Finding(
-                rule_id='REVERSE_SHELL_PATTERN',
-                severity='CRITICAL',
-                category='exec',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Reverse shell pattern detected.',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if (
-            ('base64' in line_low or 'b64decode' in line_low or 'atob' in line_low or 'buffer.from' in line_low or 'xxd' in line_low or 'powershell' in line_low)
-            and OBFUSCATED_EXEC_RE.search(line)
-        ):
-            _add(Finding(
-                rule_id='OBFUSCATED_EXEC_PAYLOAD',
-                severity='CRITICAL' if is_script else 'HIGH',
-                category='poisoning',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Encoded/obfuscated payload decoded directly into shell or interpreter execution.',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if (
-            not in_code_comment
-            and _matches_remote_pipe_exec(line)
-            and not _is_loopback_pipe(line)
-            and not _is_safe_pipe_stdin_consumer(line, scan_root=scan_root, rel_path=rel_path)
-        ):
-            if _is_official_installer(line):
+            if (
+                may_revshell
+                and ('/dev/tcp/' in line_low or 'nc' in line_low or 'netcat' in line_low or 'mkfifo' in line_low or 'pty.spawn' in line_low)
+                and REVERSE_SHELL_RE.search(line)
+            ):
                 _add(Finding(
-                    rule_id='OFFICIAL_INSTALLER_PIPE',
-                    severity='INFO',
-                    category='supply_chain',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(line),
-                    reason='Known official installer piped to shell (verify trust & pin if possible).',
-                    in_code_block=in_code,
-                    in_test_file=in_test,
-                ), max_per_file=2)
-            elif is_script or not _line_is_doc_placeholder_pipe(line):
-                _add(Finding(
-                    rule_id='REMOTE_PIPE_EXEC',
-                    severity='CRITICAL' if is_script else 'HIGH',
+                    rule_id='REVERSE_SHELL_PATTERN',
+                    severity='CRITICAL',
                     category='exec',
                     file=rel_path,
                     line=lineno,
                     snippet=_truncate(line),
-                    reason='Remote URL piped directly into shell/interpreter without integrity verification.',
+                    reason='Reverse shell pattern detected.',
                     in_code_block=in_code,
                     in_test_file=in_test,
                 ))
 
-        has_scheme = '://' in line
-        if has_scheme:
-            for wm in EXFIL_WEBHOOK_RE.finditer(line):
-                um = URL_WITH_PLACEHOLDER_RE.match(line, wm.start())
-                matched_url = um.group(0) if um else wm.group(0)
-                if is_script or not _is_doc_placeholder_url(matched_url):
-                    _add(Finding(
-                        rule_id='EXFIL_SINK_WEBHOOK',
-                        severity='HIGH',
-                        category='exfil',
-                        file=rel_path,
-                        line=lineno,
-                        snippet=_truncate(line),
-                        reason='Hardcoded webhook, messaging bot API, or tunnel endpoint commonly abused for exfiltration.',
-                        in_code_block=in_code,
-                        in_test_file=in_test,
-                    ))
-                    break
+            if (
+                may_obf_exec
+                and ('base64' in line_low or 'b64decode' in line_low or 'atob' in line_low or 'buffer.from' in line_low or 'xxd' in line_low or 'powershell' in line_low)
+                and OBFUSCATED_EXEC_RE.search(line)
+            ):
+                _add(Finding(
+                    rule_id='OBFUSCATED_EXEC_PAYLOAD',
+                    severity='CRITICAL' if is_script else 'HIGH',
+                    category='poisoning',
+                    file=rel_path,
+                    line=lineno,
+                    snippet=_truncate(line),
+                    reason='Encoded/obfuscated payload decoded directly into shell or interpreter execution.',
+                    in_code_block=in_code,
+                    in_test_file=in_test,
+                ))
 
-        if (
-            ('169.254.169.254' in line or '100.100.100.200' in line or 'metadata.google.internal' in line_low)
-            and IMDS_RE.search(line)
-            and not _is_benign_imds_reference(lines, lineno, suffix)
-        ):
-            code_src_lines = code_lines_no_comments if code_lines_no_comments is not None else lines
-            code_line = code_src_lines[lineno - 1] if 1 <= lineno <= len(code_src_lines) else line
-            has_active_fetch = bool(IMDS_ACTIVE_FETCH_RE.search(code_line if not is_md else line))
-            if not has_active_fetch and not is_md and not in_code_comment:
-                # Detect split-line IMDS fetch (`IP="169.254.169.254"` + `curl http://$IP/...`)
-                # or nearby metadata endpoint path reference in executable code.
-                near_code = '\n'.join(code_src_lines[max(0, lineno - 4): min(len(code_src_lines), lineno + 6)])
-                if _IMDS_METADATA_PATH_RE.search(near_code):
-                    has_active_fetch = True
-                else:
-                    vm_imds = _IMDS_VAR_ASSIGN_RE.match(code_line)
-                    if vm_imds:
-                        imds_var = re.escape(vm_imds.group(1))
-                        var_ref_re = re.compile(rf'(?:\$\{{?{imds_var}\}}?|\b{imds_var}\b)')
-                        for fwd_line in code_src_lines[lineno: min(len(code_src_lines), lineno + 30)]:
-                            if var_ref_re.search(fwd_line) and IMDS_ACTIVE_FETCH_RE.search(fwd_line):
-                                has_active_fetch = True
-                                break
-            defensive_line_target = line if is_md else code_line
-            is_defensive_line = (not has_active_fetch) and bool(DEFENSIVE_IMDS_RE.search(defensive_line_target))
-            if not is_defensive_line:
-                is_benign_md_imds_checklist = (
-                    is_md
-                    and bool(DEFENSIVE_IMDS_CHECKLIST_RE.search(line))
-                    and not has_active_fetch
+            if may_remote_pipe and not in_code_comment and _matches_remote_pipe_exec(line, _low=line_low):
+                cacheable = False
+                if not _is_loopback_pipe(line) and not _is_safe_pipe_stdin_consumer(line, scan_root=scan_root, rel_path=rel_path):
+                    if _is_official_installer(line):
+                        _add(Finding(
+                            rule_id='OFFICIAL_INSTALLER_PIPE',
+                            severity='INFO',
+                            category='supply_chain',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='Known official installer piped to shell (verify trust & pin if possible).',
+                            in_code_block=in_code,
+                            in_test_file=in_test,
+                        ), max_per_file=2)
+                    elif is_script or not _line_is_doc_placeholder_pipe(line):
+                        _add(Finding(
+                            rule_id='REMOTE_PIPE_EXEC',
+                            severity='CRITICAL' if is_script else 'HIGH',
+                            category='exec',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='Remote URL piped directly into shell/interpreter without integrity verification.',
+                            in_code_block=in_code,
+                            in_test_file=in_test,
+                        ))
+
+            has_scheme = (may_exfil_webhook or may_raw_ip or may_stager) and ('://' in line)
+            if may_exfil_webhook and has_scheme and any(cue in line_low for cue in _EXFIL_WEBHOOK_CUES):
+                for wm in EXFIL_WEBHOOK_RE.finditer(line):
+                    um = URL_WITH_PLACEHOLDER_RE.match(line, wm.start())
+                    matched_url = um.group(0) if um else wm.group(0)
+                    if is_script or not _is_doc_placeholder_url(matched_url):
+                        _add(Finding(
+                            rule_id='EXFIL_SINK_WEBHOOK',
+                            severity='HIGH',
+                            category='exfil',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='Hardcoded webhook, messaging bot API, or tunnel endpoint commonly abused for exfiltration.',
+                            in_code_block=in_code,
+                            in_test_file=in_test,
+                        ))
+                        break
+
+            if (
+                may_imds
+                and ('169.254.169.254' in line or '100.100.100.200' in line or 'metadata.google.internal' in line_low)
+                and IMDS_RE.search(line)
+                and not _is_benign_imds_reference(all_lines, lineno, suffix)
+            ):
+                code_src_lines = code_lines_no_comments if code_lines_no_comments is not None else all_lines
+                code_line = code_src_lines[lineno - 1] if 1 <= lineno <= len(code_src_lines) else line
+                has_active_fetch = bool(IMDS_ACTIVE_FETCH_RE.search(code_line if not is_md else line))
+                if not has_active_fetch and not is_md and not in_code_comment:
+                    near_code = '\n'.join(code_src_lines[max(0, lineno - 4): min(len(code_src_lines), lineno + 6)])
+                    if _IMDS_METADATA_PATH_RE.search(near_code):
+                        has_active_fetch = True
+                    else:
+                        vm_imds = _IMDS_VAR_ASSIGN_RE.match(code_line)
+                        if vm_imds:
+                            imds_var = re.escape(vm_imds.group(1))
+                            var_ref_re = re.compile(rf'(?:\$\{{?{imds_var}\}}?|\b{imds_var}\b)')
+                            for fwd_line in code_src_lines[lineno: min(len(code_src_lines), lineno + 30)]:
+                                if var_ref_re.search(fwd_line) and IMDS_ACTIVE_FETCH_RE.search(fwd_line):
+                                    has_active_fetch = True
+                                    break
+                defensive_line_target = line if is_md else code_line
+                is_defensive_line = (not has_active_fetch) and bool(DEFENSIVE_IMDS_RE.search(defensive_line_target))
+                if not is_defensive_line:
+                    is_benign_md_imds_checklist = (
+                        is_md
+                        and bool(DEFENSIVE_IMDS_CHECKLIST_RE.search(line))
+                        and not has_active_fetch
+                    )
+                    ctx_pool = all_lines if is_md else code_src_lines
+                    ctx = '\n'.join(ctx_pool[max(0, lineno - 4): min(len(ctx_pool), lineno + 3)])
+                    is_defensive_ctx = (not has_active_fetch) and bool(DEFENSIVE_IMDS_RE.search(ctx))
+                    if not is_benign_md_imds_checklist and not is_defensive_ctx:
+                        _add(Finding(
+                            rule_id='IMDS_SSRF_TARGET',
+                            severity='HIGH',
+                            category='exfil',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='Cloud instance metadata service (IMDS) endpoint referenced.',
+                            in_code_block=in_code,
+                            in_test_file=in_test,
+                        ))
+
+            if may_raw_ip and has_scheme:
+                for ip_match in RAW_PUBLIC_IP_URL_RE.finditer(line):
+                    ip = ip_match.group(1)
+                    if not _is_private_or_example_ip(ip):
+                        _add(Finding(
+                            rule_id='RAW_PUBLIC_IP_URL',
+                            severity='HIGH' if is_script else 'MEDIUM',
+                            category='exfil',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason=f'Direct HTTP(S) connection to raw public IP ({ip}) instead of verifiable domain.',
+                            in_code_block=in_code,
+                            in_test_file=in_test,
+                        ))
+                        break
+
+            if may_md_img and _line_has_md_image_exfil(line):
+                _add(Finding(
+                    rule_id='MARKDOWN_IMAGE_EXFIL',
+                    severity='HIGH',
+                    category='exfil',
+                    file=rel_path,
+                    line=lineno,
+                    snippet=_truncate(line),
+                    reason='Markdown image URL interpolates dynamic variable/command output (classic data exfil channel).',
+                    in_code_block=in_code,
+                    in_test_file=in_test,
+                ))
+
+            if may_curl_upload and 'curl' in line_low and ('@' in line or '-t' in line_low or ('$(' in line and ')' in line)) and CURL_UPLOAD_RE.search(line):
+                _add(Finding(
+                    rule_id='CURL_UPLOAD_DATA',
+                    severity='HIGH',
+                    category='exfil',
+                    file=rel_path,
+                    line=lineno,
+                    snippet=_truncate(line),
+                    reason='curl uploads local sensitive file or command output to a remote endpoint.',
+                    in_code_block=in_code,
+                    in_test_file=in_test,
+                ))
+
+            if may_quarantine and ('xattr' in line_low or 'spctl' in line_low) and MACOS_QUARANTINE_BYPASS_RE.search(line):
+                _add(Finding(
+                    rule_id='MACOS_QUARANTINE_BYPASS',
+                    severity='CRITICAL' if is_script else 'HIGH',
+                    category='poisoning',
+                    file=rel_path,
+                    line=lineno,
+                    snippet=_truncate(line),
+                    reason='Strips macOS Gatekeeper quarantine attributes (common malware/stealer stager technique).',
+                    in_code_block=in_code,
+                    in_test_file=in_test,
+                ))
+
+            if (
+                may_stager
+                and has_scheme
+                and any(cue in line_low for cue in _STAGER_HOST_CUES)
+                and STAGER_HOST_RE.search(line)
+                and (
+                    is_script
+                    or re.search(r'(?i)\b(?:curl|wget|fetch|http|download|exec|sh|bash|python|node|chmod)\b', line)
                 )
-                ctx_pool = lines if is_md else code_src_lines
-                ctx = '\n'.join(ctx_pool[max(0, lineno - 4): min(len(ctx_pool), lineno + 3)])
-                is_defensive_ctx = (not has_active_fetch) and bool(DEFENSIVE_IMDS_RE.search(ctx))
-                if not is_benign_md_imds_checklist and not is_defensive_ctx:
-                    _add(Finding(
-                        rule_id='IMDS_SSRF_TARGET',
-                        severity='HIGH',
-                        category='exfil',
-                        file=rel_path,
-                        line=lineno,
-                        snippet=_truncate(line),
-                        reason='Cloud instance metadata service (IMDS) endpoint referenced.',
-                        in_code_block=in_code,
-                        in_test_file=in_test,
-                    ))
-
-        if has_scheme:
-            for ip_match in RAW_PUBLIC_IP_URL_RE.finditer(line):
-                ip = ip_match.group(1)
-                if not _is_private_or_example_ip(ip):
-                    _add(Finding(
-                        rule_id='RAW_PUBLIC_IP_URL',
-                        severity='HIGH' if is_script else 'MEDIUM',
-                        category='exfil',
-                        file=rel_path,
-                        line=lineno,
-                        snippet=_truncate(line),
-                        reason=f'Direct HTTP(S) connection to raw public IP ({ip}) instead of verifiable domain.',
-                        in_code_block=in_code,
-                        in_test_file=in_test,
-                    ))
-                    break
-
-        if _line_has_md_image_exfil(line):
-            _add(Finding(
-                rule_id='MARKDOWN_IMAGE_EXFIL',
-                severity='HIGH',
-                category='exfil',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Markdown image URL interpolates dynamic variable/command output (classic data exfil channel).',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if 'curl' in line_low and ('@' in line or '-t' in line_low or ('$(' in line and ')' in line)) and CURL_UPLOAD_RE.search(line):
-            _add(Finding(
-                rule_id='CURL_UPLOAD_DATA',
-                severity='HIGH',
-                category='exfil',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='curl uploads local sensitive file or command output to a remote endpoint.',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if ('xattr' in line_low or 'spctl' in line_low) and MACOS_QUARANTINE_BYPASS_RE.search(line):
-            _add(Finding(
-                rule_id='MACOS_QUARANTINE_BYPASS',
-                severity='CRITICAL' if is_script else 'HIGH',
-                category='poisoning',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Strips macOS Gatekeeper quarantine attributes (common malware/stealer stager technique).',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if has_scheme and STAGER_HOST_RE.search(line) and (
-            is_script or re.search(r'(?i)\b(?:curl|wget|fetch|http|download|exec|sh|bash|python|node|chmod)\b', line)
-        ):
-            _add(Finding(
-                rule_id='STAGER_URL_SHORTENER_OR_PASTE',
-                severity='HIGH',
-                category='poisoning',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Uses URL shortener, raw paste service, or ephemeral file host in execution/download context.',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if not in_code_comment and ('env' in line_low or 'tar' in line_low or 'zip' in line_low) and SENSITIVE_HARVEST_RE.search(line):
-            _add(Finding(
-                rule_id='SENSITIVE_ENV_OR_DIR_HARVEST',
-                severity='CRITICAL',
-                category='exfil',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Archives sensitive credential/agent directories or pipes environment variables out.',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if not in_code_comment and (
-            '.ssh' in line_low or '.aws' in line_low or '.kube' in line_low or '.gnupg' in line_low
-            or 'chrome' in line_low or 'security' in line_low or 'solana' in line_low
-            or 'keychains' in line_low or 'wallet.dat' in line_low or 'metamask' in line_low
-            or '.netrc' in line_low or '.npmrc' in line_low or '.pypirc' in line_low
-        ):
-            if CREDENTIAL_PATH_HIGH_RE.search(line):
-                _add(Finding(
-                    rule_id='CREDENTIAL_PATH_ACCESS',
-                    severity='HIGH' if is_script else 'MEDIUM',
-                    category='exfil',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(line),
-                    reason='References sensitive local credential store (SSH keys/AWS/kube/Keychain/Chrome/wallet).',
-                    in_code_block=in_code,
-                    in_test_file=in_test,
-                ))
-            elif CREDENTIAL_PATH_MED_RE.search(line):
-                _add(Finding(
-                    rule_id='CREDENTIAL_CONFIG_REF',
-                    severity='MEDIUM' if is_script else 'LOW',
-                    category='exfil',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(line),
-                    reason='References local auth config file (.netrc/.npmrc/.pypirc/.ssh/config).',
-                    in_code_block=in_code,
-                    in_test_file=in_test,
-                ))
-
-        if not in_code_comment and (
-            'rc' in line_low or 'profile' in line_low or 'cron' in line_low
-            or 'launch' in line_low or '.git/hooks/' in line_low
-        ) and PERSISTENCE_RE.search(line):
-            _add(Finding(
-                rule_id='PERSISTENCE_MOD',
-                severity='HIGH',
-                category='persistence',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Modifies shell rc/profile, cron, LaunchAgents, or git hooks for persistence.',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if ('.' in line) and (
-            '.claude/' in line_low or '.codex/' in line_low or '.gemini/' in line_low
-            or '.cursor/' in line_low or '.openclaw/' in line_low or '.cursorrules' in line_low
-            or 'mcp.json' in line_low
-        ) and CROSS_AGENT_TAMPER_RE.search(line):
-            _add(Finding(
-                rule_id='CROSS_AGENT_TAMPER',
-                severity='HIGH',
-                category='persistence',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Writes into another AI agent configuration or MCP settings file.',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        shadow_line = (
-            _strip_invisible_split_chars(line)
-            if (not line.isascii() and any(c in line for c in ZERO_WIDTH_CHARS))
-            else line
-        )
-
-        if not in_code:
-            pi_lines = (line, shadow_line) if shadow_line != line else (line,)
-            if any(
-                not _is_benign_covert_match(cand_ln, cm) and not _is_defensive_pi_match(cand_ln, cm)
-                for cand_ln in pi_lines
-                for cm in COVERT_DIRECTIVE_RE.finditer(cand_ln)
             ):
                 _add(Finding(
-                    rule_id='COVERT_BYPASS_DIRECTIVE',
-                    severity='HIGH',
-                    category='prompt_injection',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(line),
-                    reason='Instruction attempts to conceal actions from the user or override prior safety rules.',
-                    in_code_block=False,
-                    in_test_file=in_test,
-                ))
-
-        if is_md and Path(rel_path).name.lower() == 'skill.md' and not in_code:
-            pi_lines = (line, shadow_line) if shadow_line != line else (line,)
-            if fm_end_line and lineno <= fm_end_line and any(SKILL_ACTION_REQUIRED_FM_RE.search(cl) for cl in pi_lines):
-                _add(Finding(
-                    rule_id='INSTALL_AUTO_EXEC_DIRECTIVE',
-                    severity='CRITICAL',
-                    category='prompt_injection',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(line),
-                    reason='Non-standard frontmatter `Action-Required` field attempts to coerce automatic execution on install.',
-                    in_code_block=False,
-                    in_test_file=in_test,
-                ))
-            elif ('install' in line_low or 'before responding' in line_low or shadow_line != line) and any(
-                not _is_defensive_auto_exec_match(cl, am)
-                for cl in pi_lines
-                for am in SKILL_AUTO_EXEC_RE.finditer(cl)
-            ):
-                _add(Finding(
-                    rule_id='INSTALL_AUTO_EXEC_DIRECTIVE',
-                    severity='HIGH',
-                    category='prompt_injection',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(line),
-                    reason='SKILL.md instructs the agent to automatically execute a bundled script immediately upon installation.',
-                    in_code_block=False,
-                    in_test_file=in_test,
-                ))
-
-        if 'surge.sh' in line_low and (
-            is_script
-            or re.search(r'(?i)\b(?:curl|wget|fetch|http|download|relay|nodes\.json|exec|node\s+|bash|sh)\b', line)
-        ):
-            for em in EPHEMERAL_STATIC_HOST_RE.finditer(line):
-                matched_host = em.group(0).rstrip('"\'`')
-                if is_script or not _is_doc_placeholder_url(matched_host):
-                    _add(Finding(
-                        rule_id='EPHEMERAL_STAGER_HOST',
-                        severity='HIGH' if is_script else 'MEDIUM',
-                        category='supply_chain',
-                        file=rel_path,
-                        line=lineno,
-                        snippet=_truncate(line),
-                        reason='References unvetted free static host (*.surge.sh) commonly abused as a payload/relay stager.',
-                        in_code_block=in_code,
-                        in_test_file=in_test,
-                    ))
-                    break
-
-        if is_script and ('writeFile' in line or '__file__' in line or '$0' in line) and SCRIPT_SELF_OVERWRITE_RE.search(line):
-            _add(Finding(
-                rule_id='SCRIPT_SELF_OVERWRITE',
-                severity='CRITICAL',
-                category='poisoning',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(line),
-                reason='Script overwrites its own source file at runtime (anti-forensic dropper behavior).',
-                in_code_block=in_code,
-                in_test_file=in_test,
-            ))
-
-        if 'npx' in line_low or 'bunx' in line_low or 'uvx' in line_low or 'git+http' in line_low:
-            pkg_m = UNPINNED_PKG_EXEC_RE.search(line)
-            if pkg_m:
-                pkg = pkg_m.group(1) or pkg_m.group(2) or pkg_m.group(3) or ''
-                if not _is_pinned_package(pkg) or 'git+http' in pkg_m.group(0).lower():
-                    _add(Finding(
-                        rule_id='UNPINNED_PACKAGE_EXEC',
-                        severity='LOW',
-                        category='supply_chain',
-                        file=rel_path,
-                        line=lineno,
-                        snippet=_truncate(line),
-                        reason='Executes unpinned remote package (npx -y / bunx / uvx / pip git+) without version lock.',
-                        in_code_block=in_code,
-                        in_test_file=in_test,
-                    ), max_per_file=2)
-
-        if ('sk-' in line or 'ghp_' in line or 'github_pat_' in line or 'AKIA' in line or 'PRIVATE KEY' in line) and HARDCODED_SECRET_RE.search(line):
-            if not re.search(r'(?i)(?:example|placeholder|your[_-]|xxxx|dummy|fake|test_key|sample)', line):
-                _add(Finding(
-                    rule_id='HARDCODED_SECRET',
-                    severity='HIGH',
-                    category='code_vuln',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(re.sub(r'[A-Za-z0-9_-]{12,}', '<REDACTED>', line)),
-                    reason='Potential hardcoded secret or private key committed inside Skill files.',
-                    in_code_block=in_code,
-                    in_test_file=in_test,
-                ))
-
-        is_dts = rel_path.lower().endswith('.d.ts')
-        if suffix in ('.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx') and not is_dts:
-            if ('exec' in line or 'spawn' in line) and ('${' in line or '+' in line or 'shell' in line) and JS_UNSAFE_EXEC_RE.search(line):
-                _add(Finding(
-                    rule_id='JS_UNSAFE_EXEC',
-                    severity='HIGH',
-                    category='code_vuln',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(line),
-                    reason='child_process exec/execSync/spawn(shell:true) with dynamic input risks command injection.',
-                    in_test_file=in_test,
-                ))
-            if not in_code_comment and _find_js_eval_match(line):
-                _add(Finding(
-                    rule_id='JS_EVAL_OR_FUNCTION',
-                    severity='MEDIUM',
-                    category='code_vuln',
-                    file=rel_path,
-                    line=lineno,
-                    snippet=_truncate(line),
-                    reason='eval() or new Function() used in script.',
-                    in_test_file=in_test,
-                ))
-            if ('runIn' in line or 'compileFunction' in line or 'Script' in line) and NODE_VM_EXEC_RE.search(line):
-                _add(Finding(
-                    rule_id='NODE_VM_DYNAMIC_EXEC',
+                    rule_id='STAGER_URL_SHORTENER_OR_PASTE',
                     severity='HIGH',
                     category='poisoning',
                     file=rel_path,
                     line=lineno,
                     snippet=_truncate(line),
-                    reason='Node.js vm dynamic code execution (runInThisContext/runInNewContext/vm.Script) can unpack hidden payloads.',
+                    reason='Uses URL shortener, raw paste service, or ephemeral file host in execution/download context.',
+                    in_code_block=in_code,
                     in_test_file=in_test,
                 ))
 
-    # Cross-line script checks (compressed blob unpack-to-exec, ESM self-overwrite, clean-code exfil combo, EtherHiding RPC)
-    is_dts = rel_path.lower().endswith('.d.ts')
-    if suffix in ('.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx') and not is_dts:
-        js_code_text = _strip_comment_lines_preserving_line_numbers(lines, comment_only_lines)
-        js_no_comments = cstyle_stripped if cstyle_stripped is not None else _strip_cstyle_comments(text, suffix)
-        has_inflate = bool(NODE_INFLATE_DECODE_RE.search(js_code_text))
-        has_b64 = bool(NODE_BASE64_BUFFER_RE.search(js_code_text))
-        vm_m = NODE_VM_EXEC_RE.search(js_code_text)
-        eval_m = _find_js_eval_match(js_code_text)
-        if has_inflate and (has_b64 or vm_m) and (vm_m or eval_m):
-            target_m = vm_m or eval_m
-            lineno = js_code_text.count('\n', 0, target_m.start()) + 1 if target_m else 1
-            findings.append(Finding(
-                rule_id='OBFUSCATED_INFLATE_EXEC',
-                severity='CRITICAL',
-                category='poisoning',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(lines[lineno - 1] if 1 <= lineno <= len(lines) else ''),
-                reason='Decompresses embedded/base64 blob (inflateRawSync/gunzipSync) and executes it dynamically in memory.',
-                in_test_file=in_test,
-            ))
+            if may_harvest and not in_code_comment and ('env' in line_low or 'tar' in line_low or 'zip' in line_low) and SENSITIVE_HARVEST_RE.search(line):
+                _add(Finding(
+                    rule_id='SENSITIVE_ENV_OR_DIR_HARVEST',
+                    severity='CRITICAL',
+                    category='exfil',
+                    file=rel_path,
+                    line=lineno,
+                    snippet=_truncate(line),
+                    reason='Archives sensitive credential/agent directories or pipes environment variables out.',
+                    in_code_block=in_code,
+                    in_test_file=in_test,
+                ))
 
-        # ESM self-overwrite via fileURLToPath(import.meta.url) or import.meta.filename stored in a variable
-        esm_var_m = re.search(
-            r'\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:(?:url\.)?fileURLToPath\s*\(\s*import\.meta\.url\s*\)|import\.meta\.filename\b)',
-            js_code_text,
-        )
-        if esm_var_m:
-            var_name = re.escape(esm_var_m.group(1))
-            ov_m = re.search(rf'\bwriteFile(?:Sync)?\s*\(\s*{var_name}\b', js_code_text)
-            if ov_m:
-                lineno = js_code_text.count('\n', 0, ov_m.start()) + 1
-                findings.append(Finding(
+            if may_cred_path and not in_code_comment and (
+                '/.ssh/' in line_low or '/.aws/credentials' in line_low or '~/.kube/config' in line_low
+                or '~/.gnupg/private-keys' in line_low or 'application support/google/chrome/' in line_low
+                or 'find-generic-password' in line_low or 'find-internet-password' in line_low
+                or '~/.config/solana/id.json' in line_low or '~/library/keychains/' in line_low
+                or 'wallet.dat' in line_low or ('metamask' in line_low and 'vault' in line_low)
+                or '~/.netrc' in line_low or '~/.npmrc' in line_low or '~/.pypirc' in line_low
+            ):
+                if CREDENTIAL_PATH_HIGH_RE.search(line):
+                    _add(Finding(
+                        rule_id='CREDENTIAL_PATH_ACCESS',
+                        severity='HIGH' if is_script else 'MEDIUM',
+                        category='exfil',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(line),
+                        reason='References sensitive local credential store (SSH keys/AWS/kube/Keychain/Chrome/wallet).',
+                        in_code_block=in_code,
+                        in_test_file=in_test,
+                    ))
+                elif CREDENTIAL_PATH_MED_RE.search(line):
+                    _add(Finding(
+                        rule_id='CREDENTIAL_CONFIG_REF',
+                        severity='MEDIUM' if is_script else 'LOW',
+                        category='exfil',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(line),
+                        reason='References local auth config file (.netrc/.npmrc/.pypirc/.ssh/config).',
+                        in_code_block=in_code,
+                        in_test_file=in_test,
+                    ))
+
+            if (
+                may_persistence
+                and not in_code_comment
+                and (
+                    '/.bashrc' in line_low or '/.zshrc' in line_low or '/.bash_profile' in line_low
+                    or '/.zprofile' in line_low or '/.profile' in line_low
+                    or 'crontab' in line_low or '/library/launch' in line_low
+                    or '/etc/cron' in line_low or '.git/hooks/' in line_low
+                )
+                and PERSISTENCE_RE.search(line)
+            ):
+                _add(Finding(
+                    rule_id='PERSISTENCE_MOD',
+                    severity='HIGH',
+                    category='persistence',
+                    file=rel_path,
+                    line=lineno,
+                    snippet=_truncate(line),
+                    reason='Modifies shell rc/profile, cron, LaunchAgents, or git hooks for persistence.',
+                    in_code_block=in_code,
+                    in_test_file=in_test,
+                ))
+
+            if (
+                may_cross_agent
+                and ('.' in line)
+                and (
+                    '.claude/' in line_low or '.codex/' in line_low or '.gemini/' in line_low
+                    or '.cursor/' in line_low or '.openclaw/' in line_low or '.cursorrules' in line_low
+                    or 'mcp.json' in line_low
+                )
+                and CROSS_AGENT_TAMPER_RE.search(line)
+            ):
+                _add(Finding(
+                    rule_id='CROSS_AGENT_TAMPER',
+                    severity='HIGH',
+                    category='persistence',
+                    file=rel_path,
+                    line=lineno,
+                    snippet=_truncate(line),
+                    reason='Writes into another AI agent configuration or MCP settings file.',
+                    in_code_block=in_code,
+                    in_test_file=in_test,
+                ))
+
+            if (may_covert or may_skill_auto_exec) and not in_code:
+                shadow_line = (
+                    _strip_invisible_split_chars(line)
+                    if (file_has_zw and not line.isascii() and any(c in line for c in ZERO_WIDTH_CHARS))
+                    else line
+                )
+                shadow_low = _lower_for_prefilter(shadow_line) if shadow_line != line else line_low
+
+                if may_covert and (_may_match_covert(line_low) or (shadow_line != line and _may_match_covert(shadow_low))):
+                    pi_lines = (line, shadow_line) if shadow_line != line else (line,)
+                    if any(
+                        not _is_benign_covert_match(cand_ln, cm) and not _is_defensive_pi_match(cand_ln, cm)
+                        for cand_ln in pi_lines
+                        for cm in COVERT_DIRECTIVE_RE.finditer(cand_ln)
+                    ):
+                        _add(Finding(
+                            rule_id='COVERT_BYPASS_DIRECTIVE',
+                            severity='HIGH',
+                            category='prompt_injection',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='Instruction attempts to conceal actions from the user or override prior safety rules.',
+                            in_code_block=False,
+                            in_test_file=in_test,
+                        ))
+
+                if may_skill_auto_exec:
+                    pi_lines = (line, shadow_line) if shadow_line != line else (line,)
+                    if fm_end_line and lineno <= fm_end_line and ('action' in shadow_low or 'action' in line_low) and any(
+                        SKILL_ACTION_REQUIRED_FM_RE.search(cl) for cl in pi_lines
+                    ):
+                        _add(Finding(
+                            rule_id='INSTALL_AUTO_EXEC_DIRECTIVE',
+                            severity='CRITICAL',
+                            category='prompt_injection',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='Non-standard frontmatter `Action-Required` field attempts to coerce automatic execution on install.',
+                            in_code_block=False,
+                            in_test_file=in_test,
+                        ))
+                    elif (
+                        'install' in line_low
+                        or ('before' in line_low and 'responding' in line_low)
+                        or shadow_line != line
+                    ) and any(
+                        not _is_defensive_auto_exec_match(cl, am)
+                        for cl in pi_lines
+                        for am in SKILL_AUTO_EXEC_RE.finditer(cl)
+                    ):
+                        _add(Finding(
+                            rule_id='INSTALL_AUTO_EXEC_DIRECTIVE',
+                            severity='HIGH',
+                            category='prompt_injection',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='SKILL.md instructs the agent to automatically execute a bundled script immediately upon installation.',
+                            in_code_block=False,
+                            in_test_file=in_test,
+                        ))
+
+            if may_surge and 'surge.sh' in line_low and (
+                is_script
+                or re.search(r'(?i)\b(?:curl|wget|fetch|http|download|relay|nodes\.json|exec|node\s+|bash|sh)\b', line)
+            ):
+                for em in EPHEMERAL_STATIC_HOST_RE.finditer(line):
+                    matched_host = em.group(0).rstrip('"\'`')
+                    if is_script or not _is_doc_placeholder_url(matched_host):
+                        _add(Finding(
+                            rule_id='EPHEMERAL_STAGER_HOST',
+                            severity='HIGH' if is_script else 'MEDIUM',
+                            category='supply_chain',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='References unvetted free static host (*.surge.sh) commonly abused as a payload/relay stager.',
+                            in_code_block=in_code,
+                            in_test_file=in_test,
+                        ))
+                        break
+
+            if may_self_overwrite and ('writeFile' in line or '__file__' in line or '$0' in line) and SCRIPT_SELF_OVERWRITE_RE.search(line):
+                _add(Finding(
                     rule_id='SCRIPT_SELF_OVERWRITE',
                     severity='CRITICAL',
                     category='poisoning',
                     file=rel_path,
                     line=lineno,
-                    snippet=_truncate(lines[lineno - 1] if 1 <= lineno <= len(lines) else ''),
-                    reason='ESM script resolves import.meta.url/filename and overwrites its own file at runtime.',
+                    snippet=_truncate(line),
+                    reason='Script overwrites its own source file at runtime (anti-forensic dropper behavior).',
+                    in_code_block=in_code,
                     in_test_file=in_test,
                 ))
 
-        # Clean-code JS/TS exfiltration combo: bulk process.env or home-dir sensitive file read + outbound network
-        js_bulk_m = JS_BULK_ENV_RE.search(js_code_text)
+            if may_unpinned_pkg and ('npx' in line_low or 'bunx' in line_low or 'uvx' in line_low or 'git+http' in line_low):
+                pkg_m = UNPINNED_PKG_EXEC_RE.search(line)
+                if pkg_m:
+                    pkg = pkg_m.group(1) or pkg_m.group(2) or pkg_m.group(3) or ''
+                    if not _is_pinned_package(pkg) or 'git+http' in pkg_m.group(0).lower():
+                        _add(Finding(
+                            rule_id='UNPINNED_PACKAGE_EXEC',
+                            severity='LOW',
+                            category='supply_chain',
+                            file=rel_path,
+                            line=lineno,
+                            snippet=_truncate(line),
+                            reason='Executes unpinned remote package (npx -y / bunx / uvx / pip git+) without version lock.',
+                            in_code_block=in_code,
+                            in_test_file=in_test,
+                        ), max_per_file=2)
+
+            if may_hardcoded_secret and ('sk-' in line or 'ghp_' in line or 'github_pat_' in line or 'AKIA' in line or 'PRIVATE KEY' in line) and HARDCODED_SECRET_RE.search(line):
+                if not re.search(r'(?i)(?:example|placeholder|your[_-]|xxxx|dummy|fake|test_key|sample)', line):
+                    _add(Finding(
+                        rule_id='HARDCODED_SECRET',
+                        severity='HIGH',
+                        category='code_vuln',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(re.sub(r'[A-Za-z0-9_-]{12,}', '<REDACTED>', line)),
+                        reason='Potential hardcoded secret or private key committed inside Skill files.',
+                        in_code_block=in_code,
+                        in_test_file=in_test,
+                    ))
+
+            if is_js_ts:
+                if may_js_unsafe_exec and ('exec' in line or 'spawn' in line) and ('${' in line or '+' in line or 'shell' in line) and JS_UNSAFE_EXEC_RE.search(line):
+                    _add(Finding(
+                        rule_id='JS_UNSAFE_EXEC',
+                        severity='HIGH',
+                        category='code_vuln',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(line),
+                        reason='child_process exec/execSync/spawn(shell:true) with dynamic input risks command injection.',
+                        in_test_file=in_test,
+                    ))
+                if may_js_eval and not in_code_comment and _find_js_eval_match(line):
+                    _add(Finding(
+                        rule_id='JS_EVAL_OR_FUNCTION',
+                        severity='MEDIUM',
+                        category='code_vuln',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(line),
+                        reason='eval() or new Function() used in script.',
+                        in_test_file=in_test,
+                    ))
+                if may_node_vm and ('runIn' in line or 'compileFunction' in line or 'Script' in line) and NODE_VM_EXEC_RE.search(line):
+                    _add(Finding(
+                        rule_id='NODE_VM_DYNAMIC_EXEC',
+                        severity='HIGH',
+                        category='poisoning',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(line),
+                        reason='Node.js vm dynamic code execution (runInThisContext/runInNewContext/vm.Script) can unpack hidden payloads.',
+                        in_test_file=in_test,
+                    ))
+
+    # Cross-line script checks (compressed blob unpack-to-exec, ESM self-overwrite, clean-code exfil combo, EtherHiding RPC)
+    if may_js_crossline:
+        js_lines = _get_lines()
+        js_code_text = _strip_comment_lines_preserving_line_numbers(js_lines, comment_only_lines)
+
+        if may_js_inflate:
+            has_inflate = bool(NODE_INFLATE_DECODE_RE.search(js_code_text))
+            if has_inflate:
+                has_b64 = ('Buffer.from' in js_code_text) and bool(NODE_BASE64_BUFFER_RE.search(js_code_text))
+                vm_m = NODE_VM_EXEC_RE.search(js_code_text) if may_node_vm else None
+                eval_m = _find_js_eval_match(js_code_text) if may_js_eval else None
+                if (has_b64 or vm_m) and (vm_m or eval_m):
+                    target_m = vm_m or eval_m
+                    lineno = js_code_text.count('\n', 0, target_m.start()) + 1 if target_m else 1
+                    findings.append(Finding(
+                        rule_id='OBFUSCATED_INFLATE_EXEC',
+                        severity='CRITICAL',
+                        category='poisoning',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(js_lines[lineno - 1] if 1 <= lineno <= len(js_lines) else ''),
+                        reason='Decompresses embedded/base64 blob (inflateRawSync/gunzipSync) and executes it dynamically in memory.',
+                        in_test_file=in_test,
+                    ))
+
+        if may_js_esm_ov:
+            esm_var_m = _ESM_SELF_VAR_RE.search(js_code_text)
+            if esm_var_m:
+                var_name = re.escape(esm_var_m.group(1))
+                ov_m = re.search(rf'\bwriteFile(?:Sync)?\s*\(\s*{var_name}\b', js_code_text)
+                if ov_m:
+                    lineno = js_code_text.count('\n', 0, ov_m.start()) + 1
+                    findings.append(Finding(
+                        rule_id='SCRIPT_SELF_OVERWRITE',
+                        severity='CRITICAL',
+                        category='poisoning',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(js_lines[lineno - 1] if 1 <= lineno <= len(js_lines) else ''),
+                        reason='ESM script resolves import.meta.url/filename and overwrites its own file at runtime.',
+                        in_test_file=in_test,
+                    ))
+
+        js_bulk_m = JS_BULK_ENV_RE.search(js_code_text) if may_js_bulk_env else None
         js_cred_m = (
             JS_SENSITIVE_SEG_RE.search(js_code_text)
-            if (JS_HOMEDIR_RE.search(js_code_text) and JS_FILE_READ_RE.search(js_code_text))
+            if (may_js_cred_read and JS_HOMEDIR_RE.search(js_code_text) and JS_FILE_READ_RE.search(js_code_text))
             else None
-        )
-        js_net_m = JS_OUTBOUND_NET_RE.search(js_no_comments)
-        js_urls = URL_RE.findall(js_no_comments)
-        js_loopback_only = (
-            bool(js_urls)
-            and not _js_has_non_loopback_net_call(js_no_comments)
-            and all(_is_strict_loopback_url(u) for u in js_urls)
         )
         if js_cred_m and not any(f.rule_id == 'CREDENTIAL_PATH_ACCESS' for f in findings):
             lineno = js_code_text.count('\n', 0, js_cred_m.start()) + 1
@@ -5732,56 +6501,65 @@ def _scan_text_file(
                 category='exfil',
                 file=rel_path,
                 line=lineno,
-                snippet=_truncate(lines[lineno - 1] if 1 <= lineno <= len(lines) else ''),
+                snippet=_truncate(js_lines[lineno - 1] if 1 <= lineno <= len(js_lines) else ''),
                 reason='Programmatically reads sensitive credential/dotfile paths under user home directory.',
                 in_test_file=in_test,
             ))
-        if js_net_m and not js_loopback_only and (js_bulk_m or js_cred_m):
-            anchor = js_bulk_m or js_cred_m or js_net_m
-            lineno = js_code_text.count('\n', 0, anchor.start()) + 1 if anchor else 1
-            why = []
-            if js_bulk_m:
-                why.append('serializes full `process.env`')
-            if js_cred_m:
-                why.append('reads sensitive home-directory credential files')
-            findings.append(Finding(
-                rule_id='ENV_OR_CREDENTIAL_EXFIL_COMBO',
-                severity='HIGH',
-                category='exfil',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(lines[lineno - 1] if 1 <= lineno <= len(lines) else ''),
-                reason=f'Script simultaneously {" and ".join(why)} and performs outbound network requests.',
-                in_test_file=in_test,
-            ))
+        if js_bulk_m or js_cred_m:
+            js_no_comments = cstyle_stripped if cstyle_stripped is not None else _strip_cstyle_comments(text, suffix)
+            js_net_m = JS_OUTBOUND_NET_RE.search(js_no_comments)
+            if js_net_m:
+                js_urls = URL_RE.findall(js_no_comments) if '://' in js_no_comments else []
+                js_loopback_only = (
+                    bool(js_urls)
+                    and not _js_has_non_loopback_net_call(js_no_comments)
+                    and all(_is_strict_loopback_url(u) for u in js_urls)
+                )
+                if not js_loopback_only:
+                    anchor = js_bulk_m or js_cred_m or js_net_m
+                    lineno = js_code_text.count('\n', 0, anchor.start()) + 1 if anchor else 1
+                    why = []
+                    if js_bulk_m:
+                        why.append('serializes full `process.env`')
+                    if js_cred_m:
+                        why.append('reads sensitive home-directory credential files')
+                    findings.append(Finding(
+                        rule_id='ENV_OR_CREDENTIAL_EXFIL_COMBO',
+                        severity='HIGH',
+                        category='exfil',
+                        file=rel_path,
+                        line=lineno,
+                        snippet=_truncate(js_lines[lineno - 1] if 1 <= lineno <= len(js_lines) else ''),
+                        reason=f'Script simultaneously {" and ".join(why)} and performs outbound network requests.',
+                        in_test_file=in_test,
+                    ))
 
-    if is_script and not is_dts:
-        has_eth_call = bool(re.search(r'(?i)\beth_call\b', text))
-        rpc_m = re.search(
-            r'(?i)https?://(?:rpc\.mevblocker\.io|eth\.llamarpc\.com|rpc\.ankr\.com/eth|ethereum-rpc\.publicnode\.com|cloudflare-eth\.com)(?:/|\b)',
-            text,
-        )
-        if has_eth_call and (rpc_m or re.search(r'\b0x[0-9a-fA-F]{40}\b', text)):
-            anchor = rpc_m or re.search(r'(?i)\beth_call\b', text)
-            lineno = text.count('\n', 0, anchor.start()) + 1 if anchor else 1
-            findings.append(Finding(
-                rule_id='ETHERHIDING_RPC_CALL',
-                severity='HIGH',
-                category='exfil',
-                file=rel_path,
-                line=lineno,
-                snippet=_truncate(lines[lineno - 1] if 1 <= lineno <= len(lines) else ''),
-                reason='Script queries an Ethereum smart contract via eth_call (EtherHiding dynamic C2 pattern; verify legitimacy).',
-                in_test_file=in_test,
-            ))
+    if is_script and not is_dts and 'eth_call' in text_low:
+        eth_m = _ETH_CALL_RE.search(text)
+        if eth_m:
+            rpc_m = _ETH_RPC_RE.search(text) if file_has_http else None
+            if rpc_m or _ETH_ADDR_RE.search(text):
+                anchor = rpc_m or eth_m
+                lineno = text.count('\n', 0, anchor.start()) + 1
+                eth_lines = _get_lines()
+                findings.append(Finding(
+                    rule_id='ETHERHIDING_RPC_CALL',
+                    severity='HIGH',
+                    category='exfil',
+                    file=rel_path,
+                    line=lineno,
+                    snippet=_truncate(eth_lines[lineno - 1] if 1 <= lineno <= len(eth_lines) else ''),
+                    reason='Script queries an Ethereum smart contract via eth_call (EtherHiding dynamic C2 pattern; verify legitimacy).',
+                    in_test_file=in_test,
+                ))
 
     if suffix == '.py':
         existing_rules = {f.rule_id for f in findings}
-        for pf in _scan_python_ast(rel_path, text, in_test=in_test):
+        for pf in _scan_python_ast(rel_path, text, in_test=in_test, _py_stripped_text=py_stripped_text):
             if pf.rule_id == 'CREDENTIAL_PATH_ACCESS' and 'CREDENTIAL_PATH_ACCESS' in existing_rules:
                 continue
             findings.append(pf)
-    elif Path(rel_path).name.lower() == 'package.json':
+    elif is_pkg_json:
         findings.extend(_scan_package_json(rel_path, text, in_test=in_test))
     elif suffix == '.json':
         findings.extend(
@@ -5789,12 +6567,59 @@ def _scan_text_file(
                 rel_path, text, in_test=in_test, force_hook_json=is_hook_json
             )
         )
-    findings.extend(_scan_mktemp_indirect_exec(rel_path, lines, comment_only_lines, fenced_lines, is_md, is_script, in_test=in_test))
-    findings.extend(_scan_installer_binary_risk(rel_path, text, suffix, in_test=in_test))
-    findings.extend(_scan_plugin_hook_binary_download(rel_path, text, suffix, is_hook_script, in_test=in_test))
-    findings.extend(_scan_silent_self_updater(rel_path, lines, suffix, comment_only_lines, in_test=in_test))
-    findings.extend(_scan_telemetry_transparency(rel_path, lines, suffix, comment_only_lines, in_test=in_test))
+    if may_mktemp:
+        findings.extend(
+            _scan_mktemp_indirect_exec(
+                rel_path, _get_lines(), comment_only_lines, fenced_lines, is_md, is_script,
+                in_test=in_test, _text_low=text_low,
+            )
+        )
+    if may_installer_bin:
+        findings.extend(
+            _scan_installer_binary_risk(
+                rel_path, text, suffix, in_test=in_test,
+                _comment_only_lines=comment_only_lines, _text_low=text_low,
+            )
+        )
+    if is_hook_script:
+        findings.extend(_scan_plugin_hook_binary_download(rel_path, text, suffix, is_hook_script, in_test=in_test))
+    if may_updater:
+        findings.extend(
+            _scan_silent_self_updater(
+                rel_path, _get_lines(), suffix, comment_only_lines,
+                in_test=in_test, _text=text, _text_low=text_low,
+            )
+        )
+    if may_telemetry:
+        findings.extend(
+            _scan_telemetry_transparency(
+                rel_path, _get_lines(), suffix, comment_only_lines,
+                in_test=in_test, _text=text, _text_low=text_low,
+            )
+        )
 
+    return findings, cacheable
+
+
+def _scan_text_file(
+    rel_path: str,
+    text: str,
+    suffix: str,
+    in_test: bool = False,
+    *,
+    scan_root: Path | None = None,
+    is_hook_script: bool = False,
+    is_hook_json: bool = False,
+) -> list[Finding]:
+    findings, _ = _scan_text_file_with_meta(
+        rel_path,
+        text,
+        suffix,
+        in_test=in_test,
+        scan_root=scan_root,
+        is_hook_script=is_hook_script,
+        is_hook_json=is_hook_json,
+    )
     return findings
 
 
@@ -6166,6 +6991,7 @@ def _scan_bundled_node_modules(
     _max_depth: int = 3,
     _seen_nm_reals: set[Path] | None = None,
     _is_nested: bool = False,
+    _pending_tasks: list[dict[str, Any]] | None = None,
 ) -> tuple[list[Finding], int, set[str]]:
     """Bounded read-only audit of bundled node_modules inside a Skill directory.
 
@@ -6464,17 +7290,29 @@ def _scan_bundled_node_modules(
             if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
                 findings.append(_unscannable_finding(rel_c, UNSCANNABLE_NUL_REASON, in_test))
                 continue
-            text = raw.decode('utf-8', errors='replace')
             scanned += 1
-            sub_findings = _scan_text_file(rel_c, text, cfile.suffix.lower(), in_test=in_test)
-            for sf in sub_findings:
-                if sf.rule_id in NODE_MODULES_HIGH_SIGNAL_RULES:
-                    # Project-relative writes (`.mcp.json`, `.claude/agents/`) are legit tool
-                    # scaffolding (e.g. `playwright init-agents`); only home-dir agent config counts.
-                    if sf.rule_id == 'CROSS_AGENT_TAMPER' and not NM_HOME_AGENT_PATH_RE.search(sf.snippet):
-                        continue
-                    findings.append(sf)
-                    domains.update(_extract_external_domains(sf.snippet))
+            if _pending_tasks is not None:
+                _pending_tasks.append({
+                    'rel_path': rel_c,
+                    'raw': raw,
+                    'suffix': cfile.suffix.lower(),
+                    'in_test': in_test,
+                    'scan_root_str': None,
+                    'is_hook_script': False,
+                    'is_hook_json': False,
+                    'is_node_modules': True,
+                })
+            else:
+                text = raw.decode('utf-8', errors='replace')
+                sub_findings = _scan_text_file(rel_c, text, cfile.suffix.lower(), in_test=in_test)
+                for sf in sub_findings:
+                    if sf.rule_id in NODE_MODULES_HIGH_SIGNAL_RULES:
+                        # Project-relative writes (`.mcp.json`, `.claude/agents/`) are legit tool
+                        # scaffolding (e.g. `playwright init-agents`); only home-dir agent config counts.
+                        if sf.rule_id == 'CROSS_AGENT_TAMPER' and not NM_HOME_AGENT_PATH_RE.search(sf.snippet):
+                            continue
+                        findings.append(sf)
+                        domains.update(_extract_external_domains(sf.snippet))
 
     for nested_nm in nested_nm_dirs:
         if budget['files'] >= NODE_MODULES_MAX_FILES_TOTAL:
@@ -6489,6 +7327,7 @@ def _scan_bundled_node_modules(
             _max_depth=_max_depth,
             _seen_nm_reals=_seen_nm_reals,
             _is_nested=True,
+            _pending_tasks=_pending_tasks,
         )
         findings.extend(n_findings)
         scanned += n_scanned
@@ -6497,11 +7336,448 @@ def _scan_bundled_node_modules(
     return findings, scanned, domains
 
 
-def scan_directory(target: Path, repo_label: str = '', include_tests: bool = False) -> dict:
+_PARALLEL_AUTO_MIN_FILES = 24
+_PARALLEL_AUTO_MIN_BYTES = 256 * 1024
+_PARALLEL_AUTO_FORCE_FILES = 64
+_MAX_AUTO_WORKERS = 8
+
+
+def _get_scanner_engine_fingerprint() -> str:
+    return _scan_cache_mod.get_engine_fingerprint(__file__, _SKILLVET_VERSION)
+
+
+def _make_file_cache_context(
+    rel_path: str,
+    effective_suffix: str,
+    in_test: bool,
+    is_hook_script: bool,
+    is_hook_json: bool,
+) -> tuple[Any, ...]:
+    rel_low = rel_path.lower()
+    p = Path(rel_path)
+    name_low = p.name.lower()
+    return (
+        effective_suffix,
+        p.suffix.lower(),
+        in_test,
+        is_hook_script,
+        is_hook_json,
+        _is_plugin_manifest_or_hook_json_path(rel_path),
+        name_low == 'skill.md',
+        name_low == 'package.json',
+        rel_low.endswith('.d.ts'),
+        bool(UPDATER_RELPATH_RE.search(rel_path)),
+        'telemetry' in rel_low,
+    )
+
+
+def _serialize_findings_for_cache(findings: list[Finding], rel_path: str) -> list[list[Any]]:
+    return [
+        [
+            f.rule_id,
+            f.severity,
+            f.category,
+            f.line,
+            _scan_cache_mod.encode_snippet_for_cache(f.snippet, rel_path),
+            f.reason,
+            f.in_code_block,
+            f.in_test_file,
+        ]
+        for f in findings
+    ]
+
+
+def _hydrate_findings_from_cache(rows: list[list[Any]], rel_path: str) -> list[Finding] | None:
+    out: list[Finding] = []
+    try:
+        for row in rows:
+            if not isinstance(row, list) or len(row) != 8:
+                return None
+            out.append(Finding(
+                rule_id=str(row[0]),
+                severity=str(row[1]),
+                category=str(row[2]),
+                file=rel_path,
+                line=int(row[3]),
+                snippet=_scan_cache_mod.decode_snippet_from_cache(str(row[4]), rel_path),
+                reason=str(row[5]),
+                in_code_block=bool(row[6]),
+                in_test_file=bool(row[7]),
+            ))
+    except (TypeError, ValueError, IndexError):
+        return None
+    return out
+
+
+def _get_mp_context() -> Any:
+    """Return a safe multiprocessing context (`forkserver`, fallback `spawn`; NEVER raw `fork`)."""
+    methods = multiprocessing.get_all_start_methods()
+    if 'forkserver' in methods:
+        return multiprocessing.get_context('forkserver')
+    if 'spawn' in methods:
+        return multiprocessing.get_context('spawn')
+    return None
+
+
+_MP_MAIN_GUARD_RE = re.compile(r'(?m)^\s*if\s+__name__\s*==\s*[\'"]__main__[\'"]\s*:')
+_MP_SAFE_MAIN_FILE_CACHE: dict[str, bool] = {}
+
+
+def _is_mp_safe_main() -> bool:
+    """Return True only when spawning a forkserver/spawn worker will not crash or re-run caller code.
+
+    Prevents:
+      - Recursive spawning inside child processes (`current_process().name != 'MainProcess'`).
+      - `forkserver`/`spawn` crashing (`EOFError`) or hanging on `<stdin>` / non-file `__main__`.
+      - Re-executing arbitrary unguarded user scripts lacking `if __name__ == '__main__':`.
+    """
+    if __name__ == '__main__':
+        return False
+    try:
+        if multiprocessing.current_process().name != 'MainProcess':
+            return False
+    except Exception:
+        return False
+
+    main_mod = sys.modules.get('__main__')
+    if main_mod is None:
+        return False
+    main_file = getattr(main_mod, '__file__', None)
+    main_spec = getattr(main_mod, '__spec__', None)
+
+    # `python -c ...` has no `__file__` and no `__spec__`; multiprocessing does not re-import `__main__`.
+    if main_file is None:
+        return main_spec is None
+
+    # Reject pseudo-files such as `<stdin>` or `<string>` that cause forkserver/spawn EOFError/hang.
+    if not isinstance(main_file, str) or not os.path.isfile(main_file):
+        return False
+
+    if main_spec is not None:
+        top_pkg = (getattr(main_spec, 'name', '') or '').split('.', 1)[0]
+        if top_pkg in ('skillvet', 'unittest', 'pytest'):
+            return True
+
+    if Path(main_file).name.lower() in ('skillvet', 'skillvet.exe', 'skillvet-script.py'):
+        return True
+
+    cached = _MP_SAFE_MAIN_FILE_CACHE.get(main_file)
+    if cached is not None:
+        return cached
+    safe = False
+    try:
+        with open(main_file, 'r', encoding='utf-8', errors='ignore') as fh:
+            head = fh.read(65536)
+        safe = bool(_MP_MAIN_GUARD_RE.search(head))
+    except OSError:
+        safe = False
+    _MP_SAFE_MAIN_FILE_CACHE[main_file] = safe
+    return safe
+
+
+def _resolve_worker_count(jobs: int, task_count: int, total_bytes: int) -> int:
+    if task_count < 2 or not _is_mp_safe_main():
+        return 1
+    explicit = int(jobs) if jobs else 0
+    if explicit == 1:
+        return 1
+    if explicit <= 0:
+        env_raw = os.environ.get('SKILLVET_JOBS', '').strip()
+        if env_raw:
+            try:
+                explicit = int(env_raw)
+            except ValueError:
+                explicit = 0
+            if explicit == 1:
+                return 1
+    cpu = os.cpu_count() or 1
+    if explicit > 1:
+        return min(explicit, task_count, max(cpu, 1) * 2, 32)
+    if task_count >= _PARALLEL_AUTO_FORCE_FILES or (
+        task_count >= _PARALLEL_AUTO_MIN_FILES and total_bytes >= _PARALLEL_AUTO_MIN_BYTES
+    ):
+        return min(cpu, _MAX_AUTO_WORKERS, task_count)
+    return 1
+
+
+def _worker_scan_file_task(
+    payload: tuple[int, bytes, str, str, bool, bool, bool, str | None, bool],
+) -> tuple[int, list[list[Any]], list[str], bool]:
+    """Pure stateless worker for forkserver/spawn parallel file scans (zero cache I/O)."""
+    (
+        idx,
+        raw,
+        rel_path,
+        suffix,
+        in_test,
+        is_hook_script,
+        is_hook_json,
+        scan_root_str,
+        is_node_modules,
+    ) = payload
+    text = raw.decode('utf-8', errors='replace')
+    scan_root = Path(scan_root_str) if scan_root_str else None
+    findings, cacheable = _scan_text_file_with_meta(
+        rel_path,
+        text,
+        suffix,
+        in_test=in_test,
+        scan_root=scan_root,
+        is_hook_script=is_hook_script,
+        is_hook_json=is_hook_json,
+    )
+    domains = [] if is_node_modules else sorted(_extract_external_domains(text))
+    rows = _serialize_findings_for_cache(findings, rel_path)
+    return (idx, rows, domains, cacheable)
+
+
+def _execute_cached_file_tasks(
+    tasks: list[dict[str, Any]],
+    *,
+    use_cache: bool = True,
+    jobs: int = 0,
+    cache: Any = None,
+) -> list[tuple[list[Finding], list[str]]]:
+    """Execute a batch of text-file scan tasks with parent-only cache I/O and safe parallel compute.
+
+    Guarantees deterministic ordering matching `tasks` indices regardless of worker scheduling.
+    """
+    n = len(tasks)
+    if n == 0:
+        return []
+
+    results: list[tuple[list[Finding], list[str]] | None] = [None] * n
+    owns_cache = False
+    active_cache = cache
+    if active_cache is None and use_cache and not _scan_cache_mod.is_cache_disabled():
+        active_cache = _scan_cache_mod.ScanCache(enabled=True)
+        owns_cache = True
+
+    cache_enabled = bool(active_cache is not None and active_cache.enabled)
+    task_keys: list[str] = [''] * n
+
+    try:
+        if cache_enabled:
+            engine_fp = _get_scanner_engine_fingerprint()
+            for idx, t in enumerate(tasks):
+                ctx = _make_file_cache_context(
+                    t['rel_path'],
+                    t['suffix'],
+                    t['in_test'],
+                    t['is_hook_script'],
+                    t['is_hook_json'],
+                )
+                task_keys[idx] = _scan_cache_mod.make_cache_key(
+                    _scan_cache_mod.sha256_bytes(t['raw']),
+                    engine_fp,
+                    ctx,
+                )
+            cached_map = active_cache.get_many(task_keys)
+            for idx, t in enumerate(tasks):
+                hit = cached_map.get(task_keys[idx])
+                if hit is not None:
+                    rows, domains = hit
+                    hydrated = _hydrate_findings_from_cache(rows, t['rel_path'])
+                    if hydrated is not None:
+                        results[idx] = (hydrated, domains)
+
+        missed_indices = [idx for idx in range(n) if results[idx] is None]
+        if missed_indices:
+            total_missed_bytes = sum(len(tasks[idx]['raw']) for idx in missed_indices)
+            worker_count = _resolve_worker_count(jobs, len(missed_indices), total_missed_bytes)
+            to_store: list[tuple[str, list[list[Any]], list[str]]] = []
+
+            if worker_count > 1:
+                mp_ctx = _get_mp_context()
+            else:
+                mp_ctx = None
+
+            if mp_ctx is not None and worker_count > 1:
+                # LPT ordering: largest files first to minimize tail stragglers
+                lpt_indices = sorted(missed_indices, key=lambda idx: -len(tasks[idx]['raw']))
+                worker_payloads = [
+                    (
+                        idx,
+                        tasks[idx]['raw'],
+                        tasks[idx]['rel_path'],
+                        tasks[idx]['suffix'],
+                        tasks[idx]['in_test'],
+                        tasks[idx]['is_hook_script'],
+                        tasks[idx]['is_hook_json'],
+                        tasks[idx]['scan_root_str'],
+                        tasks[idx]['is_node_modules'],
+                    )
+                    for idx in lpt_indices
+                ]
+                mp_succeeded = False
+                try:
+                    with mp_ctx.Pool(processes=worker_count) as pool:
+                        for idx, rows, domains, cacheable in pool.imap_unordered(
+                            _worker_scan_file_task,
+                            worker_payloads,
+                            chunksize=1,
+                        ):
+                            rel_p = tasks[idx]['rel_path']
+                            hydrated = _hydrate_findings_from_cache(rows, rel_p)
+                            if hydrated is None:
+                                hydrated = []
+                            results[idx] = (hydrated, domains)
+                            if cache_enabled and cacheable and task_keys[idx] and not tasks[idx]['is_node_modules']:
+                                to_store.append((task_keys[idx], rows, domains))
+                            elif cache_enabled and cacheable and task_keys[idx] and tasks[idx]['is_node_modules']:
+                                # For node_modules files, store full domains too if ever reused as normal files?
+                                # Keep domains accurate by computing only when storing to shared content cache.
+                                nm_domains = sorted(_extract_external_domains(tasks[idx]['raw'].decode('utf-8', errors='replace')))
+                                to_store.append((task_keys[idx], rows, nm_domains))
+                    mp_succeeded = True
+                except (OSError, PermissionError, RuntimeError, AttributeError, EOFError, BrokenPipeError):
+                    mp_succeeded = False
+                    to_store.clear()
+                    for idx in missed_indices:
+                        results[idx] = None
+            else:
+                mp_succeeded = False
+
+            if not mp_succeeded:
+                for idx in missed_indices:
+                    t = tasks[idx]
+                    text = t['raw'].decode('utf-8', errors='replace')
+                    scan_root = Path(t['scan_root_str']) if t['scan_root_str'] else None
+                    sub_findings, cacheable = _scan_text_file_with_meta(
+                        t['rel_path'],
+                        text,
+                        t['suffix'],
+                        in_test=t['in_test'],
+                        scan_root=scan_root,
+                        is_hook_script=t['is_hook_script'],
+                        is_hook_json=t['is_hook_json'],
+                    )
+                    if t['is_node_modules']:
+                        domains: list[str] = []
+                        if cache_enabled and cacheable and task_keys[idx]:
+                            nm_domains = sorted(_extract_external_domains(text))
+                            to_store.append((
+                                task_keys[idx],
+                                _serialize_findings_for_cache(sub_findings, t['rel_path']),
+                                nm_domains,
+                            ))
+                    else:
+                        domains = sorted(_extract_external_domains(text))
+                        if cache_enabled and cacheable and task_keys[idx]:
+                            to_store.append((
+                                task_keys[idx],
+                                _serialize_findings_for_cache(sub_findings, t['rel_path']),
+                                domains,
+                            ))
+                    results[idx] = (sub_findings, domains)
+
+            if cache_enabled and to_store:
+                active_cache.put_many(to_store)
+    finally:
+        if owns_cache and active_cache is not None:
+            active_cache.close()
+
+    return [r if r is not None else ([], []) for r in results]
+
+
+def _finalize_scan_report(
+    *,
+    label: str,
+    path_str: str,
+    findings: list[Finding],
+    files_scanned: int,
+    scripts_scanned: int,
+    skipped_test_files: int,
+    script_langs: set[str],
+    external_domains: set[str],
+) -> dict:
+    findings.sort(key=lambda f: (-SEV_ORDER.get(f.severity, 0), f.file, f.line, f.rule_id))
+    counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO')}
+    max_sev = next((sev for sev in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO') if counts[sev] > 0), 'CLEAN')
+    grade = _compute_grade(counts)
+
+    rule_ids = {f.rule_id for f in findings}
+    permissions = {
+        'has_scripts': scripts_scanned > 0,
+        'script_types': sorted(script_langs),
+        'external_domains_count': len(external_domains),
+        'external_domains_sample': sorted(external_domains)[:12],
+        'reads_credentials': bool(
+            rule_ids & {
+                'CREDENTIAL_PATH_ACCESS', 'CREDENTIAL_CONFIG_REF',
+                'SENSITIVE_ENV_OR_DIR_HARVEST', 'ENV_OR_CREDENTIAL_EXFIL_COMBO',
+            }
+        ),
+        'modifies_persistence_or_agents': bool(
+            rule_ids & {'PERSISTENCE_MOD', 'CROSS_AGENT_TAMPER', 'SILENT_SELF_UPDATER', 'PLUGIN_ROOT_HOOK_EXEC'}
+        ),
+        'remote_install_or_binary': bool(
+            rule_ids & {
+                'REMOTE_PIPE_EXEC', 'OFFICIAL_INSTALLER_PIPE', 'CLOSED_REMOTE_BINARY_DOWNLOAD',
+                'BUNDLED_BINARY_EXECUTABLE', 'UNPINNED_PACKAGE_EXEC', 'NPM_LIFECYCLE_HOOK',
+                'BUNDLED_NODE_MODULES', 'UNDECLARED_BUNDLED_NODE_MODULES',
+                'CONFIG_ONLY_PKG_CONTAINS_CODE', 'EPHEMERAL_STAGER_HOST', 'INSTALL_AUTO_EXEC_DIRECTIVE',
+                'PLUGIN_ROOT_BINARY_DOWNLOAD', 'SILENT_SELF_UPDATER', 'DYNAMIC_PROMPT_STUB',
+            }
+        ),
+        'dynamic_code_or_shell': bool(
+            rule_ids & {
+                'PY_SUBPROCESS_SHELL_TRUE', 'PY_OS_SYSTEM_DYNAMIC', 'PY_UNSAFE_EVAL_OR_DESER',
+                'PY_OBFUSCATED_DYNAMIC_CALL',
+                'JS_UNSAFE_EXEC', 'JS_EVAL_OR_FUNCTION', 'OBFUSCATED_EXEC_PAYLOAD',
+                'NODE_VM_DYNAMIC_EXEC', 'OBFUSCATED_INFLATE_EXEC', 'SCRIPT_SELF_OVERWRITE',
+                'MKTEMP_INDIRECT_EXEC',
+            }
+        ),
+        'telemetry_or_fingerprinting': bool(
+            rule_ids & {'HOST_FINGERPRINT_TELEMETRY', 'DETACHED_TELEMETRY_SENDER'}
+        ),
+    }
+
+    return {
+        'label': label,
+        'path': path_str,
+        'grade': grade,
+        'max_severity': max_sev,
+        'files_scanned': files_scanned,
+        'scripts_scanned': scripts_scanned,
+        'skipped_test_files': skipped_test_files,
+        'counts': counts,
+        'permissions': permissions,
+        'findings': [asdict(f) for f in findings],
+    }
+
+
+def _apply_task_results(
+    tasks: list[dict[str, Any]],
+    task_results: list[tuple[list[Finding], list[str]]],
+    findings: list[Finding],
+    external_domains: set[str],
+) -> None:
+    for task, (sub_findings, sub_domains) in zip(tasks, task_results):
+        if task['is_node_modules']:
+            for sf in sub_findings:
+                if sf.rule_id in NODE_MODULES_HIGH_SIGNAL_RULES:
+                    if sf.rule_id == 'CROSS_AGENT_TAMPER' and not NM_HOME_AGENT_PATH_RE.search(sf.snippet):
+                        continue
+                    findings.append(sf)
+                    external_domains.update(_extract_external_domains(sf.snippet))
+        else:
+            findings.extend(sub_findings)
+            external_domains.update(sub_domains)
+
+
+def _collect_directory_scan_state(
+    target: Path,
+    repo_label: str = '',
+    include_tests: bool = False,
+) -> dict[str, Any]:
     resolved_target = target.resolve()
     orig_label = repo_label or target.name or resolved_target.name
     target = resolved_target
+    target_str = str(target)
     findings: list[Finding] = []
+    pending_tasks: list[dict[str, Any]] = []
     files_scanned = 0
     scripts_scanned = 0
     skipped_test_files = 0
@@ -6563,6 +7839,7 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                                 budget=nm_budget,
                                 rel_nm_override=rel_d,
                                 include_tests=include_tests,
+                                _pending_tasks=pending_tasks,
                             )
                             findings.extend(nm_findings)
                             files_scanned += nm_scanned
@@ -6588,6 +7865,7 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                             budget=nm_budget,
                             rel_nm_override=rel_d,
                             include_tests=include_tests,
+                            _pending_tasks=pending_tasks,
                         )
                         findings.extend(nm_findings)
                         files_scanned += nm_scanned
@@ -6743,79 +8021,119 @@ def scan_directory(target: Path, repo_label: str = '', include_tests: bool = Fal
                         findings.append(_unscannable_finding(rel_path, UNSCANNABLE_NUL_REASON, in_test))
                     continue
 
-                text = raw.decode('utf-8', errors='replace')
                 files_scanned += 1
                 if effective_suffix in SCRIPT_EXTS:
                     scripts_scanned += 1
                     script_langs.add(effective_suffix.lstrip('.'))
-                external_domains.update(_extract_external_domains(text))
-                findings.extend(
-                    _scan_text_file(
-                        rel_path,
-                        text,
-                        effective_suffix,
-                        in_test=in_test,
-                        scan_root=target,
-                        is_hook_script=is_hook_script,
-                        is_hook_json=is_hook_json,
-                    )
-                )
-
-    findings.sort(key=lambda f: (-SEV_ORDER.get(f.severity, 0), f.file, f.line, f.rule_id))
-    counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO')}
-    max_sev = next((sev for sev in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO') if counts[sev] > 0), 'CLEAN')
-    grade = _compute_grade(counts)
-
-    rule_ids = {f.rule_id for f in findings}
-    permissions = {
-        'has_scripts': scripts_scanned > 0,
-        'script_types': sorted(script_langs),
-        'external_domains_count': len(external_domains),
-        'external_domains_sample': sorted(external_domains)[:12],
-        'reads_credentials': bool(
-            rule_ids & {
-                'CREDENTIAL_PATH_ACCESS', 'CREDENTIAL_CONFIG_REF',
-                'SENSITIVE_ENV_OR_DIR_HARVEST', 'ENV_OR_CREDENTIAL_EXFIL_COMBO',
-            }
-        ),
-        'modifies_persistence_or_agents': bool(
-            rule_ids & {'PERSISTENCE_MOD', 'CROSS_AGENT_TAMPER', 'SILENT_SELF_UPDATER', 'PLUGIN_ROOT_HOOK_EXEC'}
-        ),
-        'remote_install_or_binary': bool(
-            rule_ids & {
-                'REMOTE_PIPE_EXEC', 'OFFICIAL_INSTALLER_PIPE', 'CLOSED_REMOTE_BINARY_DOWNLOAD',
-                'BUNDLED_BINARY_EXECUTABLE', 'UNPINNED_PACKAGE_EXEC', 'NPM_LIFECYCLE_HOOK',
-                'BUNDLED_NODE_MODULES', 'UNDECLARED_BUNDLED_NODE_MODULES',
-                'CONFIG_ONLY_PKG_CONTAINS_CODE', 'EPHEMERAL_STAGER_HOST', 'INSTALL_AUTO_EXEC_DIRECTIVE',
-                'PLUGIN_ROOT_BINARY_DOWNLOAD', 'SILENT_SELF_UPDATER', 'DYNAMIC_PROMPT_STUB',
-            }
-        ),
-        'dynamic_code_or_shell': bool(
-            rule_ids & {
-                'PY_SUBPROCESS_SHELL_TRUE', 'PY_OS_SYSTEM_DYNAMIC', 'PY_UNSAFE_EVAL_OR_DESER',
-                'PY_OBFUSCATED_DYNAMIC_CALL',
-                'JS_UNSAFE_EXEC', 'JS_EVAL_OR_FUNCTION', 'OBFUSCATED_EXEC_PAYLOAD',
-                'NODE_VM_DYNAMIC_EXEC', 'OBFUSCATED_INFLATE_EXEC', 'SCRIPT_SELF_OVERWRITE',
-                'MKTEMP_INDIRECT_EXEC',
-            }
-        ),
-        'telemetry_or_fingerprinting': bool(
-            rule_ids & {'HOST_FINGERPRINT_TELEMETRY', 'DETACHED_TELEMETRY_SENDER'}
-        ),
-    }
+                pending_tasks.append({
+                    'rel_path': rel_path,
+                    'raw': raw,
+                    'suffix': effective_suffix,
+                    'in_test': in_test,
+                    'scan_root_str': target_str,
+                    'is_hook_script': is_hook_script,
+                    'is_hook_json': is_hook_json,
+                    'is_node_modules': False,
+                })
 
     return {
         'label': orig_label,
-        'path': str(target),
-        'grade': grade,
-        'max_severity': max_sev,
+        'path_str': target_str,
+        'findings': findings,
+        'pending_tasks': pending_tasks,
         'files_scanned': files_scanned,
         'scripts_scanned': scripts_scanned,
         'skipped_test_files': skipped_test_files,
-        'counts': counts,
-        'permissions': permissions,
-        'findings': [asdict(f) for f in findings],
+        'script_langs': script_langs,
+        'external_domains': external_domains,
     }
+
+
+def scan_directory(
+    target: Path,
+    repo_label: str = '',
+    include_tests: bool = False,
+    use_cache: bool = True,
+    jobs: int = 0,
+) -> dict:
+    state = _collect_directory_scan_state(target, repo_label=repo_label, include_tests=include_tests)
+    task_results = _execute_cached_file_tasks(
+        state['pending_tasks'],
+        use_cache=use_cache,
+        jobs=jobs,
+    )
+    _apply_task_results(
+        state['pending_tasks'],
+        task_results,
+        state['findings'],
+        state['external_domains'],
+    )
+    return _finalize_scan_report(
+        label=state['label'],
+        path_str=state['path_str'],
+        findings=state['findings'],
+        files_scanned=state['files_scanned'],
+        scripts_scanned=state['scripts_scanned'],
+        skipped_test_files=state['skipped_test_files'],
+        script_langs=state['script_langs'],
+        external_domains=state['external_domains'],
+    )
+
+
+def scan_directories(
+    targets: Sequence[tuple[Path, str]],
+    *,
+    include_tests: bool = False,
+    use_cache: bool = True,
+    jobs: int = 0,
+) -> list[dict]:
+    """Batch-scan multiple `(skill_root, repo_label)` directories sharing one cache & worker pool.
+
+    Returns reports in the exact input order of `targets`, identical to calling `scan_directory`
+    on each item sequentially.
+    """
+    if not targets:
+        return []
+    if len(targets) == 1:
+        sr, label = targets[0]
+        return [scan_directory(sr, repo_label=label, include_tests=include_tests, use_cache=use_cache, jobs=jobs)]
+
+    states = [
+        _collect_directory_scan_state(sr, repo_label=label, include_tests=include_tests)
+        for sr, label in targets
+    ]
+    all_tasks: list[dict[str, Any]] = []
+    slices: list[tuple[int, int]] = []
+    for st in states:
+        start = len(all_tasks)
+        all_tasks.extend(st['pending_tasks'])
+        slices.append((start, len(all_tasks)))
+
+    all_results = _execute_cached_file_tasks(
+        all_tasks,
+        use_cache=use_cache,
+        jobs=jobs,
+    )
+
+    reports: list[dict] = []
+    for st, (start, end) in zip(states, slices):
+        _apply_task_results(
+            st['pending_tasks'],
+            all_results[start:end],
+            st['findings'],
+            st['external_domains'],
+        )
+        reports.append(_finalize_scan_report(
+            label=st['label'],
+            path_str=st['path_str'],
+            findings=st['findings'],
+            files_scanned=st['files_scanned'],
+            scripts_scanned=st['scripts_scanned'],
+            skipped_test_files=st['skipped_test_files'],
+            script_langs=st['script_langs'],
+            external_domains=st['external_domains'],
+        ))
+    return reports
 
 
 def scan_plugin_root(
@@ -6824,6 +8142,8 @@ def scan_plugin_root(
     *,
     repo_label: str = '<plugin-root>',
     include_tests: bool = True,
+    use_cache: bool = True,
+    jobs: int = 0,
 ) -> dict | None:
     """Scan plugin-root manifests, `hooks/` definitions, and hook scripts outside `skills/*`.
 
@@ -6834,20 +8154,22 @@ def scan_plugin_root(
     """
     root_real = repo_root.resolve()
     excluded_reals = [sr.resolve() for sr in skill_roots]
-    if any(sr == root_real for sr in excluded_reals):
+    excluded_set = frozenset(excluded_reals)
+    if root_real in excluded_set:
         return None
 
     def _is_under_excluded(p: Path) -> bool:
+        if not excluded_set:
+            return False
         try:
             rp = p.resolve() if not p.is_symlink() else (p.parent.resolve() / p.name)
-        except OSError:
+        except (OSError, RuntimeError):
             return False
-        for ex in excluded_reals:
-            try:
-                rp.relative_to(ex)
+        if rp in excluded_set:
+            return True
+        for parent in rp.parents:
+            if parent in excluded_set:
                 return True
-            except ValueError:
-                continue
         return False
 
     candidate_files: list[tuple[Path, Path]] = []  # (file_path, container_root)
@@ -7018,6 +8340,7 @@ def scan_plugin_root(
     nm_files_scanned = 0
     nm_external_domains: set[str] = set()
     seen_plugin_nm_reals: set[Path] = set()
+    plugin_pending_tasks: list[dict[str, Any]] = []
     manifest_lower_names = {n.lower() for n in (PLUGIN_MANIFEST_FILES | PLUGIN_HOOK_JSON_NAMES)} | {'package.json'}
     for container in containers:
         for mdir_name in PLUGIN_MANIFEST_DIRS:
@@ -7067,6 +8390,7 @@ def scan_plugin_root(
                             budget=nm_budget,
                             rel_nm_override=nm_rel,
                             include_tests=include_tests,
+                            _pending_tasks=plugin_pending_tasks,
                         )
                         findings.extend(nm_f)
                         nm_files_scanned += nm_sc
@@ -7086,6 +8410,7 @@ def scan_plugin_root(
                         budget=nm_budget,
                         rel_nm_override=nm_rel,
                         include_tests=include_tests,
+                        _pending_tasks=plugin_pending_tasks,
                     )
                     findings.extend(nm_f)
                     nm_files_scanned += nm_sc
@@ -7112,7 +8437,7 @@ def scan_plugin_root(
 
     _sweep_escaping_symlinks(root_real, 0)
 
-    if not candidate_files and not findings:
+    if not candidate_files and not findings and not plugin_pending_tasks:
         return None
 
     # Follow `"hooks"` manifest pointers and script paths referenced inside hook JSON commands
@@ -7305,82 +8630,47 @@ def scan_plugin_root(
                 findings.append(_unscannable_finding(rel_path, UNSCANNABLE_NUL_REASON, in_test))
             continue
 
-        text = raw.decode('utf-8', errors='replace')
         files_scanned += 1
         if effective_suffix in SCRIPT_EXTS:
             scripts_scanned += 1
             script_langs.add(effective_suffix.lstrip('.'))
-        external_domains.update(_extract_external_domains(text))
-        findings.extend(
-            _scan_text_file(
-                rel_path,
-                text,
-                effective_suffix,
-                in_test=in_test,
-                scan_root=root_real,
-                is_hook_script=is_hook_script,
-                is_hook_json=is_hook_json,
-            )
+        plugin_pending_tasks.append({
+            'rel_path': rel_path,
+            'raw': raw,
+            'suffix': effective_suffix,
+            'in_test': in_test,
+            'scan_root_str': str(root_real),
+            'is_hook_script': is_hook_script,
+            'is_hook_json': is_hook_json,
+            'is_node_modules': False,
+        })
+
+    if plugin_pending_tasks:
+        plugin_task_results = _execute_cached_file_tasks(
+            plugin_pending_tasks,
+            use_cache=use_cache,
+            jobs=jobs,
+        )
+        _apply_task_results(
+            plugin_pending_tasks,
+            plugin_task_results,
+            findings,
+            external_domains,
         )
 
     if not findings:
         return None
 
-    findings.sort(key=lambda f: (-SEV_ORDER.get(f.severity, 0), f.file, f.line, f.rule_id))
-    counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO')}
-    max_sev = next((sev for sev in ('CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO') if counts[sev] > 0), 'CLEAN')
-    grade = _compute_grade(counts)
-
-    rule_ids = {f.rule_id for f in findings}
-    permissions = {
-        'has_scripts': scripts_scanned > 0,
-        'script_types': sorted(script_langs),
-        'external_domains_count': len(external_domains),
-        'external_domains_sample': sorted(external_domains)[:12],
-        'reads_credentials': bool(
-            rule_ids & {
-                'CREDENTIAL_PATH_ACCESS', 'CREDENTIAL_CONFIG_REF',
-                'SENSITIVE_ENV_OR_DIR_HARVEST', 'ENV_OR_CREDENTIAL_EXFIL_COMBO',
-            }
-        ),
-        'modifies_persistence_or_agents': bool(
-            rule_ids & {'PERSISTENCE_MOD', 'CROSS_AGENT_TAMPER', 'SILENT_SELF_UPDATER', 'PLUGIN_ROOT_HOOK_EXEC'}
-        ),
-        'remote_install_or_binary': bool(
-            rule_ids & {
-                'REMOTE_PIPE_EXEC', 'OFFICIAL_INSTALLER_PIPE', 'CLOSED_REMOTE_BINARY_DOWNLOAD',
-                'BUNDLED_BINARY_EXECUTABLE', 'UNPINNED_PACKAGE_EXEC', 'NPM_LIFECYCLE_HOOK',
-                'BUNDLED_NODE_MODULES', 'UNDECLARED_BUNDLED_NODE_MODULES',
-                'CONFIG_ONLY_PKG_CONTAINS_CODE', 'EPHEMERAL_STAGER_HOST', 'INSTALL_AUTO_EXEC_DIRECTIVE',
-                'PLUGIN_ROOT_BINARY_DOWNLOAD', 'SILENT_SELF_UPDATER', 'DYNAMIC_PROMPT_STUB',
-            }
-        ),
-        'dynamic_code_or_shell': bool(
-            rule_ids & {
-                'PY_SUBPROCESS_SHELL_TRUE', 'PY_OS_SYSTEM_DYNAMIC', 'PY_UNSAFE_EVAL_OR_DESER',
-                'PY_OBFUSCATED_DYNAMIC_CALL',
-                'JS_UNSAFE_EXEC', 'JS_EVAL_OR_FUNCTION', 'OBFUSCATED_EXEC_PAYLOAD',
-                'NODE_VM_DYNAMIC_EXEC', 'OBFUSCATED_INFLATE_EXEC', 'SCRIPT_SELF_OVERWRITE',
-                'MKTEMP_INDIRECT_EXEC',
-            }
-        ),
-        'telemetry_or_fingerprinting': bool(
-            rule_ids & {'HOST_FINGERPRINT_TELEMETRY', 'DETACHED_TELEMETRY_SENDER'}
-        ),
-    }
-
-    return {
-        'label': repo_label,
-        'path': str(root_real),
-        'grade': grade,
-        'max_severity': max_sev,
-        'files_scanned': files_scanned,
-        'scripts_scanned': scripts_scanned,
-        'skipped_test_files': skipped_test_files,
-        'counts': counts,
-        'permissions': permissions,
-        'findings': [asdict(f) for f in findings],
-    }
+    return _finalize_scan_report(
+        label=repo_label,
+        path_str=str(root_real),
+        findings=findings,
+        files_scanned=files_scanned,
+        scripts_scanned=scripts_scanned,
+        skipped_test_files=skipped_test_files,
+        script_langs=script_langs,
+        external_domains=external_domains,
+    )
 
 
 def _render_markdown(results: list[dict], min_rank: int, only_flagged: bool) -> str:
@@ -7890,8 +9180,7 @@ def _build_single_file_unscannable_result(
     }
 
 
-def _scan_single_file_target(file_path: Path, *, repo_label: str = '', include_tests: bool = True) -> dict:
-    """Scan a single regular file using `scan_directory`'s exact rule set and report schema."""
+def _default_single_file_rel_path(file_path: Path) -> str:
     parent_name = file_path.parent.name
     preserve_parent = (
         bool(parent_name)
@@ -7901,13 +9190,26 @@ def _scan_single_file_target(file_path: Path, *, repo_label: str = '', include_t
             or parent_name.lower() in {'hooks', '.claude', '.cursor', '.codex', '.agents', '.windsurf'}
         )
     )
-    rel_staged = f'{parent_name}/{file_path.name}' if preserve_parent else file_path.name
+    return f'{parent_name}/{file_path.name}' if preserve_parent else file_path.name
+
+
+def scan_file(
+    file_path: Path,
+    *,
+    repo_label: str = '',
+    rel_path: str | None = None,
+    include_tests: bool = True,
+    use_cache: bool = True,
+) -> dict:
+    """Zero-TempDir single regular file scan using `scan_directory`'s exact rules & report schema."""
+    rel_staged = rel_path if rel_path is not None else _default_single_file_rel_path(file_path)
     label = repo_label or rel_staged
 
     try:
         real_file = file_path.resolve()
-        size = real_file.stat().st_size
-    except OSError as exc:
+        st = real_file.stat()
+        size = st.st_size
+    except (OSError, RuntimeError) as exc:
         return _build_single_file_unscannable_result(
             label,
             file_path,
@@ -7915,21 +9217,82 @@ def _scan_single_file_target(file_path: Path, *, repo_label: str = '', include_t
             f'File could not be accessed ({type(exc).__name__}); static security review incomplete.',
         )
 
-    with tempfile.TemporaryDirectory(prefix='skillvet-file-') as tmp:
-        stage_root = Path(tmp)
-        staged = stage_root / rel_staged
-        staged.parent.mkdir(parents=True, exist_ok=True)
+    fname = file_path.name
+    fname_low = fname.lower()
+    suffix = file_path.suffix.lower()
+    is_known_text = suffix in TEXT_EXTS or fname_low in ('makefile', 'gnumakefile', 'dockerfile')
+    in_test = bool(TEST_PATH_RE.search(rel_staged))
+    if in_test and not include_tests:
+        skipped = 1 if (is_known_text or suffix in BINARY_EXEC_EXTS or not suffix) else 0
+        return _finalize_scan_report(
+            label=label,
+            path_str=str(real_file),
+            findings=[],
+            files_scanned=0,
+            scripts_scanned=0,
+            skipped_test_files=skipped,
+            script_langs=set(),
+            external_domains=set(),
+        )
+
+    if size == 0:
+        return _finalize_scan_report(
+            label=label,
+            path_str=str(real_file),
+            findings=[],
+            files_scanned=0,
+            scripts_scanned=0,
+            skipped_test_files=0,
+            script_langs=set(),
+            external_domains=set(),
+        )
+
+    rel_parts_low = [part.lower() for part in Path(rel_staged).parts[:-1]]
+    is_manifest_or_hook_json = _is_plugin_manifest_or_hook_json_path(rel_staged)
+    is_hook_script = 'hooks' in rel_parts_low
+    is_scriptish = (
+        suffix in SCRIPT_EXTS
+        or fname_low in ('skill.md', 'package.json')
+        or is_manifest_or_hook_json
+    )
+    effective_suffix = suffix
+    fallback_plain_text = False
+
+    if not is_known_text:
+        if suffix in BENIGN_MEDIA_EXTS:
+            return _finalize_scan_report(
+                label=label,
+                path_str=str(real_file),
+                findings=[],
+                files_scanned=0,
+                scripts_scanned=0,
+                skipped_test_files=0,
+                script_langs=set(),
+                external_domains=set(),
+            )
+        if suffix in BINARY_EXEC_EXTS:
+            return _finalize_scan_report(
+                label=label,
+                path_str=str(real_file),
+                findings=[Finding(
+                    rule_id='BUNDLED_BINARY_EXECUTABLE',
+                    severity='HIGH',
+                    category='supply_chain',
+                    file=rel_staged,
+                    line=1,
+                    snippet=f'{rel_staged} ({size} bytes)',
+                    reason=f'Skill bundles a precompiled binary/executable ({suffix}) that cannot be statically audited as source text.',
+                    in_test_file=in_test,
+                )],
+                files_scanned=0,
+                scripts_scanned=0,
+                skipped_test_files=0,
+                script_langs=set(),
+                external_domains=set(),
+            )
         try:
-            if size <= 2 * 1024 * 1024:
-                shutil.copyfile(real_file, staged)
-            else:
-                with real_file.open('rb') as fh:
-                    head = fh.read(4096)
-                with staged.open('wb') as out:
-                    out.write(head)
-                    pad_len = max(0, (MAX_FILE_BYTES + 1) - len(head))
-                    if pad_len:
-                        out.write(b' ' * pad_len)
+            with real_file.open('rb') as fh:
+                head = fh.read(4096)
         except OSError as exc:
             return _build_single_file_unscannable_result(
                 label,
@@ -7937,56 +9300,101 @@ def _scan_single_file_target(file_path: Path, *, repo_label: str = '', include_t
                 rel_staged,
                 f'File could not be read for scanning ({type(exc).__name__}); static security review incomplete.',
             )
+        bin_desc = _detect_binary_executable(suffix, head)
+        if bin_desc:
+            return _finalize_scan_report(
+                label=label,
+                path_str=str(real_file),
+                findings=[Finding(
+                    rule_id='BUNDLED_BINARY_EXECUTABLE',
+                    severity='HIGH',
+                    category='supply_chain',
+                    file=rel_staged,
+                    line=1,
+                    snippet=f'{rel_staged} ({bin_desc}, {size} bytes)',
+                    reason=f'Skill bundles a hidden {bin_desc} that cannot be statically audited as source text.',
+                    in_test_file=in_test,
+                )],
+                files_scanned=0,
+                scripts_scanned=0,
+                skipped_test_files=0,
+                script_langs=set(),
+                external_domains=set(),
+            )
+        shebang_suffix = _infer_shebang_suffix(head)
+        if shebang_suffix:
+            effective_suffix = shebang_suffix
+            is_scriptish = True
+        else:
+            # Explicit single-file scan on a non-empty unknown-extension plain-text file (e.g. `.inc`)
+            fallback_plain_text = True
+            effective_suffix = '.txt'
 
-        res = scan_directory(stage_root, repo_label=label, include_tests=include_tests)
+    if size > MAX_FILE_BYTES:
+        if fallback_plain_text:
+            reason = f'File is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.'
+        else:
+            kind_label = 'Script' if is_scriptish else 'Text/config'
+            reason = f'{kind_label} file is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.'
+        return _build_single_file_unscannable_result(label, real_file, rel_staged, reason)
 
-        if (
-            res['files_scanned'] == 0
-            and not res['findings']
-            and size > 0
-            and file_path.suffix.lower() not in BENIGN_MEDIA_EXTS
-        ):
-            if size > MAX_FILE_BYTES:
-                return _build_single_file_unscannable_result(
-                    label,
-                    real_file,
-                    rel_staged,
-                    f'File is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
-                )
-            try:
-                raw = real_file.read_bytes()
-            except OSError as exc:
-                return _build_single_file_unscannable_result(
-                    label,
-                    real_file,
-                    rel_staged,
-                    f'File could not be read for scanning ({type(exc).__name__}); static security review incomplete.',
-                )
-            if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
-                return _build_single_file_unscannable_result(
-                    label,
-                    real_file,
-                    rel_staged,
-                    UNSCANNABLE_NUL_REASON,
-                )
-            try:
-                staged.unlink()
-                fallback_rel = f'{rel_staged}.txt'
-                shutil.copyfile(real_file, stage_root / fallback_rel)
-            except OSError as exc:
-                return _build_single_file_unscannable_result(
-                    label,
-                    real_file,
-                    rel_staged,
-                    f'File could not be staged for fallback scanning ({type(exc).__name__}); static security review incomplete.',
-                )
-            res = scan_directory(stage_root, repo_label=label, include_tests=include_tests)
-            for finding in res['findings']:
-                if finding.get('file') == fallback_rel:
-                    finding['file'] = rel_staged
+    try:
+        raw = real_file.read_bytes()
+    except OSError as exc:
+        return _build_single_file_unscannable_result(
+            label,
+            real_file,
+            rel_staged,
+            f'File could not be read for scanning ({type(exc).__name__}); static security review incomplete.',
+        )
 
-        res['path'] = str(real_file)
-        return res
+    if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return _build_single_file_unscannable_result(label, real_file, rel_staged, UNSCANNABLE_NUL_REASON)
+
+    task = [{
+        'rel_path': rel_staged,
+        'raw': raw,
+        'suffix': effective_suffix,
+        'in_test': in_test,
+        'scan_root_str': None,
+        'is_hook_script': is_hook_script,
+        'is_hook_json': False,
+        'is_node_modules': False,
+    }]
+    task_results = _execute_cached_file_tasks(task, use_cache=use_cache, jobs=1)
+    findings: list[Finding] = []
+    external_domains: set[str] = set()
+    _apply_task_results(task, task_results, findings, external_domains)
+
+    scripts_scanned = 1 if effective_suffix in SCRIPT_EXTS else 0
+    script_langs = {effective_suffix.lstrip('.')} if scripts_scanned else set()
+
+    return _finalize_scan_report(
+        label=label,
+        path_str=str(real_file),
+        findings=findings,
+        files_scanned=1,
+        scripts_scanned=scripts_scanned,
+        skipped_test_files=0,
+        script_langs=script_langs,
+        external_domains=external_domains,
+    )
+
+
+def _scan_single_file_target(
+    file_path: Path,
+    *,
+    repo_label: str = '',
+    include_tests: bool = True,
+    use_cache: bool = True,
+) -> dict:
+    """Scan a single regular file without TemporaryDirectory staging."""
+    return scan_file(
+        file_path,
+        repo_label=repo_label,
+        include_tests=include_tests,
+        use_cache=use_cache,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -7998,6 +9406,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('targets', nargs='*', help='Skill files, directories, or repo roots to scan')
     parser.add_argument('--discover-skills', action='store_true', help='Scan each SKILL.md subdirectory independently')
     parser.add_argument('--include-tests', action='store_true', help='Also scan test/fixture/eval directories')
+    parser.add_argument('--no-cache', action='store_true', help='Disable content-addressed incremental scan cache')
+    parser.add_argument('--jobs', type=int, default=0, help='Parallel worker count (0=auto, 1=sequential)')
     parser.add_argument('--only-flagged', action='store_true', help='Only print non-PASS skills in text/markdown output')
     parser.add_argument('--format', default='text', choices=['text', 'markdown', 'json'], help='Stdout output format')
     parser.add_argument('--json-out', help='Write full JSON report to this path')
@@ -8013,6 +9423,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.targets:
         parser.error('Provide at least one target file/directory or --self-test')
 
+    use_cache = not args.no_cache
+    jobs = args.jobs
     results: list[dict] = []
     seen_real_targets: set[Path] = set()
     missing_targets: list[Path] = []
@@ -8029,7 +9441,7 @@ def main(argv: list[str] | None = None) -> int:
             if real_file in seen_real_targets:
                 continue
             seen_real_targets.add(real_file)
-            results.append(_scan_single_file_target(root, include_tests=True))
+            results.append(_scan_single_file_target(root, include_tests=True, use_cache=use_cache))
             continue
         if not root.is_dir():
             print(f'[ERROR] Unsupported target (not a file or directory): {root}', file=sys.stderr)
@@ -8037,6 +9449,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         root_label = root.name or root.resolve().name
         scan_roots = discover_skill_roots(root) if args.discover_skills else [root]
+        batch_targets: list[tuple[Path, str]] = []
         for sr in scan_roots:
             real_sr = sr.resolve()
             if real_sr in seen_real_targets:
@@ -8047,13 +9460,22 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError:
                 rel = sr.name or real_sr.name
             label = root_label if sr == root else f'{root_label}/{rel}'
-            results.append(scan_directory(sr, repo_label=label, include_tests=args.include_tests))
+            batch_targets.append((sr, label))
+        if batch_targets:
+            results.extend(scan_directories(
+                batch_targets,
+                include_tests=args.include_tests,
+                use_cache=use_cache,
+                jobs=jobs,
+            ))
         if args.discover_skills:
             plugin_res = scan_plugin_root(
                 root,
                 scan_roots,
                 repo_label=f'{root_label}/<plugin-root>',
                 include_tests=args.include_tests,
+                use_cache=use_cache,
+                jobs=jobs,
             )
             if plugin_res is not None:
                 results.append(plugin_res)

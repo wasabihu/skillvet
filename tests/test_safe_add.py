@@ -1253,6 +1253,110 @@ class SafeAddTests(unittest.TestCase):
             self.assertEqual((dest / "roll-skill" / "version.txt").read_text(encoding="utf-8"), "v2")
             self.assertEqual([p.name for p in dest.iterdir()], ["roll-skill"])
 
+    def test_phase1_single_pass_validation_fast_paths_fallbacks_and_rollback(self) -> None:
+        import errno
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "multi-repo"
+            for i in range(3):
+                sk = repo / "skills" / f"skill-{i}"
+                (sk / "scripts").mkdir(parents=True)
+                (sk / "SKILL.md").write_text(f"---\nname: skill-{i}\n---\n# Skill {i}\n", encoding="utf-8")
+                run_sh = sk / "scripts" / "run.sh"
+                run_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+                if os.name == "posix":
+                    run_sh.chmod(0o755)
+
+            # 1. `_inspect_copy_source_tree` runs exactly ONCE per skill during install (no duplicate walk)
+            dest1 = root / "dest1"
+            orig_inspect = sa._inspect_copy_source_tree
+            inspect_calls = {"n": 0}
+
+            def counted_inspect(*args: object, **kwargs: object):
+                inspect_calls["n"] += 1
+                return orig_inspect(*args, **kwargs)
+
+            with mock.patch.object(sa, "_inspect_copy_source_tree", side_effect=counted_inspect):
+                res1 = sa.safe_add(str(repo), dest_root=dest1)
+            self.assertTrue(res1["installed"])
+            self.assertEqual(inspect_calls["n"], 3, "Expected single validation pass per skill")
+            if os.name == "posix":
+                self.assertEqual((dest1 / "skill-0" / "scripts" / "run.sh").stat().st_mode & 0o777, 0o755)
+
+            # 2. Cross-device EXDEV on rename + clonefile disabled -> portable copy preserves permissions & symlinks
+            sym_src = root / "sym-skill"
+            (sym_src / "docs").mkdir(parents=True)
+            (sym_src / "SKILL.md").write_text("---\nname: sym-skill\n---\n# Sym\n", encoding="utf-8")
+            (sym_src / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            exec_f = sym_src / "run.sh"
+            exec_f.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            if os.name == "posix":
+                exec_f.chmod(0o755)
+            os.symlink(os.path.join("..", "SKILL.md"), sym_src / "docs" / "alias.md")
+
+            dest_exdev = root / "dest-exdev"
+            real_rename = os.rename
+
+            def exdev_on_staging_move(src_p: object, dst_p: object) -> None:
+                if "skillvet-stage-" in str(src_p):
+                    raise OSError(errno.EXDEV, "Cross-device link")
+                real_rename(src_p, dst_p)
+
+            with mock.patch.object(sa.os, "rename", side_effect=exdev_on_staging_move), mock.patch.object(
+                sa, "_try_apfs_clonefile", return_value=False
+            ):
+                res_exdev = sa.safe_add(str(sym_src), dest_root=dest_exdev)
+            self.assertTrue(res_exdev["installed"])
+            self.assertTrue((dest_exdev / "sym-skill" / "docs" / "alias.md").is_symlink())
+            if os.name == "posix":
+                self.assertEqual((dest_exdev / "sym-skill" / "run.sh").stat().st_mode & 0o777, 0o755)
+
+            # 3. Hardlinked files (`st_nlink > 1`) bypass directory move/clone and copy independently
+            if os.name == "posix":
+                hl_src = root / "hl-skill"
+                hl_src.mkdir()
+                (hl_src / "SKILL.md").write_text("# HL\n", encoding="utf-8")
+                shared = root / "shared-original.txt"
+                shared.write_text("original", encoding="utf-8")
+                os.link(shared, hl_src / "linked.txt")
+                hl_dst = root / "hl-dst"
+                sa._copy_tree_safely(hl_src, hl_dst, allow_move=True)
+                self.assertTrue((hl_dst / "linked.txt").is_file())
+                self.assertNotEqual((hl_dst / "linked.txt").stat().st_ino, shared.stat().st_ino)
+                self.assertTrue(hl_src.exists(), "Hardlinked source tree must not be moved directly")
+
+            # 4. Swap rollback restores backup specifically when `stage_dir -> final_dir` fails
+            v1 = root / "rb-v1"
+            v1.mkdir()
+            (v1 / "SKILL.md").write_text("---\nname: rb-skill\n---\n# V1\n", encoding="utf-8")
+            (v1 / "ver.txt").write_text("v1", encoding="utf-8")
+            v2 = root / "rb-v2"
+            v2.mkdir()
+            (v2 / "SKILL.md").write_text("---\nname: rb-skill\n---\n# V2\n", encoding="utf-8")
+            (v2 / "ver.txt").write_text("v2", encoding="utf-8")
+
+            dest_rb = root / "dest-rb"
+            sa.safe_add(str(v1), dest_root=dest_rb)
+            final_rb = (dest_rb / "rb-skill").resolve()
+            saw_swap_fail = {"hit": False}
+
+            def fail_only_final_swap(src_p: object, dst_p: object) -> None:
+                if (
+                    not saw_swap_fail["hit"]
+                    and Path(str(dst_p)).resolve() == final_rb
+                    and ".skillvet-tmp-" in str(src_p)
+                ):
+                    saw_swap_fail["hit"] = True
+                    raise OSError("Simulated final swap failure")
+                real_rename(src_p, dst_p)
+
+            with mock.patch.object(sa.os, "rename", side_effect=fail_only_final_swap):
+                with self.assertRaises(sa.SafeAddError):
+                    sa.safe_add(str(v2), dest_root=dest_rb, force=True)
+            self.assertTrue(saw_swap_fail["hit"])
+            self.assertEqual((dest_rb / "rb-skill" / "ver.txt").read_text(encoding="utf-8"), "v1")
+
 
 if __name__ == "__main__":
     unittest.main()

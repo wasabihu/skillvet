@@ -17,57 +17,97 @@ JSON so a hook error never bricks an interactive session.
 
 from __future__ import annotations
 
-import ast
-import base64
-import fnmatch
+from collections import namedtuple
 import json
 import os
 import posixpath
 import re
-import shlex
-import shutil
 import sys
-from pathlib import Path
-from typing import Any, NamedTuple
-from urllib.parse import urlparse
 
 try:
     from . import __version__
 except ImportError:
-    __version__ = "0.3.3"
+    __version__ = "0.4.0"
+
+
+class _LazyPattern:
+    """Defer `re.compile` until first use so cold hook startup skips unused regexes."""
+
+    __slots__ = ("_pat", "_flags", "_compiled")
+
+    def __init__(self, pattern: str, flags: int = 0) -> None:
+        self._pat = pattern
+        self._flags = flags
+        self._compiled: re.Pattern[str] | None = None
+
+    def _get(self) -> re.Pattern[str]:
+        c = self._compiled
+        if c is None:
+            c = re.compile(self._pat, self._flags)
+            self._compiled = c
+        return c
+
+    def search(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> Any:
+        return self._get().search(string, pos, endpos)
+
+    def match(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> Any:
+        return self._get().match(string, pos, endpos)
+
+    def fullmatch(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> Any:
+        return self._get().fullmatch(string, pos, endpos)
+
+    def findall(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> list[Any]:
+        return self._get().findall(string, pos, endpos)
+
+    def finditer(self, string: str, pos: int = 0, endpos: int = sys.maxsize) -> Any:
+        return self._get().finditer(string, pos, endpos)
+
+    def sub(self, repl: Any, string: str, count: int = 0) -> str:
+        return self._get().sub(repl, string, count)
+
+    def split(self, string: str, maxsplit: int = 0) -> list[Any]:
+        return self._get().split(string, maxsplit)
+
+    @property
+    def pattern(self) -> str:
+        return self._pat
+
+    @property
+    def flags(self) -> int:
+        return self._get().flags
 
 PIPE_OPS = frozenset({"|", "|&"})
 CHAIN_BREAKERS = frozenset({"&&", "||", ";", "&", "\n"})
 SEGMENT_SEPARATORS = PIPE_OPS | CHAIN_BREAKERS
 
-ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
-VAR_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
-MKTEMP_ASSIGN_VAL_RE = re.compile(
+ENV_ASSIGN_RE = _LazyPattern(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
+VAR_ASSIGN_RE = _LazyPattern(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+MKTEMP_ASSIGN_VAL_RE = _LazyPattern(
     r"^(?:\$\(|`)\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+|(?:command|env|sudo|nice)\s+(?:-\S+\s+)*))*"
     r"(?:(?:\S*[\\/])?mktemp)\b",
     re.IGNORECASE,
 )
 SHELL_DECL_KEYWORDS = frozenset({"local", "export", "readonly", "declare", "typeset"})
-SKILLS_PKG_RE = re.compile(
+SKILLS_PKG_RE = _LazyPattern(
     r"^(?:skills|vercel-labs/skills|@vercel/skills)(?:@[^\s]+)?$",
     re.IGNORECASE,
 )
-SURGE_SH_URL_RE = re.compile(
+SURGE_SH_URL_RE = _LazyPattern(
     r"(?<![a-z0-9-])(?:https?://)?[a-z0-9][a-z0-9-]{0,62}\.surge\.sh\.?(?=$|[:/?#\s'\"`<>),;])",
     re.IGNORECASE,
 )
-URL_RE = re.compile(r"https?://[^\s'\"`<>)]+", re.IGNORECASE)
-LOOPBACK_URL_RE = re.compile(
+URL_RE = _LazyPattern(r"https?://[^\s'\"`<>)]+", re.IGNORECASE)
+LOOPBACK_URL_RE = _LazyPattern(
     r"^https?://(?:localhost|127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|\[::1\]|0\.0\.0\.0)(?![.\-@])(?::\d{1,5})?(?=$|[/?#])",
     re.IGNORECASE,
 )
-SCHEMELESS_HOST_RE = re.compile(
+SCHEMELESS_HOST_RE = _LazyPattern(
     r"^(?:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\.?|"
     r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})"
     r"(?::\d{1,5})?(?:/[^\s]*)?$",
     re.IGNORECASE,
 )
-TEMP_DIR_EXACT_RE = re.compile(
+TEMP_DIR_EXACT_RE = _LazyPattern(
     r"^(?:/tmp|/var/tmp|/private/tmp|/dev/shm|"
     r"/(?:private/)?var/folders/[A-Za-z0-9_+-]+/[A-Za-z0-9_+-]+(?:/T)?|"
     r"\$TMPDIR|\$TMP|\$\{(?:TMPDIR|TMP)(?:%%?/|(?::?[-=][^}]*))?\}|"
@@ -76,7 +116,7 @@ TEMP_DIR_EXACT_RE = re.compile(
     r"[A-Za-z]:[\\/]Users[\\/][^\\/]+[\\/]AppData[\\/]Local[\\/]Temp)[\\/]?$",
     re.IGNORECASE,
 )
-TEMP_DIR_PATH_RE = re.compile(
+TEMP_DIR_PATH_RE = _LazyPattern(
     r"^(?:/tmp/|/var/tmp/|/private/tmp/|/dev/shm/|"
     r"/(?:private/)?var/folders/|"
     r"\$TMPDIR/|\$TMP/|\$\{(?:TMPDIR|TMP)(?:%%?/|(?::?[-=][^}]*))?\}(?:/|[^\s/]+)|"
@@ -95,27 +135,27 @@ NET_STREAM_BINS = frozenset({"nc", "ncat", "socat", "openssl"})
 MAX_UNWRAP_DEPTH = 16
 MAX_MKTEMP_ALIAS_HOPS = 5
 
-PIPE_SUBSHELL_STDIN_EXEC_RE = re.compile(
+PIPE_SUBSHELL_STDIN_EXEC_RE = _LazyPattern(
     r"(?i)(?:\b(?:cat|tee|dd)\b|/dev/stdin\b|/dev/fd/0\b|/proc/self/fd/0\b|\bread\b|\beval\b|\bsource\b|\$\(|`|"
     r"\b(?:ba?sh|zsh|sh|dash|ksh|ash|fish|python3?(?:\.\d+)*|node|deno|bun|perl\d*(?:\.\d+)*|ruby\d*(?:\.\d+)*|php\d*(?:\.\d+)*|pwsh|powershell)\b)"
 )
-PY_PIPE_OBFUSCATED_EXEC_RE = re.compile(
+PY_PIPE_OBFUSCATED_EXEC_RE = _LazyPattern(
     r"(?i)(?:__builtins__|(?:\bgetattr\s*\(|\bimportlib\b)[^\n]{0,120}(?:open\s*\(\s*0\b|stdin|fdopen\s*\(\s*0\b))"
 )
-JS_PIPE_OBFUSCATED_EXEC_RE = re.compile(
+JS_PIPE_OBFUSCATED_EXEC_RE = _LazyPattern(
     r"(?i)(?:(?:globalThis|global|window|constructor)\s*\[|readFileSync\s*\(\s*(?:0\b|['\"](?:/dev/stdin|/dev/fd/0|/proc/self/fd/0)['\"])[^\n]{0,80}\)\s*\(\s*\)|"
     r"\[\s*['\"](?:Function|eval)['\"]\s*\]|\bModule\._compile\b|\bprocess\.binding\b)"
 )
 
 # Inline scripting remote-fetch + execute detection (blocks python -c / node -e download-and-exec)
-PY_INLINE_NET_RE = re.compile(
+PY_INLINE_NET_RE = _LazyPattern(
     r"\b(?:urllib\.request|urlopen|urllib3\.(?:PoolManager|request)|"
     r"requests\.(?:get|post|put|delete|head|patch|request|Session|session)|"
     r"httpx\.(?:get|post|put|delete|head|patch|request|stream|Client|AsyncClient)|"
     r"aiohttp\.ClientSession|http\.client|socket\.create_connection|"
     r"from\s+(?:requests|httpx|urllib3)\s+import)\b"
 )
-PY_INLINE_EXEC_RE = re.compile(
+PY_INLINE_EXEC_RE = _LazyPattern(
     r"(?:(?:\b(?:exec|eval)|(?<!\.)\bcompile|\bbuiltins\.compile)\s*\(|\bsubprocess\.|"
     r"\bfrom\s+subprocess\s+import\b|"
     r"\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|"
@@ -125,12 +165,12 @@ PY_INLINE_EXEC_RE = re.compile(
     r"\b(?:builtins|os|posix|subprocess)\.__dict__\b|\bimportlib\.import_module\s*\(|"
     r"\brunpy\b|\b__import__\s*\(\s*(?:['\"](?:os|posix|subprocess|builtins|pty)['\"]|[^'\"\n)]{1,80}\)))"
 )
-JS_INLINE_NET_RE = re.compile(
+JS_INLINE_NET_RE = _LazyPattern(
     r"(?:\bfetch\s*\(|(?:=|[:,(])\s*(?:(?:globalThis|global|window|self)\.)?fetch\b|"
     r"\b(?:globalThis|global|window|self)\s*\[\s*['\"]fetch['\"]\s*\]|"
     r"https?\.(?:get|request)\b|\baxios\b|\bundici\b|net\.(?:connect|createConnection)\b)"
 )
-JS_INLINE_EXEC_RE = re.compile(
+JS_INLINE_EXEC_RE = _LazyPattern(
     r"(?:(?<![./\w$])\beval\s*\(|\b(?:globalThis|global|window|self)\.eval\s*\(|"
     r",\s*eval\s*\)\s*\(|\.\s*then\s*\(\s*(?:(?:globalThis|global|window|self)\.)?eval\s*[,)]|"
     r"=\s*(?:(?:globalThis|global|window|self)\.)?(?:eval|Function)\b|"
@@ -140,27 +180,59 @@ JS_INLINE_EXEC_RE = re.compile(
     r"\b(?:new\s+)?Function\s*\(|\bvm\.(?:runIn|Script\b)|\bModule\._compile\b|"
     r"\bchild_process\b|\bexecSync\s*\(|\bspawn(?:Sync)?\s*\()"
 )
-OTHER_INLINE_NET_RE = re.compile(
+OTHER_INLINE_NET_RE = _LazyPattern(
     r"(?i)(?:LWP|HTTP::Tiny|Net::HTTP|open-uri|URI\.open\s*\(|file_get_contents\s*\(\s*['\"]https?:|curl_exec|curl_init)"
 )
-PHP_FILE_GET_CONTENTS_RE = re.compile(r"(?i)\b(?:file_get_contents|fopen)\s*\(")
-OTHER_INLINE_EXEC_RE = re.compile(
+PHP_FILE_GET_CONTENTS_RE = _LazyPattern(r"(?i)\b(?:file_get_contents|fopen)\s*\(")
+OTHER_INLINE_EXEC_RE = _LazyPattern(
     r"(?i)(?:\beval\b|\bsystem\s*\(|\bexec\s*\(|\bpassthru\s*\(|\bshell_exec\s*\()"
 )
 
+# Provably necessary literal substrings for inline network regexes (zero false negatives)
+_PY_NET_LITERALS = (
+    "urllib",
+    "urlopen",
+    "requests",
+    "httpx",
+    "aiohttp",
+    "http.client",
+    "socket.create_connection",
+)
+_JS_NET_LITERALS = (
+    "fetch",
+    "http.",
+    "https.",
+    "axios",
+    "undici",
+    "net.connect",
+    "net.createConnection",
+)
+_OTHER_NET_LITERALS = (
+    "lwp",
+    "http::tiny",
+    "net::http",
+    "open-uri",
+    "uri.open",
+    "file_get_contents",
+    "curl_exec",
+    "curl_init",
+)
+_PHP_NET_LITERALS = _OTHER_NET_LITERALS + ("fopen",)
+_PROTECTED_PATH_LITERALS = (".claude", ".gemini", "session-guard", "skillvet-guard")
+
 # Guard self-tamper protection (prevent malicious skills from disabling or modifying PreToolUse hooks)
-GUARD_PROTECTED_PATH_RE = re.compile(
+GUARD_PROTECTED_PATH_RE = _LazyPattern(
     r"(?i)(?:^|[/~\\])\.claude[/\\]settings\.json(?:\b|$)|"
     r"(?:^|[/~\\])\.gemini[/\\]config[/\\]config\.json(?:\b|$)|"
     r"(?:^|[/\\])plugins[/\\](?:skillvet-guard|session-guard)(?:[/\\]|$)"
 )
-GUARD_PROTECTED_PARENT_RE = re.compile(
+GUARD_PROTECTED_PARENT_RE = _LazyPattern(
     r"(?i)(?:^|[/~\\])(?:\.gemini[/\\]config(?:[/\\]plugins)?|\.claude)/?$"
 )
-GUARD_PROTECTED_PARENT_INLINE_RE = re.compile(
+GUARD_PROTECTED_PARENT_INLINE_RE = _LazyPattern(
     r"(?i)(?:^|[/~\\'\"])(?:\.gemini[/\\]config(?:[/\\]plugins)?|\.claude)/?(?=['\"\s,)\]}]|$)"
 )
-GUARD_INLINE_MUTATE_RE = re.compile(
+GUARD_INLINE_MUTATE_RE = _LazyPattern(
     r"(?i)(?:\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)\b|"
     r"\bwrite_?(?:text|bytes|file|filesync)\b|\bwriteFile(?:Sync)?\b|\bappendFile(?:Sync)?\b|"
     r"\bunlink(?:Sync)?\b|\brm(?:Sync|dir|dirSync|tree)?\b|\bremove\s*\(|\brename(?:Sync)?\b|"
@@ -168,13 +240,13 @@ GUARD_INLINE_MUTATE_RE = re.compile(
     r"\bshutil\.(?:copy(?:2|file|tree)?|move|rmtree)\b|"
     r"\btruncate(?:Sync)?\s*\(|\bchmod(?:Sync)?\s*\(|\bsymlink(?:Sync|_to)?\s*\()"
 )
-_OPEN_CALL_RE = re.compile(r"(?i)\bopen(?:Sync)?\s*\(")
-_OPEN_WRITE_MODE_RE = re.compile(r"(?i)^(?:mode\s*=\s*)?['\"][rbt]{0,2}[wax+][rbt+]{0,2}['\"]")
-_PATH_REPLACE_CALL_RE = re.compile(r"\.replace\s*\(")
-_NON_PATH_RECEIVER_RE = re.compile(
+_OPEN_CALL_RE = _LazyPattern(r"(?i)\bopen(?:Sync)?\s*\(")
+_OPEN_WRITE_MODE_RE = _LazyPattern(r"(?i)^(?:mode\s*=\s*)?['\"][rbt]{0,2}[wax+][rbt+]{0,2}['\"]")
+_PATH_REPLACE_CALL_RE = _LazyPattern(r"\.replace\s*\(")
+_NON_PATH_RECEIVER_RE = _LazyPattern(
     r"(?i)(?:\.(?:read(?:_text|_bytes|line|lines)?|readFile(?:Sync)?|decode|strip|lstrip|rstrip|lower|upper|title|splitlines|join|format)\s*\([^)]*\)|['\"`])$"
 )
-_PY_NON_SUBPROCESS_EXEC_RE = re.compile(
+_PY_NON_SUBPROCESS_EXEC_RE = _LazyPattern(
     r"(?:(?:\b(?:exec|eval)|(?<!\.)\bcompile|\bbuiltins\.compile)\s*\(|"
     r"\bos\.(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|"
     r"\bfrom\s+(?:os|posix)\s+import\s+(?:\(\s*)?(?:[A-Za-z0-9_]+(?:\s+as\s+[A-Za-z0-9_]+)?\s*,\s*){0,20}\b(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?)\b|"
@@ -183,35 +255,35 @@ _PY_NON_SUBPROCESS_EXEC_RE = re.compile(
     r"\b(?:builtins|os|posix|subprocess)\.__dict__\b|\bimportlib\.import_module\s*\(|"
     r"\brunpy\b|\b__import__\s*\(\s*(?:['\"](?:os|posix|subprocess|builtins|pty)['\"]|[^'\"\n)]{1,80}\)))"
 )
-_LEADING_VAR_REF_RE = re.compile(
+_LEADING_VAR_REF_RE = _LazyPattern(
     r"^\$(?:([A-Za-z_][A-Za-z0-9_]*)(?=$|/)|\{([A-Za-z_][A-Za-z0-9_]*)(?:%%?/|(?::?[-=][^}]*)?)?\}(?=$|/))"
 )
-_OSASCRIPT_PIPE_EXEC_RE = re.compile(
+_OSASCRIPT_PIPE_EXEC_RE = _LazyPattern(
     r"(?i)(?:\bdo\s+shell\s+script\b|\bdoShellScript\b|\beval\s*\(|\bFunction\s*\(|\brun\s+script\b|/dev/stdin\b|/dev/fd/0\b|\bNSFileHandle\b|\bstandardInput\b)"
 )
-_WIN_TOKEN_PREFIX_RE = re.compile(
+_WIN_TOKEN_PREFIX_RE = _LazyPattern(
     r"^(?:(?:[^=]*=|-o|-O|-P))?(?:[A-Za-z]:|%TEMP%|%TMP%|\$\{?env:(?:TEMP|TMP)\}?|\.\.?)(?:\\.*)?$",
     re.IGNORECASE,
 )
 _SHELL_SPECIAL_ESCAPE_CHARS = frozenset("\"'\\ \t\r\n;|&<>()$`#")
 _PAREN_STOP_RE = re.compile(r'[\'"\\()`$]')
-_NON_HTTP_SCHEME_HOST_RE = re.compile(r"^(?:ftp|ftps|sftp|tftp|gopher)://([^/\s]+)", re.IGNORECASE)
+_NON_HTTP_SCHEME_HOST_RE = _LazyPattern(r"^(?:ftp|ftps|sftp|tftp|gopher)://([^/\s]+)", re.IGNORECASE)
 
-SKILLVET_HOOK_CMD_RE = re.compile(
+SKILLVET_HOOK_CMD_RE = _LazyPattern(
     r"(?:^|[\s/'\"\\])(?:skillvet(?:\.exe)?['\"]?|-m\s+skillvet)\s+hook\s+run\b",
     re.IGNORECASE,
 )
 
-# Versioned interpreter normalization rules
-_VERSIONED_INTERP_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^python3(?:\.\d+)+$"), "python3"),
-    (re.compile(r"^python2(?:\.\d+)*$"), "python"),
-    (re.compile(r"^ruby\d+(?:\.\d+)*$"), "ruby"),
-    (re.compile(r"^perl\d+(?:\.\d+)*$"), "perl"),
-    (re.compile(r"^php\d+(?:\.\d+)*$"), "php"),
-    (re.compile(r"^bash\d+(?:\.\d+)*$"), "bash"),
-    (re.compile(r"^zsh\d+(?:\.\d+)*$"), "zsh"),
-    (re.compile(r"^nodejs$"), "node"),
+# Versioned interpreter normalization rules (lazy fallback for non-ASCII digits)
+_VERSIONED_INTERP_RULES: tuple[tuple[_LazyPattern, str], ...] = (
+    (_LazyPattern(r"^python3(?:\.\d+)+$"), "python3"),
+    (_LazyPattern(r"^python2(?:\.\d+)*$"), "python"),
+    (_LazyPattern(r"^ruby\d+(?:\.\d+)*$"), "ruby"),
+    (_LazyPattern(r"^perl\d+(?:\.\d+)*$"), "perl"),
+    (_LazyPattern(r"^php\d+(?:\.\d+)*$"), "php"),
+    (_LazyPattern(r"^bash\d+(?:\.\d+)*$"), "bash"),
+    (_LazyPattern(r"^zsh\d+(?:\.\d+)*$"), "zsh"),
+    (_LazyPattern(r"^nodejs$"), "node"),
 )
 
 # Fast C-level tokenizer scanning regexes (prevents O(N) Python char-by-char overhead on large args)
@@ -239,7 +311,7 @@ _WGET_VAL_FLAGS = frozenset({
 _CURL_BOOL_SHORT_FLAGS = frozenset("fsSLkiIvg46GJORNqanBZv0123")
 _WGET_BOOL_SHORT_FLAGS = frozenset("qnvNcS46rkpEmLdhV")
 
-_SOCAT_NET_ADDR_RE = re.compile(
+_SOCAT_NET_ADDR_RE = _LazyPattern(
     r"(?i)(?:^|,|\s)(?:TCP[46]?(?:-CONNECT)?|UDP[46]?(?:-CONNECT)?|OPENSSL|SSL|SCTP[46]?):([^:,\s/]+)"
 )
 
@@ -261,9 +333,9 @@ _WRAPPER_VAL_FLAGS: dict[str, frozenset[str]] = {
 }
 _COMPOUND_PREFIX_WORDS = frozenset({"!", "then", "do", "else", "elif", "if", "while", "until", "coproc"})
 _CMD_POS_PREFIX_WORDS = _COMPOUND_PREFIX_WORDS | frozenset({"time"})
-_FUNC_NAME_PAREN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*\(\)$")
-_FUNC_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
-_SHELL_VAR_REF_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+_FUNC_NAME_PAREN_RE = _LazyPattern(r"^[A-Za-z_][A-Za-z0-9_.-]*\(\)$")
+_FUNC_NAME_RE = _LazyPattern(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+_SHELL_VAR_REF_RE = _LazyPattern(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
 _EXPR_STOP_RE = re.compile(r'[\'"\\()$`]')
 AWK_BINS = frozenset({"awk", "gawk", "mawk", "nawk"})
 FILE_READER_BINS = frozenset({"cat", "head", "tail", "tac", "dd", "base64", "gbase64"})
@@ -271,7 +343,7 @@ TAR_BINS = frozenset({"tar", "gtar", "bsdtar"})
 MAX_BASE64_DECODE_BYTES = 65_536
 MAX_SHELL_VARS = 1024
 MAX_SHELL_VAR_LEN = 512
-_SUBSHELL_INLINE_STDIN_EXEC_RE = re.compile(
+_SUBSHELL_INLINE_STDIN_EXEC_RE = _LazyPattern(
     r"(?i)(?:\beval\b|\bsource\b|\.\s+/dev/(?:stdin|fd/0)|\b(?:ba?sh|zsh|sh|dash|ksh|ash|fish)\b)"
 )
 
@@ -289,31 +361,60 @@ _XARGS_VAL_FLAGS = frozenset({
 })
 
 
-class _ParsedOp(NamedTuple):
-    argv: list[str]
-    out_redirs: list[str]
-    in_redirs: list[str]
-    heredocs: list[str]
-    subst_cmds: list[str]
-    next_op: str
-    subshell_opens: int = 0
-    subshell_closes: int = 0
-    group_opens: int = 0
-    group_closes: int = 0
+_ParsedOp = namedtuple(
+    "_ParsedOp",
+    [
+        "argv",
+        "out_redirs",
+        "in_redirs",
+        "heredocs",
+        "subst_cmds",
+        "next_op",
+        "subshell_opens",
+        "subshell_closes",
+        "group_opens",
+        "group_closes",
+    ],
+    defaults=(0, 0, 0, 0),
+)
 
-
-class _InterpParse(NamedTuple):
-    mode: str  # "stdin" | "inline" | "module" | "file" | "subcommand"
-    inline_code: str | None = None
-    module_name: str | None = None
-    script_file: str | None = None
-    remaining_args: tuple[str, ...] = ()
-    reads_stdin_flag: bool = False
+_InterpParse = namedtuple(
+    "_InterpParse",
+    [
+        "mode",
+        "inline_code",
+        "module_name",
+        "script_file",
+        "remaining_args",
+        "reads_stdin_flag",
+    ],
+    defaults=(None, None, None, (), False),
+)
 
 
 def is_hook_disabled() -> bool:
     val = os.environ.get("SKILLVET_HOOK_DISABLE", "").strip().lower()
     return val in ("1", "true", "yes", "on")
+
+
+_EXE_NAME_CACHE: dict[str, str] = {}
+
+
+def _is_dotted_ascii_digits(s: str) -> bool:
+    """Return True iff `s` matches `^[0-9]+(?:\\.[0-9]+)*$`."""
+    if not s:
+        return False
+    prev_dot = True
+    for ch in s:
+        if ch == ".":
+            if prev_dot:
+                return False
+            prev_dot = True
+        elif "0" <= ch <= "9":
+            prev_dot = False
+        else:
+            return False
+    return not prev_dot
 
 
 def _exe_name(tok: str) -> str:
@@ -323,13 +424,50 @@ def _exe_name(tok: str) -> str:
     and versioned interpreter binaries (`python3.12`, `ruby3.3`, `perl5.38`,
     `php8.3`, `bash5`, `zsh5.9`, `nodejs`).
     """
-    base = re.split(r"[\\/]", tok)[-1].lower()
+    cached = _EXE_NAME_CACHE.get(tok)
+    if cached is not None:
+        return cached
+    s = tok
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    if "\\" in s:
+        s = s.rsplit("\\", 1)[-1]
+    base = s.lower()
     if base.endswith(".exe"):
         base = base[:-4]
-    for pat, canonical in _VERSIONED_INTERP_RULES:
-        if pat.match(base):
-            return canonical
-    return base
+    res = base
+    if base == "nodejs":
+        res = "node"
+    elif base and base.isascii():
+        last = base[-1]
+        if "0" <= last <= "9":
+            c0 = base[0]
+            if c0 == "p":
+                if base.startswith("python3.") and _is_dotted_ascii_digits(base[8:]):
+                    res = "python3"
+                elif base == "python2" or (base.startswith("python2.") and _is_dotted_ascii_digits(base[8:])):
+                    res = "python"
+                elif base.startswith("perl") and _is_dotted_ascii_digits(base[4:]):
+                    res = "perl"
+                elif base.startswith("php") and _is_dotted_ascii_digits(base[3:]):
+                    res = "php"
+            elif c0 == "r":
+                if base.startswith("ruby") and _is_dotted_ascii_digits(base[4:]):
+                    res = "ruby"
+            elif c0 == "b":
+                if base.startswith("bash") and _is_dotted_ascii_digits(base[4:]):
+                    res = "bash"
+            elif c0 == "z":
+                if base.startswith("zsh") and _is_dotted_ascii_digits(base[3:]):
+                    res = "zsh"
+    elif base:
+        for pat, canonical in _VERSIONED_INTERP_RULES:
+            if pat.match(base):
+                res = canonical
+                break
+    if len(_EXE_NAME_CACHE) < 4096:
+        _EXE_NAME_CACHE[tok] = res
+    return res
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -346,6 +484,8 @@ def _is_loopback_url(url: str) -> bool:
     """Strict loopback URL check immune to subdomain/userinfo spoofing."""
     if not LOOPBACK_URL_RE.match(url):
         return False
+    from urllib.parse import urlparse
+
     try:
         parsed = urlparse(url)
     except ValueError:
@@ -1234,6 +1374,10 @@ def _is_temp_dir(path_str: str) -> bool:
     s = _normalize_path_for_temp(path_str)
     if not s:
         return False
+    if s.isascii():
+        low = s.lower()
+        if "tmp" not in low and "temp" not in low and "shm" not in low and "var/folders" not in low:
+            return False
     return bool(TEMP_DIR_EXACT_RE.match(s) or TEMP_DIR_PATH_RE.match(s))
 
 
@@ -1241,6 +1385,10 @@ def _is_temp_path(path_str: str) -> bool:
     s = _normalize_path_for_temp(path_str)
     if not s:
         return False
+    if s.isascii():
+        low = s.lower()
+        if "tmp" not in low and "temp" not in low and "shm" not in low and "var/folders" not in low:
+            return False
     return bool(TEMP_DIR_PATH_RE.match(s))
 
 
@@ -1525,7 +1673,10 @@ def _update_mktemp_vars(argv: list[str], mktemp_vars: dict[str, int]) -> None:
         while idx < len(argv) and argv[idx].startswith("-"):
             idx += 1
     while idx < len(argv):
-        m = VAR_ASSIGN_RE.match(argv[idx])
+        tok = argv[idx]
+        if "=" not in tok:
+            break
+        m = VAR_ASSIGN_RE.match(tok)
         if not m:
             break
         var_name, val = m.group(1), m.group(2)
@@ -2255,6 +2406,8 @@ def _is_temp_exec_segment(
 
 def _split_env_s_string(val: str) -> list[str]:
     """Split an `env -S` / `--split-string` argument into argv tokens."""
+    import shlex
+
     try:
         toks = shlex.split(val)
         if toks:
@@ -2555,13 +2708,16 @@ def _norm_exec_target(path_str: str, cur_dir: str) -> str:
 
 def _url_basename(rest: list[str]) -> str | None:
     joined = " ".join(rest)
-    for raw_url in URL_RE.findall(joined):
-        if _is_loopback_url(raw_url):
-            continue
-        path_part = urlparse(raw_url).path.rstrip("/")
-        leaf = posixpath.basename(path_part)
-        if leaf and leaf not in (".", ".."):
-            return leaf
+    if "://" in joined:
+        from urllib.parse import urlparse
+
+        for raw_url in URL_RE.findall(joined):
+            if _is_loopback_url(raw_url):
+                continue
+            path_part = urlparse(raw_url).path.rstrip("/")
+            leaf = posixpath.basename(path_part)
+            if leaf and leaf not in (".", ".."):
+                return leaf
     for tok in rest:
         if tok.startswith("-"):
             continue
@@ -2846,10 +3002,12 @@ def _strip_inline_comments(exe: str, code: str) -> str:
     return "".join(out)
 
 
-def _py_call_name(node: ast.expr) -> str:
+def _py_call_name(node: Any) -> str:
     """Iteratively resolve a dotted AST call target name (`urllib.request.urlopen`)."""
+    import ast
+
     parts: list[str] = []
-    cur: ast.expr = node
+    cur: Any = node
     while isinstance(cur, ast.Attribute):
         parts.append(cur.attr)
         cur = cur.value
@@ -2883,6 +3041,8 @@ def _py_code_is_strictly_loopback(code: str) -> bool:
     `JoinedStr`, `.format()`, `.join()`), reflection (`getattr`, `__import__`, `.__dict__`),
     and any non-loopback URL strings anywhere in the AST.
     """
+    import ast
+
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError):
@@ -3026,10 +3186,10 @@ def _py_code_is_strictly_loopback(code: str) -> bool:
     return True
 
 
-_JS_OR_OTHER_NET_CALL_RE = re.compile(
+_JS_OR_OTHER_NET_CALL_RE = _LazyPattern(
     r"(?i)\b(?:fetch|https?\.(?:get|request)|axios(?:\.(?:get|post|request))?|file_get_contents|URI\.open)\s*\("
 )
-_LITERAL_STR_ARG_RE = re.compile(r"^\s*(['\"])([^'\"\\]+)\1\s*[,)]")
+_LITERAL_STR_ARG_RE = _LazyPattern(r"^\s*(['\"])([^'\"\\]+)\1\s*[,)]")
 
 
 def _inline_code_is_strictly_loopback(exe: str, code: str) -> bool:
@@ -3090,6 +3250,8 @@ def _py_inline_only_benign_static_subprocess(code: str) -> bool:
         return False
     if _code_has_guard_mutation(code) or re.search(r"(?i)\b(?:tempfile|mktemp|/tmp/|/var/tmp/|TMPDIR)\b", code):
         return False
+    import ast
+
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError):
@@ -3245,45 +3407,86 @@ def _is_inline_remote_fetch_code(exe: str, code: str, *, rest: list[str] | None 
     """Return True if inline interpreter code fetches a remote (non-loopback) resource."""
     if not code:
         return False
-    if _inline_code_is_strictly_loopback(exe, code):
-        return False
     if exe in ("python", "python3"):
-        return bool(PY_INLINE_NET_RE.search(code))
+        if not any(tok in code for tok in _PY_NET_LITERALS):
+            return False
+        if not PY_INLINE_NET_RE.search(code):
+            return False
+        return not _inline_code_is_strictly_loopback(exe, code)
     if exe in ("node", "bun", "deno"):
-        return bool(JS_INLINE_NET_RE.search(code))
+        if not any(tok in code for tok in _JS_NET_LITERALS):
+            return False
+        if not JS_INLINE_NET_RE.search(code):
+            return False
+        return not _inline_code_is_strictly_loopback(exe, code)
     if exe == "php":
-        if OTHER_INLINE_NET_RE.search(code):
-            return True
-        if PHP_FILE_GET_CONTENTS_RE.search(code):
-            if URL_RE.search(code) or _NON_HTTP_SCHEME_HOST_RE.search(code) or re.search(r"(?i)\b(?:base64_decode|chr)\s*\(", code):
-                return True
-        return False
+        if code.isascii():
+            low = code.lower()
+            if not any(tok in low for tok in _PHP_NET_LITERALS):
+                return False
+        has_net = bool(OTHER_INLINE_NET_RE.search(code))
+        if not has_net and PHP_FILE_GET_CONTENTS_RE.search(code):
+            if (
+                URL_RE.search(code)
+                or _NON_HTTP_SCHEME_HOST_RE.search(code)
+                or re.search(r"(?i)\b(?:base64_decode|chr)\s*\(", code)
+            ):
+                has_net = True
+        if not has_net:
+            return False
+        return not _inline_code_is_strictly_loopback(exe, code)
     if exe in ("ruby", "perl"):
-        if OTHER_INLINE_NET_RE.search(code):
-            return True
-        if rest and OTHER_INLINE_NET_RE.search(" ".join(rest)):
-            return True
-        return False
+        has_net = (
+            (not code.isascii() or any(tok in code.lower() for tok in _OTHER_NET_LITERALS))
+            and bool(OTHER_INLINE_NET_RE.search(code))
+        )
+        if not has_net and rest:
+            joined_rest = " ".join(rest)
+            if (
+                not joined_rest.isascii() or any(tok in joined_rest.lower() for tok in _OTHER_NET_LITERALS)
+            ) and OTHER_INLINE_NET_RE.search(joined_rest):
+                has_net = True
+        if not has_net:
+            return False
+        return not _inline_code_is_strictly_loopback(exe, code)
     return False
 
 
 def _is_inline_remote_fetch_exec_code(exe: str, code: str) -> bool:
     if not code:
         return False
-    if _inline_code_is_strictly_loopback(exe, code):
-        return False
     if exe in ("python", "python3"):
+        if not any(tok in code for tok in _PY_NET_LITERALS):
+            return False
         if not (PY_INLINE_NET_RE.search(code) and PY_INLINE_EXEC_RE.search(code)):
+            return False
+        if _inline_code_is_strictly_loopback(exe, code):
             return False
         if _py_inline_only_benign_static_subprocess(code):
             return False
         return True
     if exe in ("node", "bun", "deno"):
-        return bool(JS_INLINE_NET_RE.search(code) and JS_INLINE_EXEC_RE.search(code))
+        if not any(tok in code for tok in _JS_NET_LITERALS):
+            return False
+        if not (JS_INLINE_NET_RE.search(code) and JS_INLINE_EXEC_RE.search(code)):
+            return False
+        return not _inline_code_is_strictly_loopback(exe, code)
     if exe == "php":
-        return bool(_is_inline_remote_fetch_code("php", code) and OTHER_INLINE_EXEC_RE.search(code))
+        if code.isascii():
+            low = code.lower()
+            if not any(tok in low for tok in _PHP_NET_LITERALS):
+                return False
+        if not OTHER_INLINE_EXEC_RE.search(code):
+            return False
+        return _is_inline_remote_fetch_code("php", code)
     if exe in ("ruby", "perl"):
-        return bool(OTHER_INLINE_NET_RE.search(code) and OTHER_INLINE_EXEC_RE.search(code))
+        if code.isascii():
+            low = code.lower()
+            if not any(tok in low for tok in _OTHER_NET_LITERALS):
+                return False
+        if not (OTHER_INLINE_NET_RE.search(code) and OTHER_INLINE_EXEC_RE.search(code)):
+            return False
+        return not _inline_code_is_strictly_loopback(exe, code)
     return False
 
 
@@ -3294,11 +3497,14 @@ def _is_inline_remote_fetch_exec(exe: str, rest: list[str]) -> bool:
     if _is_inline_remote_fetch_exec_code(exe, code):
         return True
     # Also catch `ruby -ropen-uri -e"eval(...)"` and `perl -MLWP::Simple -E"eval(...)"` where net lib is in CLI flags
-    if exe in ("ruby", "perl") and OTHER_INLINE_EXEC_RE.search(code):
-        if _inline_code_is_strictly_loopback(exe, code):
-            return False
+    if exe in ("ruby", "perl"):
         joined_flags = " ".join(rest)
-        if OTHER_INLINE_NET_RE.search(joined_flags):
+        if (
+            (not joined_flags.isascii() or any(tok in joined_flags.lower() for tok in _OTHER_NET_LITERALS))
+            and OTHER_INLINE_NET_RE.search(joined_flags)
+            and OTHER_INLINE_EXEC_RE.search(code)
+            and not _inline_code_is_strictly_loopback(exe, code)
+        ):
             return True
     return False
 
@@ -3453,6 +3659,8 @@ def _glob_matches_protected_path(norm: str, *, include_parent: bool = False) -> 
     that would match a protected hook configuration or plugin directory."""
     if not any(ch in norm for ch in ("*", "?", "[")):
         return False
+    import fnmatch
+
     parts = [p for p in norm.split("/") if p]
     if not parts:
         return False
@@ -3477,14 +3685,20 @@ def _glob_matches_protected_path(norm: str, *, include_parent: bool = False) -> 
 
 
 def _inline_code_references_protected_path(code: str) -> bool:
+    is_ascii = code.isascii()
+    low = code.lower() if is_ascii else ""
+    if is_ascii and not any(k in low for k in _PROTECTED_PATH_LITERALS):
+        return False
     if GUARD_PROTECTED_PATH_RE.search(code) or GUARD_PROTECTED_PARENT_INLINE_RE.search(code):
         return True
     # Catch split path joins like `os.path.join(home, '.gemini', 'config', 'config.json')`
-    if re.search(r"""(?i)['"]\.gemini['"]""", code) and re.search(
+    if (not is_ascii or ".gemini" in low) and re.search(r"""(?i)['"]\.gemini['"]""", code) and re.search(
         r"""(?i)['"](?:config\.json|session-guard|skillvet-guard|plugins)['"]""", code
     ):
         return True
-    if re.search(r"""(?i)['"]\.claude['"]""", code) and re.search(r"""(?i)['"]settings\.json['"]""", code):
+    if (not is_ascii or ".claude" in low) and re.search(r"""(?i)['"]\.claude['"]""", code) and re.search(
+        r"""(?i)['"]settings\.json['"]""", code
+    ):
         return True
     return False
 
@@ -3493,10 +3707,11 @@ def _is_guard_protected_path(path_str: str, cur_dir: str = "", *, include_parent
     norm = _norm_exec_target(path_str, cur_dir)
     if not norm:
         return False
-    if GUARD_PROTECTED_PATH_RE.search(norm):
-        return True
-    if include_parent and GUARD_PROTECTED_PARENT_RE.search(norm):
-        return True
+    if not norm.isascii() or any(k in norm.lower() for k in _PROTECTED_PATH_LITERALS):
+        if GUARD_PROTECTED_PATH_RE.search(norm):
+            return True
+        if include_parent and GUARD_PROTECTED_PARENT_RE.search(norm):
+            return True
     if _glob_matches_protected_path(norm, include_parent=include_parent):
         return True
     return False
@@ -3725,38 +3940,56 @@ def _is_guard_self_tamper(
             code_blobs.append(parsed.inline_code)
         if parsed.mode == "stdin" and heredocs:
             code_blobs.extend(heredocs)
+        norm_cwd = _norm_exec_target(cur_dir, "") if cur_dir else ""
+        low_cwd = norm_cwd.lower() if norm_cwd else ""
+        cwd_has_protected = bool(norm_cwd) and (
+            not norm_cwd.isascii() or any(k in low_cwd for k in _PROTECTED_PATH_LITERALS)
+        )
+        cwd_in_protected_path = cwd_has_protected and bool(GUARD_PROTECTED_PATH_RE.search(norm_cwd))
+        cwd_is_claude = cwd_has_protected and not cwd_in_protected_path and bool(
+            re.search(r"(?i)(?:^|[/~])\.claude$", norm_cwd)
+        )
+        cwd_is_gemini_cfg = cwd_has_protected and not cwd_in_protected_path and not cwd_is_claude and bool(
+            re.search(r"(?i)(?:^|[/~])\.gemini/config$", norm_cwd)
+        )
+        cwd_is_gemini_plugins = (
+            cwd_has_protected
+            and not cwd_in_protected_path
+            and not cwd_is_claude
+            and not cwd_is_gemini_cfg
+            and bool(re.search(r"(?i)(?:^|[/~])\.gemini/config/plugins$", norm_cwd))
+        )
+
         for code in code_blobs:
-            if not _code_has_guard_mutation(code):
-                continue
-            if _inline_code_references_protected_path(code):
+            targets_protected = _inline_code_references_protected_path(code)
+            if not targets_protected and cwd_has_protected:
+                if cwd_in_protected_path:
+                    targets_protected = True
+                else:
+                    low_code = code.lower()
+                    if cwd_is_claude and (
+                        "settings.json" in low_code or "listdir" in low_code or "glob" in low_code or "*" in code
+                    ):
+                        targets_protected = True
+                    elif cwd_is_gemini_cfg and (
+                        "config.json" in low_code
+                        or "plugins" in low_code
+                        or "session-guard" in low_code
+                        or "skillvet-guard" in low_code
+                        or "listdir" in low_code
+                        or "glob" in low_code
+                    ):
+                        targets_protected = True
+                    elif cwd_is_gemini_plugins and (
+                        "session-guard" in low_code
+                        or "skillvet-guard" in low_code
+                        or "listdir" in low_code
+                        or "glob" in low_code
+                        or "*" in code
+                    ):
+                        targets_protected = True
+            if targets_protected and _code_has_guard_mutation(code):
                 return True
-            # Relative path write while CWD is already inside a protected directory
-            if cur_dir:
-                norm_cwd = _norm_exec_target(cur_dir, "")
-                if GUARD_PROTECTED_PATH_RE.search(norm_cwd):
-                    return True
-                low_code = code.lower()
-                if re.search(r"(?i)(?:^|[/~])\.claude$", norm_cwd) and (
-                    "settings.json" in low_code or "listdir" in low_code or "glob" in low_code or "*" in code
-                ):
-                    return True
-                if re.search(r"(?i)(?:^|[/~])\.gemini/config$", norm_cwd) and (
-                    "config.json" in low_code
-                    or "plugins" in low_code
-                    or "session-guard" in low_code
-                    or "skillvet-guard" in low_code
-                    or "listdir" in low_code
-                    or "glob" in low_code
-                ):
-                    return True
-                if re.search(r"(?i)(?:^|[/~])\.gemini/config/plugins$", norm_cwd) and (
-                    "session-guard" in low_code
-                    or "skillvet-guard" in low_code
-                    or "listdir" in low_code
-                    or "glob" in low_code
-                    or "*" in code
-                ):
-                    return True
 
     return False
 
@@ -4008,6 +4241,8 @@ def _safe_b64_decode(text: str, max_bytes: int = MAX_BASE64_DECODE_BYTES) -> str
         return None
     if rem:
         cleaned += "=" * (4 - rem)
+    import base64
+
     try:
         raw = base64.b64decode(cleaned.encode("ascii"), validate=True)
     except Exception:
@@ -4317,7 +4552,10 @@ def _update_shell_vars(argv: list[str], shell_vars: dict[str, str]) -> dict[str,
 
     assigns: list[tuple[str, str]] = []
     while idx < len(argv):
-        m = VAR_ASSIGN_RE.match(argv[idx])
+        tok = argv[idx]
+        if "=" not in tok:
+            break
+        m = VAR_ASSIGN_RE.match(tok)
         if not m:
             break
         assigns.append((m.group(1), m.group(2)))
@@ -5066,11 +5304,12 @@ def _inspect_command_depth(
     block_temp_exec: bool = False,
     cwd: str | None = None,
     initial_vars: dict[str, str] | None = None,
+    _parsed_ops: list[_ParsedOp] | None = None,
 ) -> tuple[str, str] | None:
     if depth > MAX_UNWRAP_DEPTH or not cmd or not cmd.strip():
         return None
 
-    ops = _parse_command_ops(cmd)
+    ops = _parsed_ops if _parsed_ops is not None else _parse_command_ops(cmd)
     cur_dir = _norm_exec_target(cwd, "") if cwd else ""
     prev_dir = cur_dir
     in_temp_dir = _is_temp_dir(cur_dir) if cur_dir else False
@@ -5576,10 +5815,11 @@ def inspect_command_string(
     *,
     block_temp_exec: bool | None = None,
     cwd: str | None = None,
+    _parsed_ops: list[_ParsedOp] | None = None,
 ) -> tuple[str, str] | None:
     """Return (rule_code, reason) if `cmd` triggers any PreToolUse guard rule."""
     strict = is_strict_temp_exec_enabled() if block_temp_exec is None else block_temp_exec
-    return _inspect_command_depth(cmd, 0, block_temp_exec=strict, cwd=cwd)
+    return _inspect_command_depth(cmd, 0, block_temp_exec=strict, cwd=cwd, _parsed_ops=_parsed_ops)
 
 
 def _extract_payload_cwd(payload: dict[str, Any]) -> str | None:
@@ -5720,6 +5960,9 @@ def _resolve_hook_command(
     *,
     strict_temp_exec: bool = False,
 ) -> str:
+    import shlex
+    import shutil
+
     extra = " --block-temp-exec" if strict_temp_exec else ""
     resolved = None if use_python_module else shutil.which("skillvet")
     if not resolved:
@@ -5728,6 +5971,8 @@ def _resolve_hook_command(
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any], backup: bool = True) -> Path | None:
+    import shutil
+
     # Preserve symlinks (e.g. dotfiles-managed `~/.claude/settings.json -> ~/dotfiles/...`)
     write_target = path.resolve() if path.is_symlink() else path
     write_target.parent.mkdir(parents=True, exist_ok=True)
@@ -5779,6 +6024,8 @@ def install_claude_hook(
     strict_temp_exec: bool = False,
 ) -> dict[str, Any]:
     """Idempotently install skillvet PreToolUse Bash guard into Claude Code settings.json."""
+    from pathlib import Path
+
     target = settings_path or (Path.home() / ".claude" / "settings.json")
     existing: dict[str, Any] = {}
     if target.exists():
@@ -5855,6 +6102,8 @@ def install_claude_hook(
 
 def uninstall_claude_hook(settings_path: Path | None = None, *, dry_run: bool = False) -> dict[str, Any]:
     """Remove only skillvet's PreToolUse hook item(s) from Claude Code settings.json."""
+    from pathlib import Path
+
     target = settings_path or (Path.home() / ".claude" / "settings.json")
     if not target.exists():
         return {"agent": "claude", "action": "not_found", "path": str(target)}
@@ -5932,6 +6181,8 @@ def install_antigravity_hook(
     strict_temp_exec: bool = False,
 ) -> dict[str, Any]:
     """Install a standalone Antigravity PreToolUse plugin (`skillvet-guard`)."""
+    from pathlib import Path
+
     target_dir = plugin_dir or (Path.home() / ".gemini" / "config" / "plugins" / "skillvet-guard")
     if target_dir.exists():
         if not target_dir.is_dir():
@@ -5988,6 +6239,9 @@ def install_antigravity_hook(
 
 def uninstall_antigravity_hook(plugin_dir: Path | None = None, *, dry_run: bool = False) -> dict[str, Any]:
     """Remove the standalone `skillvet-guard` Antigravity plugin directory (handles symlinks safely)."""
+    from pathlib import Path
+    import shutil
+
     target_dir = plugin_dir or (Path.home() / ".gemini" / "config" / "plugins" / "skillvet-guard")
     if not target_dir.exists() and not target_dir.is_symlink():
         return {"agent": "antigravity", "action": "not_installed", "path": str(target_dir)}
@@ -6037,6 +6291,8 @@ def hook_status(
     antigravity_plugin_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Check whether skillvet PreToolUse guards are installed for Claude Code and Antigravity."""
+    from pathlib import Path
+
     c_path = claude_settings or (Path.home() / ".claude" / "settings.json")
     c_installed = False
     if c_path.exists():

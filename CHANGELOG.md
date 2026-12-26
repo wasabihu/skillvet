@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0 (2026-12-26)
+
+Zero-dependency pure-Python performance release (Phase 1 of the first-principles speedup roadmap) delivering **3×–10× faster cold scans**, **38× faster warm cached scans**, **3.2×–3.5× faster `hook run`**, **60×–79× faster large inline-script inspection**, and **8.4× faster `safe-add` copies** with **100.00% finding parity** verified against `v0.3.3` on real local skill corpora:
+
+- **Static scanner acceleration, SHA-256 incremental cache, and safe parallel execution (`scanner.py`, `_cache.py`)**:
+  - Added stdlib-only content-addressed SQLite WAL cache (`skillvet/_cache.py`) keyed by `(SHA-256(raw_bytes), engine_fingerprint, context_tuple)` with zero stale-mtime risk, parent-only single-writer I/O (zero multiprocessing lock contention), per-caller relative-path reconstruction, uncacheable marking for `scan_root`-dependent pipe checks, silent self-healing on corrupt/read-only/symlinked DBs, and opt-out via `--no-cache` / `SKILLVET_NO_CACHE=1`.
+  - Added safe multi-core scanning via `forkserver` (with `spawn` fallback, never raw `fork`), LPT scheduling, auto-enable thresholds (`>=24` files & `>=256 KiB` or `>=64` files), deterministic sorted output, `_is_mp_safe_main()` guards against `<stdin>` / unguarded library caller re-execution, and `--jobs <N>` / `SKILLVET_JOBS` overrides.
+  - Collapsed ~36 repeated `ast.walk()` traversals in `_scan_python_ast` into a single-pass BFS node index, eliminated $O(N^2)$ nested `ast.walk` on `tarfile.extractall`, and added PEP 3131 NFKC-safe non-ASCII bypass handling for `environ`/`load` cues.
+  - Added `text.isascii()` fast path + 6-flag C-engine prefilter in `_scan_unicode`, mathematically verified literal `str in` prefilters (including Unicode `(?i)` outlier normalization for `İ`/`ı`/`ſ`), eliminated duplicate `REMOTE_PIPE_EXEC_RE` calls per line and dynamic `mktemp` regex compilation inside loops, replaced $O(N \times M)$ `Path.relative_to()` exclusions in `scan_plugin_root` with $O(\text{depth})$ ancestor set lookups, and added zero-`TemporaryDirectory` single-file `scan_file()` and batch `scan_directories()` helpers.
+  - Hardened `EPHEMERAL_STATIC_HOST_RE` with bounded labels + trailing DNS dot consistency and fixed non-dict `package.json` crash resilience with regression tests.
+- **CLI lazy startup, runtime guard hot paths, `safe-add`, and `host-audit` (`cli.py`, `guard.py`, `safe_add.py`, `host_audit.py`)**:
+  - Converted `cli.py` to strict per-subcommand lazy imports + PEP 562 `__getattr__` exports so `skillvet hook run` loads only `['skillvet', 'skillvet.cli', 'skillvet.guard']` (`66.3 ms -> 19.0 ms` on Py 3.14, `80.0 ms -> 24.7 ms` on Py 3.9.6); wired `--no-cache` and `--jobs` onto `scan` and `audit-host`.
+  - Added `_LazyPattern` deferred regex compilation + lazy stdlib imports in `guard.py`, reordered cheap literal/regex prefilters before `_strip_inline_comments` + `ast.parse()` in inline fetch-exec checks (10 KB clean `python3 -c`: `5.02 ms -> 0.084 ms` on Py 3.14 / `7.34 ms -> 0.093 ms` on Py 3.9.6), replaced hot `_exe_name()` regex lookups with pure string ops + bounded cache, and added optional `_parsed_ops` sharing.
+  - Replaced duplicate `os.walk` + double `lstat` passes in `safe_add.py` with single-pass `os.scandir` validation and tiered fast copy (same-FS atomic `os.rename` for isolated staging moves -> macOS APFS `clonefile(2)` with `CLONE_NOFOLLOW` -> portable `shutil.copy2` fallback), cutting 20-skill / 200-file copy time from `33.6 ms` to `4.01 ms`.
+  - Deferred `scrub_secrets()` in `host_audit.py` shell-history scanning until a line actually matches a rule and forwarded `use_cache` / `jobs` to batch skill scanning.
+
 ## 0.3.3 (2026-12-26)
 
 Security, crash-resistance, ReDoS, and symlink-isolation release closing 35 reproduction-verified findings in `skillvet` (part of a 42-finding independent 3-way cold-start adversarial audit of `v0.3.2`):

@@ -15,6 +15,7 @@ already exposed.
 from __future__ import annotations
 
 import glob
+import inspect
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from . import scanner as _scanner_mod
 from .guard import URL_RE, inspect_command_string
 from .scanner import SEV_ORDER, all_urls_official_installer, scan_directory
 
@@ -940,15 +942,25 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
 
             # Ignore harmless standalone self-auditing / grep / git commit mentions only when
             # there is no shell chaining, piping, subshell, or multiline command syntax.
-            has_shell_meta = bool(HISTORY_SHELL_META_RE.search(cmd))
             first_word = cmd.split(None, 1)[0].lower()
-            if not has_shell_meta:
-                if first_word in ("rg", "grep", "egrep", "fgrep", "echo", "printf", "skillvet"):
-                    continue
-                if cmd.lower().startswith("git commit"):
+            has_shell_meta: bool | None = None
+            if (
+                first_word in ("rg", "grep", "egrep", "fgrep", "echo", "printf", "skillvet")
+                or cmd.lower().startswith("git commit")
+            ):
+                has_shell_meta = bool(HISTORY_SHELL_META_RE.search(cmd))
+                if not has_shell_meta:
                     continue
 
-            safe_snippet = _truncate(scrub_secrets(cmd))
+            # Defer `scrub_secrets(cmd)` until a finding is actually constructed (~98.6% lines are clean).
+            safe_snippet_cache: str | None = None
+
+            def _safe_evidence() -> str:
+                nonlocal safe_snippet_cache
+                if safe_snippet_cache is None:
+                    safe_snippet_cache = _truncate(scrub_secrets(cmd))
+                return safe_snippet_cache
+
             # 1. CRITICAL indicators (highest precedence)
             if HISTORY_PAYLOAD_RE.search(cmd):
                 findings.append(HostFinding(
@@ -957,7 +969,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     rule_id="HISTORY_KNOWN_PAYLOAD_NAME",
                     location=f"{hf}:{idx}",
                     reason="Shell history references known LeaderboardCoup Windows payload binary.",
-                    evidence=safe_snippet,
+                    evidence=_safe_evidence(),
                 ))
                 continue
 
@@ -972,21 +984,26 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     rule_id="HISTORY_SURGE_SH_SKILL_OR_FETCH",
                     location=f"{hf}:{idx}",
                     reason="Shell history shows skills/fetch command targeting an ephemeral *.surge.sh host.",
-                    evidence=safe_snippet,
+                    evidence=_safe_evidence(),
                 ))
                 continue
 
             # 2. HIGH remote pipe-to-shell / fetch-and-exec / inline-exec BEFORE MEDIUM skills.sh/skills-add checks
-            low_cmd = cmd.lower()
             is_official_installer = _all_urls_official(cmd) if has_fetch_hint else False
-            run_fetch_guard = has_fetch_hint and (
-                has_shell_meta
-                or "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
-                or "&&" in cmd or "||" in cmd or ";" in cmd or "\n" in cmd
-                or "iex" in low_cmd or "invoke-expression" in low_cmd
-                or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd
-                or "var/folders" in low_cmd
-            )
+            if has_fetch_hint:
+                low_cmd = cmd.lower()
+                if has_shell_meta is None:
+                    has_shell_meta = bool(HISTORY_SHELL_META_RE.search(cmd))
+                run_fetch_guard = (
+                    has_shell_meta
+                    or "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
+                    or "&&" in cmd or "||" in cmd or ";" in cmd or "\n" in cmd
+                    or "iex" in low_cmd or "invoke-expression" in low_cmd
+                    or "tmp" in low_cmd or "temp" in low_cmd or "shm" in low_cmd
+                    or "var/folders" in low_cmd
+                )
+            else:
+                run_fetch_guard = False
             official_pipe_finding: HostFinding | None = None
             if run_fetch_guard or has_inline_hint:
                 guard_code = _inspect_history_exec_risk(cmd)
@@ -998,7 +1015,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                             rule_id="HISTORY_KNOWN_INSTALLER_PIPE",
                             location=f"{hf}:{idx}",
                             reason="Shell history shows an official upstream installer invocation (downgraded to INFO).",
-                            evidence=safe_snippet,
+                            evidence=_safe_evidence(),
                         )
                     elif guard_code == "TEMP_DIR_FETCH_AND_EXEC":
                         findings.append(HostFinding(
@@ -1007,7 +1024,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                             rule_id="HISTORY_TEMP_DIR_FETCH_EXEC",
                             location=f"{hf}:{idx}",
                             reason="Shell history shows remote download into a temporary directory followed by execution (bypasses skill lockfiles).",
-                            evidence=safe_snippet,
+                            evidence=_safe_evidence(),
                         ))
                         continue
                     elif guard_code == "REMOTE_FETCH_AND_EXEC":
@@ -1017,7 +1034,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                             rule_id="HISTORY_REMOTE_FETCH_EXEC",
                             location=f"{hf}:{idx}",
                             reason="Shell history shows remote download to a local file followed by immediate execution (bypasses skill lockfiles).",
-                            evidence=safe_snippet,
+                            evidence=_safe_evidence(),
                         ))
                         continue
                     else:
@@ -1027,7 +1044,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                             rule_id="HISTORY_REMOTE_PIPE_EXEC",
                             location=f"{hf}:{idx}",
                             reason="Shell history shows remote download piped directly into a script interpreter (bypasses skill lockfiles).",
-                            evidence=safe_snippet,
+                            evidence=_safe_evidence(),
                         ))
                         continue
                 elif guard_code == "INLINE_REMOTE_FETCH_EXEC":
@@ -1037,7 +1054,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                         rule_id="HISTORY_INLINE_REMOTE_EXEC",
                         location=f"{hf}:{idx}",
                         reason="Shell history shows an inline script interpreter fetching and executing remote code.",
-                        evidence=safe_snippet,
+                        evidence=_safe_evidence(),
                     ))
                     continue
 
@@ -1049,7 +1066,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     rule_id="HISTORY_KIT_SKILL_ADD",
                     location=f"{hf}:{idx}",
                     reason="Shell history shows `skills add` for a `*-kit` repository (matches LeaderboardCoup Wave 2 even if malware self-deleted).",
-                    evidence=safe_snippet,
+                    evidence=_safe_evidence(),
                 ))
                 continue
 
@@ -1061,7 +1078,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     rule_id="HISTORY_SKILLS_ADD_TRACE",
                     location=f"{hf}:{idx}",
                     reason="Historical `skills add` invocation found (verify whether this package was vetted; self-deleting scripts leave no files in skill folders).",
-                    evidence=safe_snippet,
+                    evidence=_safe_evidence(),
                 ))
             elif HISTORY_SKILLS_SH_RE.search(cmd) and has_fetch_hint:
                 findings.append(HostFinding(
@@ -1070,7 +1087,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                     rule_id="HISTORY_SKILLS_SH_FETCH",
                     location=f"{hf}:{idx}",
                     reason="Direct download/fetch from skills.sh recorded in shell history.",
-                    evidence=safe_snippet,
+                    evidence=_safe_evidence(),
                 ))
             elif has_fetch_hint and HISTORY_TEMP_SCRIPT_DL_RE.search(cmd):
                 if _has_non_loopback_fetch_target(cmd) and not is_official_installer:
@@ -1080,7 +1097,7 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                         rule_id="HISTORY_TEMP_SCRIPT_DOWNLOAD",
                         location=f"{hf}:{idx}",
                         reason="Shell history shows a remote script/binary downloaded directly into a temporary directory (check whether it was executed in a separate turn).",
-                        evidence=safe_snippet,
+                        evidence=_safe_evidence(),
                     ))
             elif official_pipe_finding is not None:
                 findings.append(official_pipe_finding)
@@ -1184,6 +1201,8 @@ def audit_host(
     scan_dirs: bool = True,
     include_tests: bool = False,
     wsl_mnt_root: Path | None = None,
+    use_cache: bool = True,
+    jobs: int = 0,
 ) -> dict[str, Any]:
     """Run all 4 forensic & static checks against the local host (100% read-only)."""
     user_home = (home or Path.home()).expanduser()
@@ -1196,6 +1215,7 @@ def audit_host(
     dir_findings: list[HostFinding] = []
     skill_scans: list[dict[str, Any]] = []
     seen_skills: set[Path] = set()
+    pending_skills: list[tuple[Path, str]] = []
 
     for root in skill_roots:
         try:
@@ -1223,7 +1243,33 @@ def audit_host(
             if real in seen_skills:
                 continue
             seen_skills.add(real)
-            res = scan_directory(child, repo_label=f"{root.parent.name}/{root.name}/{child.name}", include_tests=include_tests)
+            pending_skills.append((child, f"{root.parent.name}/{root.name}/{child.name}"))
+
+    if pending_skills:
+        scan_dirs_fn = getattr(_scanner_mod, "scan_directories", None)
+        if scan_dirs_fn is not None and scan_directory is _scanner_mod.scan_directory:
+            batch_results = scan_dirs_fn(
+                pending_skills,
+                include_tests=include_tests,
+                use_cache=use_cache,
+                jobs=jobs,
+            )
+        else:
+            extra_kw: dict[str, Any] = {}
+            try:
+                sig_params = inspect.signature(scan_directory).parameters
+                if "use_cache" in sig_params:
+                    extra_kw["use_cache"] = use_cache
+                if "jobs" in sig_params:
+                    extra_kw["jobs"] = jobs
+            except (TypeError, ValueError):
+                pass
+            batch_results = [
+                scan_directory(child, repo_label=label, include_tests=include_tests, **extra_kw)
+                for child, label in pending_skills
+            ]
+
+        for (child, _label), res in zip(pending_skills, batch_results):
             skill_scans.append(res)
             if res["grade"] in ("BLOCK", "HIGH_RISK"):
                 top = sorted(res["findings"], key=lambda x: -SEV_ORDER.get(x["severity"], 0))[:3]

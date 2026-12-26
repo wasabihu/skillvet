@@ -22,18 +22,21 @@ Flow:
 from __future__ import annotations
 
 from collections import Counter
+import ctypes
 import os
 import re
 import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
+from . import scanner as _scanner_mod
 from ._fs_boundary import check_contained_symlink
 from .scanner import discover_skill_roots, scan_directory, scan_plugin_root
 
@@ -290,8 +293,65 @@ def _validate_internal_symlink(
     return res.raw_target
 
 
-def _validate_copy_source_tree(src_root: Path, *, boundary_root: Path | None = None) -> Path:
-    """Validate `src_root` containment and every entry (symlinks & special files) before copying."""
+class _ValidatedTree(NamedTuple):
+    src_real: Path
+    has_git: bool
+    has_multi_hardlink: bool
+    symlinks: tuple[tuple[Path, str, bool], ...]
+
+
+_CLONE_NOFOLLOW = 0x0001
+_LIBSYSTEM_CLONEFILE: Any = None
+_LIBSYSTEM_CLONEFILE_CHECKED = False
+
+
+def _get_apfs_clonefile() -> Any:
+    """Lazily resolve macOS libc `clonefile(2)` (returns None on non-macOS or failure)."""
+    global _LIBSYSTEM_CLONEFILE, _LIBSYSTEM_CLONEFILE_CHECKED
+    if _LIBSYSTEM_CLONEFILE_CHECKED:
+        return _LIBSYSTEM_CLONEFILE
+    _LIBSYSTEM_CLONEFILE_CHECKED = True
+    if sys.platform != "darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        fn = lib.clonefile
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        _LIBSYSTEM_CLONEFILE = fn
+    except (OSError, AttributeError):
+        _LIBSYSTEM_CLONEFILE = None
+    return _LIBSYSTEM_CLONEFILE
+
+
+def _try_apfs_clonefile(src: Path, dst: Path) -> bool:
+    """Attempt copy-on-write APFS clone with `CLONE_NOFOLLOW`; returns False on any error."""
+    fn = _get_apfs_clonefile()
+    if fn is None:
+        return False
+    try:
+        rc = fn(os.fsencode(str(src)), os.fsencode(str(dst)), _CLONE_NOFOLLOW)
+    except (OSError, ValueError, TypeError):
+        return False
+    return rc == 0
+
+
+def _clone_or_copy2(src: str, dst: str, *, follow_symlinks: bool = True) -> str:
+    """Copy a single regular file using APFS `clonefile` when safe, falling back to `shutil.copy2`."""
+    fn = _get_apfs_clonefile()
+    if fn is not None:
+        try:
+            st = os.lstat(src)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                if fn(os.fsencode(src), os.fsencode(dst), _CLONE_NOFOLLOW) == 0:
+                    return dst
+        except (OSError, ValueError, TypeError):
+            pass
+    return shutil.copy2(src, dst, follow_symlinks=follow_symlinks)
+
+
+def _inspect_copy_source_tree(src_root: Path, *, boundary_root: Path | None = None) -> _ValidatedTree:
+    """Single-pass `os.scandir` validation of `src_root` containment, symlinks, hardlinks, and special files."""
     try:
         src_real = src_root.resolve()
     except (OSError, RuntimeError) as exc:
@@ -317,30 +377,89 @@ def _validate_copy_source_tree(src_root: Path, *, boundary_root: Path | None = N
     if not src_real.is_dir():
         raise SafeAddError(f"Skill source root is not a valid directory: {src_root}")
 
-    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
-        cur = Path(dirpath)
-        rel_dir = cur.relative_to(src_root)
-        dirnames[:] = [d for d in dirnames if d != ".git"]
+    has_git = False
+    has_multi_hardlink = False
+    symlinks: list[tuple[Path, str, bool]] = []
+    stack: list[tuple[Path, Path]] = [(src_root, Path("."))]
 
-        for dname in list(dirnames):
-            dp = cur / dname
-            if dp.is_symlink():
-                _validate_internal_symlink(dp, rel_dir, src_real, "directory")
-                dirnames.remove(dname)
+    while stack:
+        cur, rel_dir = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError as exc:
+            raise SafeAddError(f"Failed to inspect source directory `{cur}`: {exc}") from exc
 
-        for fname in filenames:
-            fp = cur / fname
-            if fp.is_symlink():
-                _validate_internal_symlink(fp, rel_dir, src_real, "file")
-            else:
+        for entry in entries:
+            name = entry.name
+            if name == ".git":
+                has_git = True
+                continue
+            entry_path = cur / name
+            rel_entry = rel_dir / name if rel_dir != Path(".") else Path(name)
+            try:
+                is_sym = entry.is_symlink()
+            except OSError as exc:
+                raise SafeAddError(f"Failed to inspect source entry `{entry_path}`: {exc}") from exc
+            if is_sym:
                 try:
-                    st = os.lstat(fp)
-                except OSError as exc:
-                    raise SafeAddError(f"Failed to inspect source file `{fp}`: {exc}") from exc
-                if not stat.S_ISREG(st.st_mode):
-                    raise SafeAddError(f"Refusing non-regular special file inside skill root: {fp}")
+                    is_sym_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    is_sym_dir = False
+                raw_link = _validate_internal_symlink(
+                    entry_path,
+                    rel_dir,
+                    src_real,
+                    "directory" if is_sym_dir else "file",
+                )
+                symlinks.append((rel_entry, raw_link, is_sym_dir))
+                continue
 
-    return src_real
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError as exc:
+                raise SafeAddError(f"Failed to inspect source entry `{entry_path}`: {exc}") from exc
+            if is_dir:
+                stack.append((entry_path, rel_entry))
+                continue
+
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise SafeAddError(f"Failed to inspect source file `{entry_path}`: {exc}") from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise SafeAddError(f"Refusing non-regular special file inside skill root: {entry_path}")
+            if st.st_nlink > 1:
+                has_multi_hardlink = True
+
+    return _ValidatedTree(
+        src_real=src_real,
+        has_git=has_git,
+        has_multi_hardlink=has_multi_hardlink,
+        symlinks=tuple(symlinks),
+    )
+
+
+def _validate_copy_source_tree(src_root: Path, *, boundary_root: Path | None = None) -> Path:
+    """Validate `src_root` containment and every entry (symlinks & special files) before copying."""
+    return _inspect_copy_source_tree(src_root, boundary_root=boundary_root).src_real
+
+
+def _verify_dst_symlinks(dst_root: Path, symlinks: tuple[tuple[Path, str, bool], ...]) -> None:
+    if not symlinks:
+        return
+    dst_real = dst_root.resolve()
+    for rel_link, _raw_link, _is_dir in symlinks:
+        out_link = dst_real / rel_link
+        out_check = check_contained_symlink(out_link, dst_real, parent_rel=rel_link.parent)
+        if not out_check.contained:
+            try:
+                out_link.unlink()
+            except OSError:
+                pass
+            raise SafeAddError(
+                f"Refusing symlink escaping destination root after copy ({out_check.reason}): {out_link}"
+            )
 
 
 def _copy_tree_safely(
@@ -348,9 +467,47 @@ def _copy_tree_safely(
     dst_root: Path,
     *,
     boundary_root: Path | None = None,
+    _validated: _ValidatedTree | None = None,
+    allow_move: bool = False,
 ) -> None:
     """Copy directory contents excluding `.git/`, refusing any symlink escaping `src_root` or special files."""
-    src_real = _validate_copy_source_tree(src_root, boundary_root=boundary_root)
+    info = _validated if _validated is not None else _inspect_copy_source_tree(src_root, boundary_root=boundary_root)
+    src_real = info.src_real
+
+    # Fast paths (zero byte copy) when the validated tree has no `.git/`, no multi-hardlinks,
+    # and `dst_root` does not already exist. Preserves exact permissions, symlinks, and containment.
+    can_fast_tree = (
+        not info.has_git
+        and not info.has_multi_hardlink
+        and not dst_root.exists()
+        and not dst_root.is_symlink()
+    )
+    if can_fast_tree:
+        try:
+            dst_root.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SafeAddError(f"Failed to prepare destination directory `{dst_root}`: {exc}") from exc
+
+        # Tier A: Same-filesystem atomic `os.rename` when moving out of an isolated staging dir
+        if allow_move:
+            try:
+                same_dev = os.stat(src_real).st_dev == os.stat(dst_root.parent).st_dev
+            except OSError:
+                same_dev = False
+            if same_dev:
+                try:
+                    os.rename(src_real, dst_root)
+                    _verify_dst_symlinks(dst_root, info.symlinks)
+                    return
+                except OSError:
+                    pass
+
+        # Tier B: macOS APFS directory `clonefile(2)` CoW clone (independent copy, safe fallback)
+        if _try_apfs_clonefile(src_real, dst_root):
+            _verify_dst_symlinks(dst_root, info.symlinks)
+            return
+
+    # Tier C: Portable validated copy fallback (handles `.git/`, hardlinks, cross-device, Linux/Windows)
     try:
         dst_root.mkdir(parents=True, exist_ok=True)
         dst_real = dst_root.resolve()
@@ -358,73 +515,84 @@ def _copy_tree_safely(
         raise SafeAddError(f"Failed to prepare destination directory `{dst_root}`: {exc}") from exc
 
     created_symlinks: list[tuple[Path, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
-        cur = Path(dirpath)
-        rel_dir = cur.relative_to(src_root)
-        # Never copy `.git` directory into installed skill or staging copy.
-        dirnames[:] = [d for d in dirnames if d != ".git"]
+    stack: list[tuple[Path, Path]] = [(src_root, Path("."))]
+    while stack:
+        cur, rel_dir = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError as exc:
+            raise SafeAddError(f"Failed to read source directory `{cur}`: {exc}") from exc
 
-        for dname in list(dirnames):
-            dp = cur / dname
-            out_dp = dst_real / rel_dir / dname
-            if dp.is_symlink():
-                raw_link = _validate_internal_symlink(dp, rel_dir, src_real, "directory")
-                dirnames.remove(dname)
-                try:
-                    out_dp.parent.mkdir(parents=True, exist_ok=True)
-                    os.symlink(raw_link, out_dp, target_is_directory=True)
-                except OSError as exc:
-                    raise SafeAddError(f"Failed to create symlink directory `{out_dp}`: {exc}") from exc
-                out_check = check_contained_symlink(out_dp, dst_real, parent_rel=rel_dir)
-                if not out_check.contained:
-                    try:
-                        out_dp.unlink()
-                    except OSError:
-                        pass
-                    raise SafeAddError(
-                        f"Refusing symlink directory escaping destination root ({out_check.reason}): {out_dp}"
-                    )
-                created_symlinks.append((out_dp, rel_dir))
-            else:
-                try:
-                    out_dp.mkdir(parents=True, exist_ok=True)
-                except OSError as exc:
-                    raise SafeAddError(f"Failed to create destination subdirectory `{out_dp}`: {exc}") from exc
+        out_cur = dst_real / rel_dir if rel_dir != Path(".") else dst_real
+        try:
+            out_cur.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SafeAddError(f"Failed to create destination subdirectory `{out_cur}`: {exc}") from exc
 
-        for fname in filenames:
-            fp = cur / fname
-            out_fp = dst_real / rel_dir / fname
+        for entry in entries:
+            name = entry.name
+            # Never copy `.git` directory into installed skill or staging copy.
+            if name == ".git":
+                continue
+            entry_path = cur / name
+            rel_entry = rel_dir / name if rel_dir != Path(".") else Path(name)
+            out_path = out_cur / name
+
             try:
-                out_fp.parent.mkdir(parents=True, exist_ok=True)
+                is_sym = entry.is_symlink()
             except OSError as exc:
-                raise SafeAddError(f"Failed to create destination parent `{out_fp.parent}`: {exc}") from exc
-            if fp.is_symlink():
-                raw_link = _validate_internal_symlink(fp, rel_dir, src_real, "file")
+                raise SafeAddError(f"Failed to inspect source entry `{entry_path}`: {exc}") from exc
+            if is_sym:
                 try:
-                    os.symlink(raw_link, out_fp)
+                    is_sym_dir = entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    is_sym_dir = False
+                raw_link = _validate_internal_symlink(
+                    entry_path,
+                    rel_dir,
+                    src_real,
+                    "directory" if is_sym_dir else "file",
+                )
+                try:
+                    if is_sym_dir:
+                        os.symlink(raw_link, out_path, target_is_directory=True)
+                    else:
+                        os.symlink(raw_link, out_path)
                 except OSError as exc:
-                    raise SafeAddError(f"Failed to create symlink file `{out_fp}`: {exc}") from exc
-                out_check = check_contained_symlink(out_fp, dst_real, parent_rel=rel_dir)
+                    kind_lbl = "directory" if is_sym_dir else "file"
+                    raise SafeAddError(f"Failed to create symlink {kind_lbl} `{out_path}`: {exc}") from exc
+                out_check = check_contained_symlink(out_path, dst_real, parent_rel=rel_dir)
                 if not out_check.contained:
                     try:
-                        out_fp.unlink()
+                        out_path.unlink()
                     except OSError:
                         pass
+                    kind_lbl = "directory" if is_sym_dir else "file"
                     raise SafeAddError(
-                        f"Refusing symlink file escaping destination root ({out_check.reason}): {out_fp}"
+                        f"Refusing symlink {kind_lbl} escaping destination root ({out_check.reason}): {out_path}"
                     )
-                created_symlinks.append((out_fp, rel_dir))
-            else:
-                try:
-                    st = os.lstat(fp)
-                except OSError as exc:
-                    raise SafeAddError(f"Failed to inspect source file `{fp}`: {exc}") from exc
-                if not stat.S_ISREG(st.st_mode):
-                    raise SafeAddError(f"Refusing non-regular special file inside skill root: {fp}")
-                try:
-                    shutil.copy2(fp, out_fp)
-                except (shutil.Error, OSError) as exc:
-                    raise SafeAddError(f"Failed to copy file `{fp}` -> `{out_fp}`: {exc}") from exc
+                created_symlinks.append((out_path, rel_dir))
+                continue
+
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError as exc:
+                raise SafeAddError(f"Failed to inspect source entry `{entry_path}`: {exc}") from exc
+            if is_dir:
+                stack.append((entry_path, rel_entry))
+                continue
+
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise SafeAddError(f"Failed to inspect source file `{entry_path}`: {exc}") from exc
+            if not stat.S_ISREG(st.st_mode):
+                raise SafeAddError(f"Refusing non-regular special file inside skill root: {entry_path}")
+            try:
+                _clone_or_copy2(str(entry_path), str(out_path))
+            except (shutil.Error, OSError) as exc:
+                raise SafeAddError(f"Failed to copy file `{entry_path}` -> `{out_path}`: {exc}") from exc
 
     # Final post-copy pass in case chained symlinks depended on later entries
     for out_link, out_rel_dir in created_symlinks:
@@ -658,6 +826,7 @@ def safe_add(
                     staging,
                     symlinks=True,
                     ignore=shutil.ignore_patterns(".git"),
+                    copy_function=_clone_or_copy2,
                 )
             except (shutil.Error, OSError) as exc:
                 raise SafeAddError(f"Failed to stage local source `{src_path}`: {exc}") from exc
@@ -710,12 +879,20 @@ def safe_add(
         blocked: list[dict[str, Any]] = []
         allowed_grades = {"PASS", "REVIEW"} if allow_review else {"PASS"}
 
-        for sr, label in labeled_roots:
-            # Always scan with include_tests=True so trojans cannot hide inside `tests/` or `fixtures/`.
-            res = scan_directory(sr, repo_label=label, include_tests=True)
-            scans.append(res)
-            if res["grade"] not in allowed_grades:
-                blocked.append(res)
+        scan_dirs_fn = getattr(_scanner_mod, "scan_directories", None)
+        if len(labeled_roots) > 1 and scan_dirs_fn is not None and scan_directory is _scanner_mod.scan_directory:
+            batch_scans = scan_dirs_fn(labeled_roots, include_tests=True)
+            for res in batch_scans:
+                scans.append(res)
+                if res["grade"] not in allowed_grades:
+                    blocked.append(res)
+        else:
+            for sr, label in labeled_roots:
+                # Always scan with include_tests=True so trojans cannot hide inside `tests/` or `fixtures/`.
+                res = scan_directory(sr, repo_label=label, include_tests=True)
+                scans.append(res)
+                if res["grade"] not in allowed_grades:
+                    blocked.append(res)
 
         # Also inspect plugin-root manifests, `hooks/` definitions, and hook scripts outside `skills/*`
         plugin_root_res = scan_plugin_root(
@@ -741,12 +918,12 @@ def safe_add(
 
         installed_paths: list[str] = []
         if not dry_run:
-            # Validate all destination names and source trees upfront before creating or mutating target directories.
-            planned_names: list[tuple[Path, str]] = []
+            # Validate all destination names and source trees ONCE upfront before mutating target directories.
+            planned_names: list[tuple[Path, str, _ValidatedTree]] = []
             for sr, label in labeled_roots:
                 # Derive clean single-segment directory name (preserving disambiguation and dots like `next.js-helper`)
-                _validate_copy_source_tree(sr, boundary_root=staging)
-                planned_names.append((sr, _sanitize_install_name(label)))
+                tree_info = _inspect_copy_source_tree(sr, boundary_root=staging)
+                planned_names.append((sr, _sanitize_install_name(label), tree_info))
 
             try:
                 resolved_dest_root.mkdir(parents=True, exist_ok=True)
@@ -754,9 +931,9 @@ def safe_add(
             except OSError as exc:
                 raise SafeAddError(f"Failed to prepare destination root `{resolved_dest_root}`: {exc}") from exc
 
-            planned_installs: list[tuple[Path, Path]] = []
+            planned_installs: list[tuple[Path, Path, _ValidatedTree]] = []
             seen_targets: set[str] = set()
-            for sr, install_name in planned_names:
+            for sr, install_name, tree_info in planned_names:
                 final_dir = resolved_dest_root / install_name
                 if final_dir.is_symlink():
                     raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
@@ -773,9 +950,23 @@ def safe_add(
                     raise SafeAddError(
                         f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
                     )
-                planned_installs.append((sr, final_dir))
+                planned_installs.append((sr, final_dir, tree_info))
 
-            for sr, final_dir in planned_installs:
+            # Only allow destructive same-FS move from staging when skill trees do not overlap one another.
+            all_src_reals = [ti.src_real for _, _, ti in planned_installs]
+            overlapping_indices: set[int] = set()
+            for idx_a, real_a in enumerate(all_src_reals):
+                for idx_b, real_b in enumerate(all_src_reals):
+                    if idx_a == idx_b:
+                        continue
+                    try:
+                        real_b.relative_to(real_a)
+                        overlapping_indices.add(idx_a)
+                        overlapping_indices.add(idx_b)
+                    except ValueError:
+                        pass
+
+            for idx_inst, (sr, final_dir, tree_info) in enumerate(planned_installs):
                 if final_dir.is_symlink():
                     raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
                 existing_dest = final_dir.exists()
@@ -808,8 +999,15 @@ def safe_add(
                 backup_dir: Path | None = None
                 moved_existing = False
                 swapped = False
+                can_move_from_staging = idx_inst not in overlapping_indices
                 try:
-                    _copy_tree_safely(sr, stage_dir, boundary_root=staging)
+                    _copy_tree_safely(
+                        sr,
+                        stage_dir,
+                        boundary_root=staging,
+                        _validated=tree_info,
+                        allow_move=can_move_from_staging,
+                    )
                     if final_dir.is_symlink():
                         raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
                     if final_dir.exists():

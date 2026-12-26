@@ -10,37 +10,82 @@ Subcommands:
 
 from __future__ import annotations
 
-import argparse
-import json
 import os
-import shutil
 import signal
 import sys
-import tempfile
-from pathlib import Path
 
 from . import __version__
-from .guard import (
-    hook_status,
-    install_antigravity_hook,
-    install_claude_hook,
-    run_hook_stdin,
-    uninstall_antigravity_hook,
-    uninstall_claude_hook,
-)
-from .host_audit import audit_host, render_host_audit_markdown, render_host_audit_text
-from .safe_add import SafeAddError, safe_add
-from .scanner import (
-    BENIGN_MEDIA_EXTS,
-    MAX_FILE_BYTES,
-    SEV_ORDER,
-    _render_markdown,
-    discover_skill_roots,
-    render_sarif,
-    run_self_test,
-    scan_directory,
-    scan_plugin_root,
-)
+
+
+_LAZY_SUBMODULE_EXPORTS: dict[str, tuple[str, str | None]] = {
+    # stdlib modules kept accessible for backward-compatible monkeypatching (e.g. `cli.shutil`)
+    "argparse": ("argparse", None),
+    "json": ("json", None),
+    "shutil": ("shutil", None),
+    "tempfile": ("tempfile", None),
+    "Path": ("pathlib", "Path"),
+    # guard exports
+    "hook_status": (".guard", "hook_status"),
+    "install_antigravity_hook": (".guard", "install_antigravity_hook"),
+    "install_claude_hook": (".guard", "install_claude_hook"),
+    "run_hook_stdin": (".guard", "run_hook_stdin"),
+    "uninstall_antigravity_hook": (".guard", "uninstall_antigravity_hook"),
+    "uninstall_claude_hook": (".guard", "uninstall_claude_hook"),
+    # host_audit exports
+    "audit_host": (".host_audit", "audit_host"),
+    "render_host_audit_markdown": (".host_audit", "render_host_audit_markdown"),
+    "render_host_audit_text": (".host_audit", "render_host_audit_text"),
+    # safe_add exports
+    "SafeAddError": (".safe_add", "SafeAddError"),
+    "safe_add": (".safe_add", "safe_add"),
+    # scanner exports
+    "BENIGN_MEDIA_EXTS": (".scanner", "BENIGN_MEDIA_EXTS"),
+    "MAX_FILE_BYTES": (".scanner", "MAX_FILE_BYTES"),
+    "SEV_ORDER": (".scanner", "SEV_ORDER"),
+    "_render_markdown": (".scanner", "_render_markdown"),
+    "discover_skill_roots": (".scanner", "discover_skill_roots"),
+    "render_sarif": (".scanner", "render_sarif"),
+    "run_self_test": (".scanner", "run_self_test"),
+    "scan_directory": (".scanner", "scan_directory"),
+    "scan_plugin_root": (".scanner", "scan_plugin_root"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_SUBMODULE_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    if mod_name.startswith("."):
+        import importlib
+
+        mod = importlib.import_module(mod_name, __package__)
+    else:
+        mod = __import__(mod_name, fromlist=[attr_name] if attr_name else [])
+    return getattr(mod, attr_name) if attr_name else mod
+
+
+def _lazy_get(name: str) -> Any:
+    existing = globals().get(name)
+    if existing is not None:
+        return existing
+    return __getattr__(name)
+
+
+def _call_with_supported_kwargs(fn: Any, *args: Any, optional_kwargs: dict[str, Any], **kwargs: Any) -> Any:
+    """Pass optional keyword arguments (e.g. `use_cache`, `jobs`) only when accepted by `fn`."""
+    if optional_kwargs:
+        import inspect
+
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        for k, v in optional_kwargs.items():
+            if has_varkw or k in params:
+                kwargs[k] = v
+    return fn(*args, **kwargs)
 
 
 _SINGLE_FILE_HOOK_PARENT_DIRS = frozenset({
@@ -67,6 +112,8 @@ _SINGLE_FILE_CONTEXT_DIRS = (
 
 def _single_file_context_parts(file_path: Path) -> list[str]:
     """Preserve relevant structural parent directory names when staging a single file."""
+    from pathlib import Path
+
     abs_parent = Path(os.path.abspath(str(file_path))).parent
     clean_parts = [
         p
@@ -135,49 +182,86 @@ def _unscannable_single_file_result(
     }
 
 
-def _scan_single_file(file_path: Path) -> dict:
+def _scan_single_file(file_path: Path, *, use_cache: bool = True) -> dict:
     """Scan a single regular file using `scan_directory`'s exact rule set and report schema."""
+    from pathlib import Path
+    from . import scanner as _scanner_mod
+
     context_parts = _single_file_context_parts(file_path)
     staged_rel = Path(*context_parts, file_path.name) if context_parts else Path(file_path.name)
     staged_rel_posix = staged_rel.as_posix()
     repo_label = staged_rel_posix
 
+    # Prefer zero-TempDir `scanner.scan_file` when available and `scan_directory` is not monkeypatched.
+    scan_file_fn = getattr(_scanner_mod, "scan_file", None)
+    if scan_file_fn is not None and "scan_directory" not in globals():
+        try:
+            res = _call_with_supported_kwargs(
+                scan_file_fn,
+                file_path,
+                repo_label=repo_label,
+                rel_path=staged_rel_posix,
+                include_tests=True,
+                optional_kwargs={"use_cache": use_cache},
+            )
+            return res
+        except OSError as exc:
+            return _unscannable_single_file_result(file_path, repo_label, staged_rel_posix, exc)
+
+    shutil_mod = _lazy_get("shutil")
+    tempfile_mod = _lazy_get("tempfile")
+    scan_dir_fn = _lazy_get("scan_directory")
+    max_file_bytes = _lazy_get("MAX_FILE_BYTES")
+    benign_media_exts = _lazy_get("BENIGN_MEDIA_EXTS")
+
     try:
         real_file = file_path.resolve()
         size = real_file.stat().st_size
 
-        with tempfile.TemporaryDirectory(prefix="skillvet-file-") as tmp:
+        with tempfile_mod.TemporaryDirectory(prefix="skillvet-file-") as tmp:
             stage_root = Path(tmp)
             staged = stage_root / staged_rel
             staged.parent.mkdir(parents=True, exist_ok=True)
             if size <= 2 * 1024 * 1024:
-                shutil.copyfile(real_file, staged)
+                shutil_mod.copyfile(real_file, staged)
             else:
                 # Avoid copying multi-megabyte files while preserving header magic and oversize detection.
                 with real_file.open("rb") as fh:
                     head = fh.read(4096)
                 with staged.open("wb") as out:
                     out.write(head)
-                    pad_len = max(0, (MAX_FILE_BYTES + 1) - len(head))
+                    pad_len = max(0, (max_file_bytes + 1) - len(head))
                     if pad_len:
                         out.write(b" " * pad_len)
-            res = scan_directory(stage_root, repo_label=repo_label, include_tests=True)
+            res = _call_with_supported_kwargs(
+                scan_dir_fn,
+                stage_root,
+                repo_label=repo_label,
+                include_tests=True,
+                optional_kwargs={"use_cache": use_cache},
+            )
 
             # If a user explicitly scans a non-empty plain-text file with an uncommon extension
             # (e.g. `.inc` without a shebang), run text scanning instead of silently reporting 0 files.
             if (
                 res["files_scanned"] == 0
                 and not res["findings"]
-                and 0 < size <= MAX_FILE_BYTES
-                and file_path.suffix.lower() not in BENIGN_MEDIA_EXTS
+                and 0 < size <= max_file_bytes
+                and file_path.suffix.lower() not in benign_media_exts
             ):
                 data = real_file.read_bytes()
                 if b"\x00" not in data:
                     staged.unlink()
                     fallback_staged = staged.parent / f"{file_path.name}.txt"
                     fallback_rel = fallback_staged.relative_to(stage_root).as_posix()
-                    shutil.copyfile(real_file, fallback_staged)
-                    res = scan_directory(stage_root, repo_label=repo_label, include_tests=True)
+                    shutil_mod.copyfile(real_file, fallback_staged)
+                    res = _call_with_supported_kwargs(
+                        scan_dir_fn,
+                        stage_root,
+                        repo_label=repo_label,
+                        include_tests=True,
+                        optional_kwargs={"use_cache": use_cache},
+                    )
                     for finding in res["findings"]:
                         if finding.get("file") == fallback_rel:
                             finding["file"] = staged_rel_posix
@@ -190,8 +274,9 @@ def _scan_single_file(file_path: Path) -> dict:
 
 def _render_cli_sarif(results: list[dict], single_file_indices: set[int], min_rank: int) -> dict:
     """Render SARIF without duplicating `file/file` URIs on single-file scan targets."""
+    render_sarif_fn = _lazy_get("render_sarif")
     if not single_file_indices:
-        return render_sarif(results, min_rank)
+        return render_sarif_fn(results, min_rank)
     normalized_results: list[dict] = []
     for idx, r in enumerate(results):
         if idx in single_file_indices:
@@ -203,16 +288,33 @@ def _render_cli_sarif(results: list[dict], single_file_indices: set[int], min_ra
             normalized_results.append({**r, "findings": norm_findings})
         else:
             normalized_results.append(r)
-    return render_sarif(normalized_results, min_rank)
+    return render_sarif_fn(normalized_results, min_rank)
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+    from . import scanner as _scanner_mod
+
+    sev_order = _lazy_get("SEV_ORDER")
+    discover_fn = _lazy_get("discover_skill_roots")
+    scan_dir_fn = _lazy_get("scan_directory")
+    scan_plugin_fn = _lazy_get("scan_plugin_root")
+    render_md_fn = _lazy_get("_render_markdown")
+
+    use_cache = not getattr(args, "no_cache", False)
+    jobs = int(getattr(args, "jobs", 0) or 0)
+    opt_scan_kw = {"use_cache": use_cache, "jobs": jobs}
+
     results: list[dict] = []
     single_file_indices: set[int] = set()
     seen_real_targets: set[Path] = set()
     seen_plugin_roots: set[Path] = set()
     missing_targets: list[Path] = []
-    min_rank = SEV_ORDER[args.min_severity]
+    min_rank = sev_order[args.min_severity]
+
+    scan_dirs_fn = getattr(_scanner_mod, "scan_directories", None)
+    use_batch_dirs = scan_dirs_fn is not None and "scan_directory" not in globals()
 
     for raw_target in args.targets:
         root = Path(raw_target).expanduser()
@@ -226,7 +328,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 continue
             seen_real_targets.add(real_file)
             single_file_indices.add(len(results))
-            results.append(_scan_single_file(root))
+            results.append(_scan_single_file(root, use_cache=use_cache))
             continue
         if not root.is_dir():
             print(f"[ERROR] Unsupported target (not a file or directory): {root}", file=sys.stderr)
@@ -238,7 +340,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         if not root_name:
             root_name = "root"
 
-        scan_roots = discover_skill_roots(root) if args.discover_skills else [root]
+        scan_roots = discover_fn(root) if args.discover_skills else [root]
+        pending_batch: list[tuple[Path, str]] = []
         for sr in scan_roots:
             real_sr = sr.resolve()
             if real_sr in seen_real_targets:
@@ -252,14 +355,39 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             except ValueError:
                 rel = sr_name
             label = root_name if sr == root else f"{root_name}/{rel}"
-            results.append(scan_directory(sr, repo_label=label, include_tests=args.include_tests))
+            pending_batch.append((sr, label))
+
+        if pending_batch:
+            if use_batch_dirs and len(pending_batch) > 1:
+                results.extend(
+                    scan_dirs_fn(
+                        pending_batch,
+                        include_tests=args.include_tests,
+                        use_cache=use_cache,
+                        jobs=jobs,
+                    )
+                )
+            else:
+                for sr, label in pending_batch:
+                    results.append(
+                        _call_with_supported_kwargs(
+                            scan_dir_fn,
+                            sr,
+                            repo_label=label,
+                            include_tests=args.include_tests,
+                            optional_kwargs=opt_scan_kw,
+                        )
+                    )
+
         if args.discover_skills and root_real not in seen_plugin_roots:
             seen_plugin_roots.add(root_real)
-            plugin_res = scan_plugin_root(
+            plugin_res = _call_with_supported_kwargs(
+                scan_plugin_fn,
                 root,
                 scan_roots,
                 repo_label=f"{root_name}/<plugin-root>",
                 include_tests=args.include_tests,
+                optional_kwargs=opt_scan_kw,
             )
             if plugin_res is not None:
                 results.append(plugin_res)
@@ -272,7 +400,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.md_out:
         md_path = Path(args.md_out).expanduser()
         md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(_render_markdown(results, min_rank, args.only_flagged), encoding="utf-8")
+        md_path.write_text(render_md_fn(results, min_rank, args.only_flagged), encoding="utf-8")
 
     if args.sarif_out:
         sarif_path = Path(args.sarif_out).expanduser()
@@ -285,7 +413,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.format == "json":
         print(json.dumps(results, ensure_ascii=False, indent=2))
     elif args.format == "markdown":
-        print(_render_markdown(results, min_rank, args.only_flagged))
+        print(render_md_fn(results, min_rank, args.only_flagged))
     elif args.format == "sarif":
         print(json.dumps(_render_cli_sarif(results, single_file_indices, min_rank), ensure_ascii=False, indent=2))
     else:
@@ -299,7 +427,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 continue
             c = r["counts"]
             p = r["permissions"]
-            shown = [f for f in r["findings"] if SEV_ORDER.get(f["severity"], 0) >= min_rank]
+            shown = [f for f in r["findings"] if sev_order.get(f["severity"], 0) >= min_rank]
             print(
                 f"{r['grade']:9s} | C:{c['CRITICAL']} H:{c['HIGH']} M:{c['MEDIUM']} L:{c['LOW']} "
                 f"| files:{r['files_scanned']:3d} scripts:{r['scripts_scanned']:2d} domains:{p['external_domains_count']:2d} | {r['label']}"
@@ -310,9 +438,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 print(f"   ... (+{len(shown) - 8} more findings)")
 
     if args.fail_on:
-        fail_rank = SEV_ORDER[args.fail_on]
+        fail_rank = sev_order[args.fail_on]
         for r in results:
-            if any(SEV_ORDER.get(f["severity"], 0) >= fail_rank for f in r["findings"]):
+            if any(sev_order.get(f["severity"], 0) >= fail_rank for f in r["findings"]):
                 return 2
     if missing_targets:
         return 1
@@ -320,36 +448,56 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def _cmd_audit_host(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    audit_host_fn = _lazy_get("audit_host")
+    render_md_fn = _lazy_get("render_host_audit_markdown")
+    render_txt_fn = _lazy_get("render_host_audit_text")
+    sev_order = _lazy_get("SEV_ORDER")
+
     home = Path(args.home) if args.home else None
     projects_dir = Path(args.projects_dir).expanduser() if args.projects_dir else None
     extra_dirs = [Path(d).expanduser() for d in (args.extra_dir or [])]
 
-    report = audit_host(
+    report = _call_with_supported_kwargs(
+        audit_host_fn,
         home=home,
         projects_dir=projects_dir,
         extra_skill_dirs=extra_dirs,
         scan_dirs=not args.fast,
         include_tests=args.include_tests,
+        optional_kwargs={
+            "use_cache": not getattr(args, "no_cache", False),
+            "jobs": int(getattr(args, "jobs", 0) or 0),
+        },
     )
 
     if args.format == "json":
         print(json.dumps(report, ensure_ascii=False, indent=2))
     elif args.format == "markdown":
-        print(render_host_audit_markdown(report, min_severity=args.min_severity))
+        print(render_md_fn(report, min_severity=args.min_severity))
     else:
-        print(render_host_audit_text(report, min_severity=args.min_severity))
+        print(render_txt_fn(report, min_severity=args.min_severity))
 
     if args.fail_on:
-        fail_rank = SEV_ORDER[args.fail_on]
-        if any(SEV_ORDER.get(f["severity"], 0) >= fail_rank for f in report["findings"]):
+        fail_rank = sev_order[args.fail_on]
+        if any(sev_order.get(f["severity"], 0) >= fail_rank for f in report["findings"]):
             return 2
     return 0
 
 
 def _cmd_safe_add(args: argparse.Namespace) -> int:
+    import json
+    import shutil
+    from pathlib import Path
+
+    safe_add_err = _lazy_get("SafeAddError")
+    safe_add_fn = _lazy_get("safe_add")
+
     dest = Path(args.dest).expanduser() if args.dest else None
     try:
-        res = safe_add(
+        res = safe_add_fn(
             args.source,
             dest_root=dest,
             target_agent=args.target,
@@ -358,7 +506,7 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
             force=args.force,
             dry_run=args.dry_run,
         )
-    except (SafeAddError, OSError, shutil.Error, ValueError) as exc:
+    except (safe_add_err, OSError, shutil.Error, ValueError) as exc:
         if args.format == "json":
             print(
                 json.dumps(
@@ -400,16 +548,20 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
+    import json
+
     try:
         if args.hook_action == "run":
             block_temp = True if args.block_temp_exec else None
-            return run_hook_stdin(requested_agent=args.agent, block_temp_exec=block_temp)
+            return int(_lazy_get("run_hook_stdin")(requested_agent=args.agent, block_temp_exec=block_temp))
+
+        from pathlib import Path
 
         settings_path = Path(args.settings).expanduser() if getattr(args, "settings", None) else None
         plugin_dir = Path(args.plugin_dir).expanduser() if getattr(args, "plugin_dir", None) else None
 
         if args.hook_action == "status":
-            st = hook_status(
+            st = _lazy_get("hook_status")(
                 claude_settings=settings_path,
                 antigravity_plugin_dir=plugin_dir,
             )
@@ -418,14 +570,14 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
         if args.hook_action == "install":
             if args.agent == "claude":
-                out = install_claude_hook(
+                out = _lazy_get("install_claude_hook")(
                     settings_path=settings_path,
                     dry_run=args.dry_run,
                     use_python_module=args.python_module,
                     strict_temp_exec=args.strict_temp_exec,
                 )
             else:
-                out = install_antigravity_hook(
+                out = _lazy_get("install_antigravity_hook")(
                     plugin_dir=plugin_dir,
                     dry_run=args.dry_run,
                     use_python_module=args.python_module,
@@ -436,12 +588,12 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
         if args.hook_action == "uninstall":
             if args.agent == "claude":
-                out = uninstall_claude_hook(
+                out = _lazy_get("uninstall_claude_hook")(
                     settings_path=settings_path,
                     dry_run=args.dry_run,
                 )
             else:
-                out = uninstall_antigravity_hook(
+                out = _lazy_get("uninstall_antigravity_hook")(
                     plugin_dir=plugin_dir,
                     dry_run=args.dry_run,
                 )
@@ -454,7 +606,25 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_self_test(_args: argparse.Namespace) -> int:
+    return int(_lazy_get("run_self_test")())
+
+
+def _non_negative_int(value: str) -> int:
+    import argparse
+
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {parsed}")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="skillvet",
         description="Zero-dependency AI Agent Skill supply-chain firewall: PreToolUse guard, anti-self-delete host forensics, safe-add isolator, and static scanner.",
@@ -473,6 +643,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--extra-dir", action="append", help="Additional skill directory to scan (repeatable)")
     p_audit.add_argument("--fast", action="store_true", help="Skip static scanning of skill directories (lockfiles + history + artifacts only)")
     p_audit.add_argument("--include-tests", action="store_true", help="Include test/fixture files when scanning installed skills")
+    p_audit.add_argument("--no-cache", action="store_true", help="Disable content-addressed incremental scan cache")
+    p_audit.add_argument("--jobs", type=_non_negative_int, default=0, help="Parallel worker count for installed skill scans (0=auto, 1=sequential)")
     p_audit.add_argument("--format", default="text", choices=["text", "markdown", "json"])
     p_audit.add_argument("--min-severity", default="MEDIUM", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"])
     p_audit.add_argument("--fail-on", default=None, choices=["CRITICAL", "HIGH", "MEDIUM", "LOW"])
@@ -486,6 +658,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("targets", nargs="+", help="Skill directories, files, or repo roots to scan")
     p_scan.add_argument("--discover-skills", action="store_true", help="Scan each SKILL.md subdirectory independently")
     p_scan.add_argument("--include-tests", action="store_true", help="Also scan test/fixture/eval directories")
+    p_scan.add_argument("--no-cache", action="store_true", help="Disable content-addressed incremental scan cache")
+    p_scan.add_argument("--jobs", type=_non_negative_int, default=0, help="Parallel worker count for directory scans (0=auto, 1=sequential)")
     p_scan.add_argument("--only-flagged", action="store_true", help="Only show non-PASS skills in text/markdown output")
     p_scan.add_argument("--format", default="text", choices=["text", "markdown", "json", "sarif"])
     p_scan.add_argument("--json-out", help="Write full JSON report to this path")
@@ -553,14 +727,47 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 5. self-test
     p_st = sub.add_parser("self-test", help="Run built-in positive/negative scanner self-tests")
-    p_st.set_defaults(func=lambda _args: run_self_test())
+    p_st.set_defaults(func=_cmd_self_test)
 
     return parser
+
+
+def _try_fast_hook_run(rest: list[str]) -> int | None:
+    """Fast-path dispatch for `skillvet hook run` without importing argparse or scanner modules."""
+    agent = "auto"
+    block_temp = False
+    i = 0
+    n = len(rest)
+    while i < n:
+        tok = rest[i]
+        if tok == "--block-temp-exec":
+            block_temp = True
+            i += 1
+        elif tok == "--agent":
+            if i + 1 >= n:
+                return None
+            agent = rest[i + 1]
+            if agent not in ("auto", "claude", "antigravity"):
+                return None
+            i += 2
+        elif tok.startswith("--agent="):
+            agent = tok.split("=", 1)[1]
+            if agent not in ("auto", "claude", "antigravity"):
+                return None
+            i += 1
+        else:
+            return None
+    return int(_lazy_get("run_hook_stdin")(requested_agent=agent, block_temp_exec=True if block_temp else None))
 
 
 def main(argv: list[str] | None = None) -> int:
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    if len(raw_args) >= 2 and raw_args[0] == "hook" and raw_args[1] == "run":
+        fast_rc = _try_fast_hook_run(raw_args[2:])
+        if fast_rc is not None:
+            return fast_rc
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

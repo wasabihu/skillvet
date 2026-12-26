@@ -56,6 +56,7 @@ python3 -m skillvet audit-host
 
 ```bash
 skillvet audit-host
+skillvet audit-host --no-cache --jobs 1    # 跳过 SHA-256 增量缓存并强制单核顺序扫描
 skillvet audit-host --projects-dir ~/Documents
 skillvet audit-host --fast                 # <100ms 仅查锁文件 + Shell 历史 + 载荷文件
 skillvet audit-host --format markdown
@@ -97,6 +98,7 @@ skillvet safe-add owner/repo --skill my-skill --target claude
 
 ```bash
 skillvet scan ./target-skill --discover-skills --include-tests --fail-on HIGH
+skillvet scan ./target-skill --discover-skills --no-cache --jobs 4   # 跳过增量缓存或指定并行核数
 skillvet scan ./target-skill --sarif-out report.sarif
 skillvet self-test
 ```

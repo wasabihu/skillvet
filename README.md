@@ -57,8 +57,11 @@ python3 -m skillvet --help
 - **All installed agent skill folders**: deduplicated static scan across `.agents`, `.claude`, `.codex`, `.cursor`, `.windsurf`, `.gemini`, `.antigravity-profiles`, and `.opencode`.
 
 ```bash
-# Full host audit (lockfiles + shell history + artifacts + all installed skills)
+# Full host audit (lockfiles + shell history + artifacts + all installed skills; uses SHA-256 cache & auto-parallelism)
 skillvet audit-host
+
+# Force fresh sequential scan without incremental cache
+skillvet audit-host --no-cache --jobs 1
 
 # Include project-level skills-lock.json files under ~/Documents
 skillvet audit-host --projects-dir ~/Documents
@@ -137,6 +140,9 @@ Read-only static analysis covering:
 ```bash
 # Scan a skill repo (discovering every SKILL.md subdirectory) and fail CI on HIGH+
 skillvet scan ./some-skill-repo --discover-skills --include-tests --fail-on HIGH
+
+# Bypass SHA-256 incremental cache or pin parallel worker count (0 = auto, 1 = sequential)
+skillvet scan ./some-skill-repo --discover-skills --no-cache --jobs 4
 
 # Emit SARIF 2.1.0 for GitHub Code Scanning
 skillvet scan ./skills --discover-skills --sarif-out skillvet.sarif
