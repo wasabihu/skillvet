@@ -1503,7 +1503,7 @@ class SkillSecScanRegressionTests(unittest.TestCase):
                 'scripts/local.sh': '#!/bin/sh\nread ' + ('-a ' * 2000) + '!\n',
             })
             t0 = _time.perf_counter()
-            r_redos = scanner.scan_directory(d_redos)
+            r_redos = scanner.scan_directory(d_redos, use_cache=False, jobs=1)
             elapsed_ms = (_time.perf_counter() - t0) * 1000.0
             self.assertEqual(r_redos['grade'], 'PASS', r_redos['findings'])
             self.assertLess(elapsed_ms, 500.0, f'ReDoS regression: took {elapsed_ms:.1f}ms')
@@ -1858,7 +1858,7 @@ class AuditV030StaticScannerFixesTests(unittest.TestCase):
             payload = '# Doc\n![](https://a.com/' + ('?a' * 1000) + ')\n'
             d = _make_skill(Path(tmp), 'md-redos', {'SKILL.md': payload})
             t0 = _time.perf_counter()
-            res = scanner.scan_directory(d)
+            res = scanner.scan_directory(d, use_cache=False, jobs=1)
             elapsed_ms = (_time.perf_counter() - t0) * 1000.0
             self.assertEqual(res['grade'], 'PASS')
             self.assertLess(elapsed_ms, 50.0, f'MD_IMAGE_EXFIL ReDoS regression: {elapsed_ms:.2f}ms')
@@ -2767,7 +2767,7 @@ class AuditV033ScannerHardeningTests(unittest.TestCase):
             for name, files, limit_s in cases:
                 d = _make_skill(troot, name, files)
                 t0 = time.perf_counter()
-                scanner.scan_directory(d)
+                scanner.scan_directory(d, use_cache=False, jobs=1)
                 elapsed = time.perf_counter() - t0
                 self.assertLess(elapsed, limit_s, f'{name} took {elapsed * 1000:.1f}ms (limit {limit_s * 1000:.0f}ms)')
 
