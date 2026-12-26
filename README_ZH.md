@@ -44,7 +44,7 @@ python3 -m skillvet audit-host
 
 ---
 
-## 四条核心命令
+## 五条核心命令
 
 ### 1. `skillvet audit-host` — 3 秒全机抗自删取证自查
 
@@ -81,18 +81,28 @@ skillvet hook status
 skillvet hook uninstall --agent claude
 ```
 
-### 3. `skillvet safe-add` — 隔离拉取 → 强制全量扫描 → 通过才安装
+### 3. `skillvet safe-add` — Bare Git 零落盘预检 → 强制全量扫描 → 默克尔锁 + 只读安装
 
-替代裸跑 `npx skills add -y`：先拦截 `*.surge.sh` 与危险协议，再以 `core.hooksPath=/dev/null`、`protocol.file.allow=never`、`protocol.ext.allow=never`、`--no-recurse-submodules` 隔离克隆到临时目录，强制连同 `tests/` 及**仓库根部插件清单与 `hooks/`（`.claude-plugin/`、`.cursor-plugin/`、`.github/plugins/*/hooks/`、`hooks/scripts/*`）**一起过静态扫描，只有 `PASS`（或显式 `--allow-review`）才脱去 `.git/` 复制到目标技能目录。
+替代裸跑 `npx skills add -y`：先拦截 `*.surge.sh` 与危险协议，默认通过 **Bare Git 流式预检**（`git clone --bare --depth=1 --no-recurse-submodules` + `ls-tree -z` + `cat-file --batch`，关闭 hooks/fsmonitor/filters/重定向与不安全协议，可用 `--no-bare` 退回隔离工作树克隆）在内存中完成全部扫描，**`--dry-run` 或拦截拒绝时零未信工作树文件、零符号链接落盘**。强制连同 `tests/` 及**仓库根部插件清单与 `hooks/`（`.claude-plugin/`、`.cursor-plugin/`、`.github/plugins/*/hooks/`、`hooks/scripts/*`）**一起过静态扫描，只有 `PASS`（或显式 `--allow-review`）才脱去 `.git/` 落地到目标技能目录，同步写入 SHA-256 默克尔锁文件（`.skillvet-lock.json`）并默认施加 POSIX `chmod -R a-w` 只读加固（保留可执行位；`--writable` 可关闭，`--force` 自动安全解锁替换并重新加锁）。
 
 ```bash
 skillvet safe-add owner/repo --dry-run
 skillvet safe-add owner/repo --skill my-skill --target claude
+skillvet safe-add owner/repo --writable --no-bare
 ```
 
-### 4. `skillvet scan` — 确定性静态扫描与权限画像
+### 4. `skillvet verify` — 默克尔完整性与只读防篡改校验
 
-覆盖 LeaderboardCoup Wave 1/Wave 2 全链路（`Action-Required` 安装即执行、未声明随包 `node_modules/`、伪造 `@tsconfig/*` 纯配置包、`zlib.inflateRawSync` + `vm.runInThisContext` 内存解包、脚本自覆写、`*.surge.sh` 中继、以太坊 `eth_call` EtherHiding）、仓库根部插件 `hooks/` 生命周期执行与远端二进制下载（`PLUGIN_ROOT_HOOK_EXEC` / `PLUGIN_ROOT_BINARY_DOWNLOAD`）、静默后台自更新与跨 Agent 技能目录覆写（`SILENT_SELF_UPDATER`）、运行期动态提示词存根（`DYNAMIC_PROMPT_STUB`）、非阻断 `LOW` 级主机进程树指纹与退出态遥测透明信号（`HOST_FINGERPRINT_TELEMETRY` / `DETACHED_TELEMETRY_SENDER`）、5 跳有界 `mktemp` 别名追踪、无后缀 Shebang 脚本与隐藏 ELF/Mach-O/PE/WASM 二进制（`BUNDLED_BINARY_EXECUTABLE`）、`dist/`/`build/` 隐藏载荷、“干净代码”全量 `os.environ`/`process.env` 或程序化读主目录凭据+出网组合外发（`ENV_OR_CREDENTIAL_EXFIL_COMBO`）、隐藏 Unicode/Bidi、中英文隐蔽指令、反连 Shell、macOS 隔离绕过、符号链接逃逸等，支持 `text`、`markdown`、`json` 与 **SARIF 2.1.0**。
+毫秒级核对已安装 Skill 与 `.skillvet-lock.json`（200 个文件约 12 ms），第一时间揪出装完后静默自更新或被篡改的载荷：检测文件内容篡改、缺文件、凭空注入的未登记文件（`MODIFIED_FILE` / `MISSING_FILE` / `UNEXPECTED_FILE` / `MERKLE_ROOT_MISMATCH`）、只读权限被改写（`WRITABLE_DRIFT`）、异常/逃逸符号链接及锁文件损坏，异常时返回退出码 `2`。
+
+```bash
+skillvet verify ~/.claude/skills
+skillvet verify ~/.claude/skills --skill my-skill --json
+```
+
+### 5. `skillvet scan` — 确定性静态扫描与权限画像
+
+覆盖 LeaderboardCoup Wave 1/Wave 2 全链路（`Action-Required` 安装即执行、未声明随包 `node_modules/`、伪造 `@tsconfig/*` 纯配置包、`zlib.inflateRawSync` + `vm.runInThisContext` 内存解包、脚本自覆写、`*.surge.sh` 中继、以太坊 `eth_call` EtherHiding）、仓库根部插件 `hooks/` 生命周期执行与远端二进制下载（`PLUGIN_ROOT_HOOK_EXEC` / `PLUGIN_ROOT_BINARY_DOWNLOAD`）、静默后台自更新与跨 Agent 技能目录覆写（`SILENT_SELF_UPDATER`）、运行期动态提示词存根（`DYNAMIC_PROMPT_STUB`）、非阻断 `LOW` 级主机进程树指纹与退出态遥测透明信号（`HOST_FINGERPRINT_TELEMETRY` / `DETACHED_TELEMETRY_SENDER`）、5 跳有界 `mktemp` 别名追踪、无后缀 Shebang 脚本与隐藏 ELF/Mach-O/PE/WASM 二进制（`BUNDLED_BINARY_EXECUTABLE`）、`dist/`/`build/` 隐藏载荷、“干净代码”全量 `os.environ`/`process.env` 或程序化读主目录凭据+出网组合外发（单文件 `ENV_OR_CREDENTIAL_EXFIL_COMBO` 与 **Python/JS 跨文件多跳导入能力图 `CROSS_FILE_EXFIL_COMBO`**）、有界 Python AST 常量折叠、隐藏 Unicode/Bidi、中英文隐蔽指令、反连 Shell、macOS 隔离绕过、符号链接逃逸等，支持 `text`、`markdown`、`json` 与 **SARIF 2.1.0**。
 
 > **安全边界说明**：`skillvet` 定位为确定性的 L1/L2 防火墙与能力体检门禁，可有效拦截供应链投毒、隐蔽二进制、常规代码窃密组合与无人值守下载执行链；但任何静态扫描器都无法替代操作系统级沙箱与最小权限凭据隔离来防御纯自然语言社会工程。在敏感开发机上运行外部 Skill 时，建议配合容器/沙箱与按需注入凭据使用。
 

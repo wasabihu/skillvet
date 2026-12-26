@@ -1229,7 +1229,7 @@ class SafeAddTests(unittest.TestCase):
                 with self.assertRaises(sa.SafeAddError):
                     sa.safe_add(str(v2_src), dest_root=dest, force=True)
             self.assertEqual((dest / "roll-skill" / "version.txt").read_text(encoding="utf-8"), "v1")
-            self.assertEqual([p.name for p in dest.iterdir()], ["roll-skill"])
+            self.assertEqual(sorted(p.name for p in dest.iterdir()), [".skillvet-lock.json", "roll-skill"])
 
             # 2. Failure during atomic swap (`stage_dir -> final_dir`) restores backup `backup_dir -> final_dir`
             real_rename = os.rename
@@ -1245,13 +1245,13 @@ class SafeAddTests(unittest.TestCase):
                 with self.assertRaises(sa.SafeAddError):
                     sa.safe_add(str(v2_src), dest_root=dest, force=True)
             self.assertEqual((dest / "roll-skill" / "version.txt").read_text(encoding="utf-8"), "v1")
-            self.assertEqual([p.name for p in dest.iterdir()], ["roll-skill"])
+            self.assertEqual(sorted(p.name for p in dest.iterdir()), [".skillvet-lock.json", "roll-skill"])
 
-            # 3. Normal `force=True` replaces v1 with v2 cleanly without leftover temp dirs
+            # 3. Normal `force=True` replaces read-only v1 with v2 cleanly without leftover temp dirs
             res_v2 = sa.safe_add(str(v2_src), dest_root=dest, force=True)
             self.assertTrue(res_v2["installed"])
             self.assertEqual((dest / "roll-skill" / "version.txt").read_text(encoding="utf-8"), "v2")
-            self.assertEqual([p.name for p in dest.iterdir()], ["roll-skill"])
+            self.assertEqual(sorted(p.name for p in dest.iterdir()), [".skillvet-lock.json", "roll-skill"])
 
     def test_phase1_single_pass_validation_fast_paths_fallbacks_and_rollback(self) -> None:
         import errno
@@ -1282,7 +1282,8 @@ class SafeAddTests(unittest.TestCase):
             self.assertTrue(res1["installed"])
             self.assertEqual(inspect_calls["n"], 3, "Expected single validation pass per skill")
             if os.name == "posix":
-                self.assertEqual((dest1 / "skill-0" / "scripts" / "run.sh").stat().st_mode & 0o777, 0o755)
+                # Default read-only hardening strips write bits while preserving execute bits (0755 -> 0555)
+                self.assertEqual((dest1 / "skill-0" / "scripts" / "run.sh").stat().st_mode & 0o777, 0o555)
 
             # 2. Cross-device EXDEV on rename + clonefile disabled -> portable copy preserves permissions & symlinks
             sym_src = root / "sym-skill"
@@ -1306,7 +1307,7 @@ class SafeAddTests(unittest.TestCase):
             with mock.patch.object(sa.os, "rename", side_effect=exdev_on_staging_move), mock.patch.object(
                 sa, "_try_apfs_clonefile", return_value=False
             ):
-                res_exdev = sa.safe_add(str(sym_src), dest_root=dest_exdev)
+                res_exdev = sa.safe_add(str(sym_src), dest_root=dest_exdev, writable=True)
             self.assertTrue(res_exdev["installed"])
             self.assertTrue((dest_exdev / "sym-skill" / "docs" / "alias.md").is_symlink())
             if os.name == "posix":
@@ -1356,6 +1357,60 @@ class SafeAddTests(unittest.TestCase):
                     sa.safe_add(str(v2), dest_root=dest_rb, force=True)
             self.assertTrue(saw_swap_fail["hit"])
             self.assertEqual((dest_rb / "rb-skill" / "ver.txt").read_text(encoding="utf-8"), "v1")
+
+    def test_phase2_readonly_hardening_force_reinstall_writable_and_corrupt_lockfile(self) -> None:
+        from skillvet import _lockfile as lf
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            v1 = root / "sk-v1"
+            (v1 / "scripts").mkdir(parents=True)
+            (v1 / "SKILL.md").write_text("---\nname: lock-demo\n---\n# V1\n", encoding="utf-8")
+            (v1 / "scripts" / "run.sh").write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(v1 / "scripts" / "run.sh", 0o755)
+
+            v2 = root / "sk-v2"
+            (v2 / "scripts").mkdir(parents=True)
+            (v2 / "SKILL.md").write_text("---\nname: lock-demo\n---\n# V2\n", encoding="utf-8")
+            (v2 / "scripts" / "run.sh").write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(v2 / "scripts" / "run.sh", 0o755)
+
+            dest = root / "installed"
+            r1 = sa.safe_add(str(v1), dest_root=dest)
+            self.assertTrue(r1["installed"])
+            self.assertTrue(r1["read_only"])
+            self.assertTrue((dest / ".skillvet-lock.json").is_file())
+            self.assertTrue(lf.verify_lockfile(dest)["ok"])
+
+            if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0:
+                with self.assertRaises(PermissionError):
+                    (dest / "lock-demo" / "SKILL.md").write_text("self-overwrite", encoding="utf-8")
+                with self.assertRaises(PermissionError):
+                    (dest / "lock-demo" / "injected.sh").write_text("evil", encoding="utf-8")
+
+            # `--force` reinstall over read-only directory succeeds cleanly and updates lockfile
+            r2 = sa.safe_add(str(v2), dest_root=dest, force=True)
+            self.assertTrue(r2["installed"])
+            self.assertIn("# V2", (dest / "lock-demo" / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertTrue(lf.verify_lockfile(dest)["ok"])
+            self.assertEqual(sorted(p.name for p in dest.iterdir()), [".skillvet-lock.json", "lock-demo"])
+
+            # Corrupt existing lockfile must fail closed before modifying installed directory
+            (dest / ".skillvet-lock.json").write_text("{broken", encoding="utf-8")
+            with self.assertRaises(sa.SafeAddError):
+                sa.safe_add(str(v1), dest_root=dest, force=True)
+            self.assertIn("# V2", (dest / "lock-demo" / "SKILL.md").read_text(encoding="utf-8"))
+
+            # `--writable` opts out of read-only protection cleanly
+            dest_rw = root / "installed-rw"
+            r_rw = sa.safe_add(str(v1), dest_root=dest_rw, writable=True)
+            self.assertTrue(r_rw["installed"])
+            self.assertFalse(r_rw["read_only"])
+            if os.name == "posix":
+                self.assertEqual((dest_rw / "lock-demo" / "scripts" / "run.sh").stat().st_mode & 0o777, 0o755)
+            self.assertTrue(lf.verify_lockfile(dest_rw)["ok"])
 
 
 if __name__ == "__main__":

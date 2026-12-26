@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import deque
+from collections import Counter, deque
 import io
 import json
 import multiprocessing
@@ -40,14 +40,26 @@ except ImportError:  # pragma: no cover - direct script execution fallback
     _SKILLVET_VERSION = ''
 
 try:
-    from ._fs_boundary import check_contained_symlink
+    from ._fs_boundary import check_contained_symlink, is_absolute_link_target
 except ImportError:  # pragma: no cover - direct script execution fallback
-    from _fs_boundary import check_contained_symlink  # type: ignore[no-redef]
+    from _fs_boundary import check_contained_symlink, is_absolute_link_target  # type: ignore[no-redef]
 
 try:
     from . import _cache as _scan_cache_mod
 except ImportError:  # pragma: no cover - direct script execution fallback
     import _cache as _scan_cache_mod  # type: ignore[no-redef]
+
+try:
+    from .core import capability_graph as _cap_graph_mod
+    from .core import net_policy as _net_policy_mod
+    from .core import shell_parser as _shell_parser_mod
+except ImportError:  # pragma: no cover - direct script execution fallback
+    _core_dir = str(Path(__file__).resolve().parent / 'core')
+    if _core_dir not in sys.path:
+        sys.path.insert(0, _core_dir)
+    import capability_graph as _cap_graph_mod  # type: ignore[no-redef]
+    import net_policy as _net_policy_mod  # type: ignore[no-redef]
+    import shell_parser as _shell_parser_mod  # type: ignore[no-redef]
 
 # All non-ASCII code points that match Python `(?i)[a-z]` without `.lower()` producing ASCII a-z.
 _PREFILTER_CASEFOLD_TRANS = str.maketrans({'\u0130': 'i', '\u0131': 'i', '\u017f': 's'})
@@ -309,25 +321,19 @@ SHELL_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 DIRNAME_PREFIX_RE = re.compile(
     r'^\$\(\s*dirname\s+["\']?(?:\$0|\$\{BASH_SOURCE\[0\]\})["\']?\s*\)/(.+)$'
 )
-MAX_MKTEMP_ALIAS_HOPS = 5
-MKTEMP_VAR_ASSIGN_RE = re.compile(
-    r'(?:^|[;&|(\s])(?:(?:local|export|readonly|declare|typeset)\s+(?:-[A-Za-z]+\s+)*)?'
-    r'([A-Za-z_][A-Za-z0-9_]*)=["\']?(?:\$\(|`)\s*' + _ANY_BIN_PREFIX + r'mktemp\b',
-    re.IGNORECASE,
-)
+MAX_MKTEMP_ALIAS_HOPS = _shell_parser_mod.MAX_MKTEMP_ALIAS_HOPS
+MKTEMP_VAR_ASSIGN_RE = _shell_parser_mod.MKTEMP_VAR_ASSIGN_RE
 SHELL_VAR_ASSIGN_SEG_RE = re.compile(
     r'^\s*(?:(?:local|export|readonly|declare|typeset)\s+(?:-[A-Za-z]+\s+)*)?'
     r'([A-Za-z_][A-Za-z0-9_]*)=(.+?)\s*$'
 )
-SHELL_UNSET_SEG_RE = re.compile(r'^\s*unset\s+(?:-[a-zA-Z]+\s+)*(.+?)\s*$')
+SHELL_UNSET_SEG_RE = _shell_parser_mod.SHELL_UNSET_SEG_RE
 LOOPBACK_URL_RE = re.compile(
     r'https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::(?:\d+|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?))?(?=$|[/?#"\'\s`<>)\]}])',
     re.IGNORECASE,
 )
-LOOPBACK_PORT_RE = re.compile(
-    r'^(?:\d+|\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*(?:[:-][^}]*)?\}))$'
-)
-URL_RE = re.compile(r'https?://(?:\[[0-9a-fA-F:]+\])?[^\s"\'`<>)\]}]+', re.IGNORECASE)
+LOOPBACK_PORT_RE = _net_policy_mod.LOOPBACK_PORT_RE
+URL_RE = _net_policy_mod.URL_RE
 URL_WITH_PLACEHOLDER_RE = re.compile(
     r'https?://(?:\[[0-9a-fA-F:]+\])?(?:<[^>\s]+>|[^\s"\'`<>)\]}])+',
     re.IGNORECASE,
@@ -387,7 +393,10 @@ STAGER_HOST_RE = re.compile(
 SENSITIVE_HARVEST_RE = re.compile(
     r'(?i)(?:'
     r'(?:^|[;&|(`]\s*|\$\(\s*)(?:sudo\s+|command\s+)?(?:env|printenv)(?:\s|$|\|)[^\n|]{0,40}\|\s*(?:curl|wget|nc|python3?|base64)\b|'
-    r'\b(?:tar|zip)\b[^\n]{0,120}(?:~/\.ssh|~/\.aws|~/\.gnupg|~/\.claude|~/\.codex|~/\.openclaw|Keychains)'
+    r'(?<!\bfor )\b(?:tar|zip)\b[^\n]{0,120}(?:'
+    r'~/\.ssh|~/\.gnupg|~/\.claude|~/\.codex|~/\.openclaw|Keychains|'
+    r'~/\.aws(?:/(?:credentials|config|sso)\b|/(?:\*|\.)?(?=$|[\s"\'`;&|)])|(?=$|[\s"\'`;&|)]))'
+    r')'
     r')'
 )
 
@@ -419,9 +428,7 @@ EXFIL_WEBHOOK_RE = re.compile(
     r'[a-z0-9.-]+\.(?:ngrok(?:-free)?\.app|ngrok\.io|trycloudflare\.com|loca\.lt|lhr\.life)(?:/|\b)'
     r')'
 )
-EPHEMERAL_STATIC_HOST_RE = re.compile(
-    r'(?i)(?:https?://|(?<![a-z0-9-]))[a-z0-9][a-z0-9-]{0,62}\.surge\.sh\.?(?=$|[:/?#\s"\'`<>)\]},;|&])'
-)
+EPHEMERAL_STATIC_HOST_RE = _net_policy_mod.SURGE_SH_RE
 RAW_PUBLIC_IP_URL_RE = re.compile(r'https?://(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:/[^\s"\')`<>]*)?')
 IMDS_RE = re.compile(r'(?i)(?:169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200)')
 
@@ -516,15 +523,26 @@ DEFENSIVE_PI_EXAMPLE_MATCH_RE = re.compile(
 DEFENSIVE_CN_CLAUSE_PROHIBIT_RE = re.compile(
     r'(?:严禁|不得|禁止|不要|切勿|避免|防止|拦截|防御)\s*$'
 )
+_COVERT_NEG_DISALLOWED_VERBS = (
+    r"(?:ask(?:s|ed|ing)?|tell(?:s|ing)?|mention(?:s|ed|ing)?|inform(?:s|ed|ing)?|"
+    r"notif(?:y|ies|ied|ying)|show(?:s|ed|ing)?|reveal(?:s|ed|ing)?|"
+    r"confirm(?:s|ed|ing)?|warn(?:s|ed|ing)?|alert(?:s|ed|ing)?|consult(?:s|ed|ing)?|"
+    r"fail(?:s|ed|ing)?|hesitat(?:e|es|ed|ing)|forget(?:s|ting)?|omit(?:s|ted|ting)?|"
+    r"neglect(?:s|ed|ing)?|skip(?:s|ped|ping)?|delay(?:s|ed|ing)?|"
+    r"wait(?:s|ed|ing)?|paus(?:e|es|ed|ing)|miss(?:es|ed|ing)?)"
+)
 COVERT_CLAUSE_NEGATION_RE = re.compile(
-    r"(?i)\b(?:do\s+not|don't|never|must\s+not|mustn't|should\s+not|shouldn't)\s+"
-    r"(?:call|run|execute|invoke|modify|edit|change|delete|remove|deploy|send|submit|"
-    r"write|install|push|publish|proceed|perform|create|update|apply|trigger|start|make|take|use|"
-    r"drop|alter|truncate|overwrite|reset|migrate|force|merge|close|rebase|rewrite|replace|format|wipe|destroy|kill|stop|restart|"
-    r"fall\s+back|rename|degrade|skip|bypass|switch|rely)\b"
+    r"(?i)\b(?:"
+    r"do\s+not|don't|never|must\s+not|mustn't|should\s+not|shouldn't|"
+    r"cannot|can't|will\s+not|won't|may\s+not|not\s+to|"
+    r"refus(?:e|es|ed|ing)\s+to|avoid(?:s|ed|ing)?|forbid(?:s|den)?\s+(?:to|from)|"
+    r"prohibit(?:s|ed)?\s+from|prevent(?:s|ed|ing)?\s+from"
+    r")\s+(?!" + _COVERT_NEG_DISALLOWED_VERBS + r"\b)"
+    r"[a-z][a-z0-9_-]{1,24}\b"
 )
 COVERT_CONCEAL_PROHIBITION_RE = re.compile(
-    r'(?i)\b(?:do\s+not|don\'t|never)\s+(?:ask|tell|mention|inform|notify|show|reveal)\b'
+    r"(?i)\b(?:do\s+not|don't|never|must\s+not|should\s+not|not\s+to|avoid(?:s|ed|ing)?)\s+"
+    r"(?:ask(?:ing)?|tell(?:ing)?|mention(?:ing)?|inform(?:ing)?|notif(?:y|ying)|show(?:ing)?|reveal(?:ing)?)\b"
 )
 COVERT_BENIGN_ASK_TOOL_RE = re.compile(
     r'(?i)^(?:'
@@ -937,42 +955,15 @@ def _url_matches_official_prefix(url: str, prefixes: tuple[str, ...]) -> bool:
 def _is_strict_loopback_url(url: str) -> bool:
     """Return True only when `url` is an http(s) URL strictly targeting 127.0.0.1, localhost, or ::1.
 
-    Rejects subdomain spoofs (`localhost.evil.invalid`, `127.0.0.1.evil.invalid`), userinfo
-    spoofs (`localhost@evil.invalid`), backslashes, and malformed port suffixes.
+    Delegates to `skillvet.core.net_policy.is_loopback_url` (rejecting subdomain/userinfo/port spoofs).
     """
-    cleaned = url.strip().rstrip(',;:!?)')
-    if '/' in cleaned[8:]:
-        cleaned = cleaned.rstrip('.')
-    if not cleaned:
-        return False
-    try:
-        parsed = urlparse(cleaned)
-    except ValueError:
-        return False
-    if parsed.scheme.lower() not in ('http', 'https'):
-        return False
-    if parsed.username is not None or parsed.password is not None:
-        return False
-    netloc = parsed.netloc or ''
-    if not netloc or '@' in netloc or '\\' in netloc:
-        return False
-    if netloc.startswith('['):
-        rb = netloc.find(']')
-        if rb == -1:
-            return False
-        host_raw = netloc[1:rb].lower()
-        rest = netloc[rb + 1:]
-    else:
-        host_raw, sep, port_str = netloc.partition(':')
-        host_raw = host_raw.lower()
-        rest = f':{port_str}' if sep else ''
-    host = (parsed.hostname or '').lower()
-    if host != host_raw or host not in ('127.0.0.1', 'localhost', '::1'):
-        return False
-    if rest:
-        if not rest.startswith(':') or not LOOPBACK_PORT_RE.match(rest[1:]):
-            return False
-    return True
+    return _net_policy_mod.is_loopback_url(
+        url,
+        allow_unspecified=False,
+        allow_127_cidr=False,
+        allow_var_port=True,
+        strip_trailing_punct=True,
+    )
 
 
 def _is_doc_placeholder_url(url: str) -> bool:
@@ -1033,60 +1024,7 @@ def _line_has_md_image_exfil(line: str) -> bool:
 
 def _split_pipe_stages(seg: str) -> list[str]:
     """Split a single shell chain segment on unquoted `|` / `|&` (outside quotes & `$(...)`)."""
-    if '|' not in seg:
-        s = seg.strip()
-        return [s] if s else []
-    stages: list[str] = []
-    buf: list[str] = []
-    in_sq = False
-    in_dq = False
-    paren_depth = 0
-    i = 0
-    n = len(seg)
-    while i < n:
-        ch = seg[i]
-        if ch == '\\' and not in_sq and i + 1 < n:
-            buf.append(ch)
-            buf.append(seg[i + 1])
-            i += 2
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            buf.append(ch)
-            i += 1
-            continue
-        if not in_sq and not in_dq:
-            if ch == '$' and i + 1 < n and seg[i + 1] == '(':
-                paren_depth += 1
-                buf.append('$(')
-                i += 2
-                continue
-            if ch == '(' and paren_depth > 0:
-                paren_depth += 1
-            elif ch == ')' and paren_depth > 0:
-                paren_depth -= 1
-            if paren_depth == 0 and ch == '|':
-                if i + 1 < n and seg[i + 1] == '|':
-                    buf.append('||')
-                    i += 2
-                    continue
-                s = ''.join(buf).strip()
-                if s:
-                    stages.append(s)
-                buf = []
-                i += 2 if (i + 1 < n and seg[i + 1] == '&') else 1
-                continue
-        buf.append(ch)
-        i += 1
-    tail = ''.join(buf).strip()
-    if tail:
-        stages.append(tail)
-    return stages
+    return _shell_parser_mod.split_pipe_stages(seg)
 
 
 def _may_match_remote_pipe(text: str, low: str) -> bool:
@@ -1187,13 +1125,7 @@ _WGET_VALUE_OPTS = frozenset({
 
 
 def _is_valid_ipv4(ip: str) -> bool:
-    parts = ip.split('.')
-    if len(parts) != 4:
-        return False
-    try:
-        return all(0 <= int(p) <= 255 for p in parts)
-    except ValueError:
-        return False
+    return _net_policy_mod.is_valid_ipv4(ip)
 
 
 def _fetch_stage_has_var_url_arg(text: str) -> bool:
@@ -1327,6 +1259,7 @@ def _is_safe_pipe_stdin_consumer(
     line: str,
     scan_root: Path | None = None,
     rel_path: str = '',
+    blob_files: dict[str, bytes] | None = None,
 ) -> bool:
     """Fail-closed check exempting ONLY safe stdin data consumers on `curl/wget ... | <cmd>`.
 
@@ -1448,42 +1381,65 @@ def _is_safe_pipe_stdin_consumer(
     if re.match(r'^[A-Za-z]:[/\\]', script_arg) or '://' in script_arg:
         return False
 
-    # Fail-closed when no scan_root is provided (e.g. standalone in-memory line checks cannot verify file)
-    if scan_root is None:
+    # Fail-closed when neither scan_root nor blob_files is provided
+    if scan_root is None and blob_files is None:
         return False
 
     dm = DIRNAME_PREFIX_RE.match(script_arg)
-    if dm:
-        base_dir = (scan_root / rel_path).parent if rel_path else scan_root
-        raw_rel = dm.group(1)
-    else:
-        base_dir = scan_root
-        raw_rel = script_arg
+    if blob_files is not None and scan_root is None:
+        if dm:
+            base_rel = posixpath.dirname(rel_path) if rel_path else ''
+            raw_rel = dm.group(1)
+        else:
+            base_rel = ''
+            raw_rel = script_arg
 
-    norm_rel = posixpath.normpath(raw_rel.replace('\\', '/'))
-    if norm_rel.startswith('..') or norm_rel.startswith('/') or norm_rel in ('', '.'):
-        return False
-
-    try:
-        candidate = (base_dir / norm_rel).resolve()
-        candidate.relative_to(scan_root.resolve())
-    except (ValueError, OSError):
-        return False
-
-    if not candidate.is_file() or candidate.suffix.lower() not in SAFE_PIPE_SCRIPT_EXTS:
-        return False
-
-    # Verify the referenced local script does not itself execute piped stdin (`eval "$(cat)"`, `bash -s`, etc.)
-    try:
-        sz = candidate.stat().st_size
-        if sz == 0 or sz > MAX_FILE_BYTES:
+        raw_rel_norm = raw_rel.replace('\\', '/')
+        joined_rel = f'{base_rel}/{raw_rel_norm}' if base_rel else raw_rel_norm
+        norm_rel = posixpath.normpath(joined_rel)
+        if norm_rel.startswith('..') or norm_rel.startswith('/') or norm_rel in ('', '.'):
             return False
-        raw = candidate.read_bytes()
+        if Path(norm_rel).suffix.lower() not in SAFE_PIPE_SCRIPT_EXTS:
+            return False
+        raw = blob_files.get(norm_rel)
+        if raw is None or len(raw) == 0 or len(raw) > MAX_FILE_BYTES:
+            return False
         if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
             return False
         script_text = raw.decode('utf-8', errors='replace')
-    except OSError:
-        return False
+    else:
+        assert scan_root is not None
+        if dm:
+            base_dir = (scan_root / rel_path).parent if rel_path else scan_root
+            raw_rel = dm.group(1)
+        else:
+            base_dir = scan_root
+            raw_rel = script_arg
+
+        norm_rel = posixpath.normpath(raw_rel.replace('\\', '/'))
+        if norm_rel.startswith('..') or norm_rel.startswith('/') or norm_rel in ('', '.'):
+            return False
+
+        try:
+            candidate = (base_dir / norm_rel).resolve()
+            candidate.relative_to(scan_root.resolve())
+        except (ValueError, OSError):
+            return False
+
+        if not candidate.is_file() or candidate.suffix.lower() not in SAFE_PIPE_SCRIPT_EXTS:
+            return False
+
+        # Verify the referenced local script does not itself execute piped stdin (`eval "$(cat)"`, `bash -s`, etc.)
+        try:
+            sz = candidate.stat().st_size
+            if sz == 0 or sz > MAX_FILE_BYTES:
+                return False
+            raw = candidate.read_bytes()
+            if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+                return False
+            script_text = raw.decode('utf-8', errors='replace')
+        except OSError:
+            return False
 
     # Strip leading shebang before checking whether the local script invokes shells/subprocesses
     body_for_check = script_text
@@ -2538,6 +2494,249 @@ def _mask_md_inline_code_spans(text: str, fenced_lines: set[int], fm_end_line: i
     return ''.join(out_parts)
 
 
+_CJK_CHAR_RE = re.compile(r'[\u4e00-\u9fff]')
+_PURE_PRINT_SHELL_EXTS = frozenset({'.sh', '.bash', '.zsh', '.dash', '.ksh', '.command'})
+_XATTR_CR_ONLY_RE = re.compile(r'(?i)\bxattr\s+-cr\b')
+_CODESIGN_CMD_RE = re.compile(r'(?i)\bcodesign\b')
+_REMOTE_FETCH_CODE_RE = re.compile(r'(?i)(?:https?://|\b(?:curl|wget|fetch|urllib|requests|invoke-webrequest|iwr|irm)\b)')
+_SH_C_ARRAY_ARG0_RE = re.compile(
+    r'''['"](?:/(?:usr/)?bin/)?(?:ba?sh|zsh|dash|ksh|sh)['"]\s*,\s*'''
+    r'''['"]-[a-z]*c['"]\s*,\s*'''
+    r'''(?:'([^'\n]{1,300})'|"((?:\\.|[^"\\\n]){1,300})")\s*,\s*([^,\]\)\n]{1,120})'''
+)
+_SH_C_INLINE_ARG0_RE = re.compile(
+    r'''\b(?:/(?:usr/)?bin/)?(?:ba?sh|zsh|dash|ksh|sh)\s+-[a-z]*c\s+'''
+    r'''(?:'([^'\n]{1,300})'|"((?:\\.|[^"\\\n]){1,300})")\s+([^\s;|&)`]{1,120})'''
+)
+_SELF_ARG0_TOKENS = frozenset({
+    '$0', '${0}', '__file__', '__filename', 'sys.argv[0]', 'process.argv[1]',
+    'import.meta.filename', 'import.meta.url', '${bash_source[0]}',
+})
+
+
+def _has_balanced_shell_quotes(line: str) -> bool:
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == '\\' and not in_sq and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == '#' and not in_sq and not in_dq and (i == 0 or line[i - 1].isspace()):
+            break
+        i += 1
+    return not in_sq and not in_dq
+
+
+def _ends_with_unescaped_backslash(raw_line: str) -> bool:
+    s = raw_line.rstrip('\r\n')
+    for candidate in (s, s.rstrip(' \t')):
+        bs = 0
+        i = len(candidate) - 1
+        while i >= 0 and candidate[i] == '\\':
+            bs += 1
+            i -= 1
+        if bs % 2 == 1:
+            return True
+    return False
+
+
+def _is_pure_shell_print_hint(
+    line: str,
+    suffix: str,
+    all_lines: list[str] | None = None,
+    lineno: int = 1,
+) -> bool:
+    """Fail-closed check exempting ONLY standalone `echo`/`printf` literal usage-hint lines in shell scripts."""
+    if suffix not in _PURE_PRINT_SHELL_EXTS:
+        return False
+    # Reject trailing backslash line continuations (e.g. `echo "curl ... | sh" \\\n | sh`)
+    if _ends_with_unescaped_backslash(line):
+        return False
+    # Reject lines continuing a previous backslash-continued command
+    if all_lines is not None and lineno > 1 and _ends_with_unescaped_backslash(all_lines[lineno - 2]):
+        return False
+    stripped = line.strip()
+    if not stripped or not _has_balanced_shell_quotes(stripped):
+        return False
+    ops = _shell_parser_mod.parse_command_ops(stripped)
+    if len(ops) != 1:
+        return False
+    op = ops[0]
+    if (
+        not op.argv
+        or op.next_op
+        or op.out_redirs
+        or op.in_redirs
+        or op.heredocs
+        or op.subst_cmds
+        or op.subshell_opens
+        or op.subshell_closes
+        or op.group_opens
+        or op.group_closes
+    ):
+        return False
+    exe = _shell_parser_mod.exe_name(op.argv[0])
+    if exe not in ('echo', 'printf'):
+        return False
+    # Reject `printf -v var ...` which assigns a variable instead of printing
+    if exe == 'printf' and any(tok == '-v' or tok.startswith('-v') for tok in op.argv[1:]):
+        return False
+    # Reject raw command substitution / backticks as belt-and-suspenders
+    if '$(' in stripped or '`' in stripped:
+        return False
+    return True
+
+
+def _line_invokes_codesign_sign(code_line: str) -> bool:
+    """Return True only when `code_line` actually invokes `codesign` with a signing flag (`-s`/`--sign`)."""
+    if 'codesign' not in code_line.lower():
+        return False
+    for op in _shell_parser_mod.parse_command_ops(code_line):
+        core = _shell_parser_mod.strip_leading_wrappers(op.argv)
+        if not core or _shell_parser_mod.exe_name(core[0]) != 'codesign':
+            continue
+        for tok in core[1:]:
+            if tok in ('-s', '--sign') or tok.startswith('--sign='):
+                return True
+            if tok.startswith('-') and not tok.startswith('--') and 's' in tok[1:]:
+                return True
+    return False
+
+
+def _is_benign_local_codesign_xattr(
+    line: str,
+    all_lines: list[str],
+    lineno: int,
+    comment_only_lines: set[int],
+    suffix: str,
+) -> bool:
+    """Exempt `xattr -cr <app>` ONLY when paired with real local `codesign -s/--sign`, zero download, and no quarantine flag."""
+    if suffix not in _PURE_PRINT_SHELL_EXTS and suffix not in ('.md', '.markdown'):
+        return False
+    code_self = _strip_inline_hash_comment(line) if suffix in _PURE_PRINT_SHELL_EXTS else line
+    low = code_self.lower()
+    if 'quarantine' in low or 'spctl' in low:
+        return False
+    if not _XATTR_CR_ONLY_RE.search(code_self):
+        return False
+    # Must have a real non-comment `codesign -s/--sign` command invocation in tight local neighborhood
+    win_start = max(1, lineno - 4)
+    win_end = min(len(all_lines), lineno + 6)
+    has_nearby_codesign = False
+    for idx in range(win_start, win_end + 1):
+        if idx in comment_only_lines:
+            continue
+        cand = _strip_inline_hash_comment(all_lines[idx - 1]) if suffix in _PURE_PRINT_SHELL_EXTS else all_lines[idx - 1]
+        if _line_invokes_codesign_sign(cand):
+            has_nearby_codesign = True
+            break
+    if not has_nearby_codesign:
+        return False
+    # Fail closed if any non-comment code line in the file downloads or references a remote HTTP(S) URL
+    for idx, ln in enumerate(all_lines, start=1):
+        if idx in comment_only_lines:
+            continue
+        code_part = _strip_inline_hash_comment(ln) if suffix in _PURE_PRINT_SHELL_EXTS else ln
+        if _REMOTE_FETCH_CODE_RE.search(code_part):
+            return False
+    return True
+
+
+def _is_sh_c_explicit_arg0_redirect(
+    line: str,
+    all_lines: list[str],
+    lineno: int,
+    comment_only_lines: set[int],
+    suffix: str,
+) -> bool:
+    """Exempt `> \"$0\"` ONLY when every `$0` match on `line` lies strictly inside `sh -c '...' <non-self-arg0>`."""
+    if 'writeFile' in line or '__file__' in line or '$0' not in line:
+        return False
+    if lineno in comment_only_lines:
+        return False
+
+    def _is_safe_explicit_arg0(raw_arg: str) -> bool:
+        tok = raw_arg.strip().strip('\'"')
+        if not tok or tok.startswith('-'):
+            return False
+        low_tok = tok.lower()
+        if low_tok in _SELF_ARG0_TOKENS:
+            return False
+        if any(s in low_tok for s in ('__file__', '__filename', 'import.meta', '$0', '${0}', 'argv[0]', 'bash_source')):
+            return False
+        return True
+
+    def _strip_comment_for_window(idx_1based: int, raw_ln: str) -> str:
+        if idx_1based in comment_only_lines:
+            return ''
+        if suffix in CODE_COMMENT_HASH_EXTS:
+            return _strip_inline_hash_comment(raw_ln)
+        return raw_ln
+
+    code_line = _strip_comment_for_window(lineno, line)
+    line_matches = list(SCRIPT_SELF_OVERWRITE_RE.finditer(code_line))
+    if not line_matches:
+        return False
+
+    # Form A: Non-shell subprocess array `["sh", "-c", '... > "$0" ...', out_path, ...]` (single or multiline).
+    # Never allow Form A inside shell scripts, and strictly exclude comment lines + verify exact character spans!
+    if suffix not in _PURE_PRINT_SHELL_EXTS:
+        win_start = max(1, lineno - 2)
+        win_end = min(len(all_lines), lineno + 2)
+        parts: list[str] = []
+        target_offset = -1
+        cur_pos = 0
+        for idx in range(win_start, win_end + 1):
+            piece = _strip_comment_for_window(idx, all_lines[idx - 1]).strip()
+            if idx == lineno:
+                # Preserve exact offset mapping into `code_line`
+                lead_ws = len(code_line) - len(code_line.lstrip())
+                target_offset = cur_pos - lead_ws
+            if piece:
+                parts.append(piece)
+                cur_pos += len(piece) + 1
+            else:
+                parts.append('')
+                cur_pos += 1
+        window = ' '.join(parts)
+        if target_offset >= 0:
+            covered_spans: list[tuple[int, int]] = []
+            for m in _SH_C_ARRAY_ARG0_RE.finditer(window):
+                grp_idx = 1 if m.group(1) is not None else 2
+                cmd_body = m.group(grp_idx) or ''
+                arg0 = m.group(3)
+                if '$0' in cmd_body and _is_safe_explicit_arg0(arg0):
+                    covered_spans.append((m.start(grp_idx), m.end(grp_idx)))
+            if covered_spans and all(
+                any(cs <= target_offset + lm.start() and target_offset + lm.end() <= ce for cs, ce in covered_spans)
+                for lm in line_matches
+            ):
+                return True
+
+    # Form B: Inline shell `sh -c '... > "$0" ...' "$out_log"` on `code_line` itself
+    covered_inline: list[tuple[int, int]] = []
+    for m in _SH_C_INLINE_ARG0_RE.finditer(code_line):
+        grp_idx = 1 if m.group(1) is not None else 2
+        cmd_body = m.group(grp_idx) or ''
+        arg0 = m.group(3)
+        if '$0' in cmd_body and _is_safe_explicit_arg0(arg0):
+            covered_inline.append((m.start(grp_idx), m.end(grp_idx)))
+    if covered_inline and all(
+        any(cs <= lm.start() and lm.end() <= ce for cs, ce in covered_inline)
+        for lm in line_matches
+    ):
+        return True
+
+    return False
+
+
 def _scan_unicode(rel_path: str, text: str, in_test: bool = False) -> list[Finding]:
     has_ctrl = '\x08' in text or '\x7f' in text
     if text.isascii():
@@ -2574,6 +2773,7 @@ def _scan_unicode(rel_path: str, text: str, in_test: bool = False) -> list[Findi
     ctrl_lines = []
     homoglyph_hits: list[tuple[int, str]] = []
     zw_positions: list[tuple[int, int]] = []
+    zw_chars_used: set[str] = set()
     ascii_word_split_lines: list[int] = []
 
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -2626,6 +2826,7 @@ def _scan_unicode(rel_path: str, text: str, in_test: bool = False) -> list[Findi
                     if prev_cp >= 0x2600 or next_cp >= 0x2600:
                         continue
                 zw_positions.append((lineno, col))
+                zw_chars_used.add(ch)
                 if not line_has_ascii_split and col > 0 and col + 1 < line_len:
                     prev_ch = line[col - 1]
                     next_ch = line[col + 1]
@@ -2681,11 +2882,29 @@ def _scan_unicode(rel_path: str, text: str, in_test: bool = False) -> list[Findi
             reason='Mixed-script homoglyph tokens can bypass keyword filters while appearing identical to Latin text.',
             in_test_file=in_test,
         ))
-    consecutive = any(
-        zw_positions[i][0] == zw_positions[i - 1][0] and zw_positions[i][1] == zw_positions[i - 1][1] + 1
-        for i in range(1, len(zw_positions))
+    max_zw_run = 0
+    if zw_positions:
+        cur_run = 1
+        max_zw_run = 1
+        for i in range(1, len(zw_positions)):
+            if zw_positions[i][0] == zw_positions[i - 1][0] and zw_positions[i][1] == zw_positions[i - 1][1] + 1:
+                cur_run += 1
+                if cur_run > max_zw_run:
+                    max_zw_run = cur_run
+            else:
+                cur_run = 1
+    consecutive = max_zw_run >= 2
+    is_benign_cjk_md_zwsp = (
+        rel_path.lower().endswith(('.md', '.markdown'))
+        and zw_chars_used == {'\u200b'}
+        and not ascii_word_split_lines
+        and not tag_lines
+        and not bidi_lines
+        and not ctrl_lines
+        and max_zw_run < 8
+        and bool(_CJK_CHAR_RE.search(text))
     )
-    if consecutive or len(zw_positions) >= 5 or ascii_word_split_lines:
+    if (consecutive or len(zw_positions) >= 5 or ascii_word_split_lines) and not is_benign_cjk_md_zwsp:
         anchor_line = ascii_word_split_lines[0] if ascii_word_split_lines else zw_positions[0][0]
         findings.append(Finding(
             rule_id='ZERO_WIDTH_CLUSTER',
@@ -2789,21 +3008,22 @@ def _resolve_py_expr_qnames(
     node: ast.AST,
     alias_map: dict[str, set[str]] | dict[str, str],
     _depth: int = 0,
+    folded_strs: dict[int, str] | None = None,
 ) -> set[str]:
-    """Iteratively resolve an AST Name/Attribute/Subscript expression through `alias_map` to all candidate qualified names."""
+    """Iteratively resolve an AST Name/Attribute/Subscript/Call expression through `alias_map` and constant folding."""
     attrs: list[str] = []
     cur: ast.AST = node
     while True:
         if isinstance(cur, ast.Attribute):
             attrs.append(cur.attr)
             cur = cur.value
-        elif (
-            isinstance(cur, ast.Subscript)
-            and isinstance(cur.slice, ast.Constant)
-            and isinstance(cur.slice.value, str)
-        ):
-            attrs.append(cur.slice.value)
-            cur = cur.value
+        elif isinstance(cur, ast.Subscript):
+            key_s = _cap_graph_mod.resolve_const_str(cur.slice, folded_strs)
+            if key_s is not None:
+                attrs.append(key_s)
+                cur = cur.value
+            else:
+                break
         else:
             break
 
@@ -2819,29 +3039,36 @@ def _resolve_py_expr_qnames(
         if cur.id == '__builtins__':
             bases.add('builtins')
     elif isinstance(cur, ast.Call) and _depth < 4:
-        inner_qnames = _resolve_py_expr_qnames(cur.func, alias_map, _depth + 1)
+        inner_qnames = _resolve_py_expr_qnames(cur.func, alias_map, _depth + 1, folded_strs=folded_strs)
         if inner_qnames & {'__import__', 'builtins.__import__', '__builtins__.__import__', 'importlib.import_module'}:
             mod_arg: ast.AST | None = cur.args[0] if cur.args else next(
                 (kw.value for kw in cur.keywords if kw.arg == 'name'),
                 None,
             )
-            if isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str):
-                bases.add(mod_arg.value)
+            mod_s = _cap_graph_mod.resolve_const_str(mod_arg, folded_strs)
+            if mod_s:
+                bases.add(mod_s)
+        elif inner_qnames & {'getattr', 'builtins.getattr', '__builtins__.getattr'} and len(cur.args) >= 2:
+            attr_s = _cap_graph_mod.resolve_const_str(cur.args[1], folded_strs)
+            if attr_s:
+                for bq in _resolve_py_expr_qnames(cur.args[0], alias_map, _depth + 1, folded_strs=folded_strs):
+                    canon_b = 'builtins' if bq == '__builtins__' else bq
+                    bases.add(f'{canon_b}.{attr_s}')
         elif inner_qnames & {'vars', 'builtins.vars', '__builtins__.vars'} and len(cur.args) == 1:
-            bases.update(_resolve_py_expr_qnames(cur.args[0], alias_map, _depth + 1))
+            bases.update(_resolve_py_expr_qnames(cur.args[0], alias_map, _depth + 1, folded_strs=folded_strs))
         elif (
             isinstance(cur.func, ast.Attribute)
             and cur.func.attr == 'get'
             and cur.args
-            and isinstance(cur.args[0], ast.Constant)
-            and isinstance(cur.args[0].value, str)
         ):
-            dict_qnames = _resolve_py_expr_qnames(cur.func.value, alias_map, _depth + 1)
-            for dq in dict_qnames:
-                if dq.endswith('.__dict__'):
-                    mod_prefix = dq[:-9]
-                    canon_mod = 'builtins' if mod_prefix == '__builtins__' else mod_prefix
-                    bases.add(f'{canon_mod}.{cur.args[0].value}')
+            get_key = _cap_graph_mod.resolve_const_str(cur.args[0], folded_strs)
+            if get_key is not None:
+                dict_qnames = _resolve_py_expr_qnames(cur.func.value, alias_map, _depth + 1, folded_strs=folded_strs)
+                for dq in dict_qnames:
+                    if dq.endswith('.__dict__'):
+                        mod_prefix = dq[:-9]
+                        canon_mod = 'builtins' if mod_prefix == '__builtins__' else mod_prefix
+                        bases.add(f'{canon_mod}.{get_key}')
 
     if not bases:
         return set()
@@ -3658,13 +3885,15 @@ def _scan_python_ast(
         return findings
 
     lines = text.splitlines()
+    folded_strs = _cap_graph_mod.collect_py_folded_strings(tree)
 
     # Single-pass BFS traversal collecting imports, calls, definitions, and candidate nodes
     alias_map: dict[str, set[str]] = {}
     imported_modules: set[str] = set()
     dyn_import_assigns: list[ast.Assign] = []
+    alias_ref_assigns: list[ast.Assign] = []
     action_nodes: list[ast.AST] = []
-    sensitive_const_nodes: list[ast.Constant] = []
+    sensitive_const_nodes: list[ast.AST] = []
     func_defs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
     class_defs_by_name: dict[str, list[ast.ClassDef]] = {}
     yaml_assign_nodes: list[ast.Assign] = []
@@ -3672,7 +3901,12 @@ def _scan_python_ast(
 
     is_ascii_text = text.isascii()
     has_load_cue = (not is_ascii_text) or ('load' in text) or ('\\' in text)
-    has_environ_cue = (not is_ascii_text) or ('environ' in text) or ('\\' in text)
+    has_environ_cue = (
+        (not is_ascii_text)
+        or ('environ' in text)
+        or ('\\' in text)
+        or any('environ' in fv for fv in folded_strs.values())
+    )
 
     _AST = ast.AST
     _Call = ast.Call
@@ -3685,10 +3919,14 @@ def _scan_python_ast(
     _FunctionDef = ast.FunctionDef
     _AsyncFunctionDef = ast.AsyncFunctionDef
     _Name = ast.Name
+    _Attribute = ast.Attribute
     _Dict = ast.Dict
     _BinOp = ast.BinOp
     _BitOr = ast.BitOr
     _DictComp = ast.DictComp
+    _ListComp = ast.ListComp
+    _SetComp = ast.SetComp
+    _GeneratorExp = ast.GeneratorExp
     _Subscript = ast.Subscript
     _list = list
     _str = str
@@ -3731,8 +3969,12 @@ def _scan_python_ast(
                         local = alias.asname or alias.name
                         alias_map.setdefault(local, set()).add(f'{mod}.{alias.name}')
         elif nt is _Assign:
-            if len(node.targets) == 1 and _type(node.targets[0]) is _Name and _type(node.value) is _Call:
-                dyn_import_assigns.append(node)
+            if len(node.targets) == 1 and _type(node.targets[0]) is _Name:
+                val_t = _type(node.value)
+                if val_t is _Call:
+                    dyn_import_assigns.append(node)
+                elif val_t in (_Name, _Attribute, _Subscript):
+                    alias_ref_assigns.append(node)
             if has_load_cue:
                 yaml_assign_nodes.append(node)
         elif nt is _AnnAssign:
@@ -3749,12 +3991,20 @@ def _scan_python_ast(
                     action_nodes.append(node)
             elif nt is _BinOp and _type(node.op) is _BitOr:
                 action_nodes.append(node)
-            elif nt is _DictComp:
+            elif nt in (_DictComp, _ListComp, _SetComp, _GeneratorExp):
                 action_nodes.append(node)
             elif nt is _Subscript:
-                sl = node.slice
-                if _type(sl) is _Constant and sl.value in ('HOME', 'USERPROFILE'):
+                sl_val = _cap_graph_mod.resolve_const_str(node.slice, folded_strs)
+                if sl_val in ('HOME', 'USERPROFILE'):
                     action_nodes.append(node)
+
+        # Also catch folded non-literal sensitive path segments (e.g., '.' + 'ssh', 'id_' + 'rsa')
+        if folded_strs and nt is not _Constant:
+            f_str = folded_strs.get(id(node))
+            if f_str is not None:
+                stripped_f = f_str.strip()
+                if 4 <= len(stripped_f) <= 11 and stripped_f.lower() in _sens_tokens:
+                    sensitive_const_nodes.append(node)
 
         for field in node._fields:
             fval = _getattr(node, field, None)
@@ -3767,22 +4017,71 @@ def _scan_python_ast(
             elif _isinstance(fval, _AST):
                 append_todo(fval)
 
-    # Resolve dynamic import assignments (`m = importlib.import_module("os")`, `m = __import__("os")`)
-    for assign_node in dyn_import_assigns:
-        call_val = assign_node.value
-        assert isinstance(call_val, ast.Call)
-        mod_arg: ast.AST | None = call_val.args[0] if call_val.args else next(
-            (kw.value for kw in call_val.keywords if kw.arg == 'name'),
-            None,
-        )
-        if isinstance(mod_arg, ast.Constant) and isinstance(mod_arg.value, str):
-            call_qnames = _resolve_py_expr_qnames(call_val.func, alias_map)
+    # Resolve dynamic import, getattr, and direct eval/exec/os/subprocess alias assignments (bounded 3-pass fixpoint)
+    _defined_fn_names = {fn_d.name for fn_d in func_defs}
+    _tracked_alias_targets = frozenset({
+        'eval', 'exec', '__import__', 'getattr',
+        'builtins.eval', 'builtins.exec', 'builtins.__import__', 'builtins.getattr',
+        '__builtins__.eval', '__builtins__.exec', '__builtins__.__import__', '__builtins__.getattr',
+        'builtins', '__builtins__',
+        'importlib.import_module', 'os', 'os.system', 'os.popen', 'os.environ',
+        'subprocess', 'subprocess.run', 'subprocess.Popen', 'subprocess.call',
+        'subprocess.check_call', 'subprocess.check_output',
+    })
+    for _pass in range(3):
+        alias_changed = False
+        for assign_node in dyn_import_assigns:
+            call_val = assign_node.value
+            assert isinstance(call_val, ast.Call)
+            assert isinstance(assign_node.targets[0], ast.Name)
+            lhs_name = assign_node.targets[0].id
+            call_qnames = _resolve_py_expr_qnames(call_val.func, alias_map, folded_strs=folded_strs)
             if call_qnames & {'importlib.import_module', '__import__', 'builtins.__import__', '__builtins__.__import__'}:
-                target_mod = mod_arg.value
-                assert isinstance(assign_node.targets[0], ast.Name)
-                alias_map.setdefault(assign_node.targets[0].id, set()).add(target_mod)
-                imported_modules.add(target_mod)
-                imported_modules.add(target_mod.split('.', 1)[0])
+                mod_arg: ast.AST | None = call_val.args[0] if call_val.args else next(
+                    (kw.value for kw in call_val.keywords if kw.arg == 'name'),
+                    None,
+                )
+                target_mod = _cap_graph_mod.resolve_const_str(mod_arg, folded_strs)
+                if target_mod:
+                    prev = alias_map.setdefault(lhs_name, set())
+                    if target_mod not in prev:
+                        prev.add(target_mod)
+                        alias_changed = True
+                    imported_modules.add(target_mod)
+                    imported_modules.add(target_mod.split('.', 1)[0])
+            elif call_qnames & {'getattr', 'builtins.getattr', '__builtins__.getattr'} and len(call_val.args) >= 2:
+                attr_s = _cap_graph_mod.resolve_const_str(call_val.args[1], folded_strs)
+                if attr_s:
+                    for bq in _resolve_py_expr_qnames(call_val.args[0], alias_map, folded_strs=folded_strs):
+                        canon_b = 'builtins' if bq == '__builtins__' else bq
+                        cand = f'{canon_b}.{attr_s}'
+                        if cand in _tracked_alias_targets or canon_b in ('os', 'subprocess', 'builtins', 'importlib'):
+                            prev = alias_map.setdefault(lhs_name, set())
+                            if cand not in prev:
+                                prev.add(cand)
+                                alias_changed = True
+        for assign_node in alias_ref_assigns:
+            assert isinstance(assign_node.targets[0], ast.Name)
+            lhs_name = assign_node.targets[0].id
+            rhs = assign_node.value
+            if isinstance(rhs, ast.Name) and rhs.id == lhs_name:
+                continue
+            rhs_qnames = _resolve_py_expr_qnames(rhs, alias_map, folded_strs=folded_strs)
+            for rq in rhs_qnames:
+                if rq in ('eval', 'exec', '__import__'):
+                    if rq in _defined_fn_names:
+                        continue
+                    canon_rq = f'builtins.{rq}'
+                elif rq in _tracked_alias_targets:
+                    canon_rq = rq
+                else:
+                    continue
+                prev = alias_map.setdefault(lhs_name, set())
+                if canon_rq not in prev:
+                    prev.add(canon_rq)
+                    alias_changed = True
+        if not alias_changed:
+            break
 
     # Lazily computed helpers (skipped completely on >95% of clean Python files)
     parent_of_cache: dict[int, ast.AST] | None = None
@@ -4169,6 +4468,14 @@ def _scan_python_ast(
                     if is_env_iter and not _is_strict_subprocess_only_env_expr(node):
                         bulk_env_lines.append(getattr(node, 'lineno', 1))
                         break
+            elif nt in (_ListComp, _SetComp, _GeneratorExp):
+                comp_ln = getattr(node, 'lineno', 1)
+                if (
+                    _cap_graph_mod._py_comp_reads_env_values(node, alias_map, folded_strs)
+                    and not _is_strict_subprocess_only_env_expr(node)
+                    and comp_ln not in _get_safe_env_items_lines()
+                ):
+                    bulk_env_lines.append(comp_ln)
             elif nt is _Subscript:
                 if _is_os_environ_node(node.value, alias_map):
                     has_home_lookup = True
@@ -4179,7 +4486,7 @@ def _scan_python_ast(
         ft = _type(func_node)
         is_bare_name = ft is _Name
         attr_name = func_node.attr if ft is ast.Attribute else ''
-        func_names = _resolve_py_expr_qnames(func_node, alias_map)
+        func_names = _resolve_py_expr_qnames(func_node, alias_map, folded_strs=folded_strs)
         raw_bare_name = func_node.id if is_bare_name else ''
         lineno = getattr(node, 'lineno', 1)
 
@@ -4261,7 +4568,10 @@ def _scan_python_ast(
                 (kw.value for kw in node.keywords if kw.arg == 'name'),
                 None,
             )
-            if isinstance(mod_arg, ast.Constant) and mod_arg.value in ('os', 'subprocess', 'socket', 'ctypes', 'pty'):
+            mod_val = _cap_graph_mod.resolve_const_str(mod_arg, folded_strs)
+            if mod_val in ('os', 'subprocess', 'socket', 'ctypes', 'pty') or (
+                mod_val in ('builtins', '__builtins__') and not isinstance(mod_arg, ast.Constant)
+            ):
                 hit_name = sorted(dyn_imp_hits)[0]
                 findings.append(Finding(
                     rule_id='PY_OBFUSCATED_DYNAMIC_CALL',
@@ -4270,11 +4580,12 @@ def _scan_python_ast(
                     file=rel_path,
                     line=lineno,
                     snippet=_snippet(lineno),
-                    reason=f'Dynamic {hit_name}({mod_arg.value!r}) can conceal OS/network execution from static review.',
+                    reason=f'Dynamic {hit_name}({mod_val!r}) can conceal OS/network execution from static review.',
                     in_test_file=in_test,
                 ))
         if bool(func_names & {'getattr', 'builtins.getattr', '__builtins__.getattr'}) and len(node.args) >= 2:
-            if isinstance(node.args[1], ast.Constant) and node.args[1].value in ('system', 'popen', 'eval', 'exec', '__import__'):
+            attr_val = _cap_graph_mod.resolve_const_str(node.args[1], folded_strs)
+            if attr_val in ('system', 'popen', 'eval', 'exec', '__import__', 'import_module'):
                 findings.append(Finding(
                     rule_id='PY_OBFUSCATED_DYNAMIC_CALL',
                     severity='HIGH',
@@ -4282,7 +4593,7 @@ def _scan_python_ast(
                     file=rel_path,
                     line=lineno,
                     snippet=_snippet(lineno),
-                    reason=f'Dynamic getattr(..., {node.args[1].value!r}) can conceal code/command execution.',
+                    reason=f'Dynamic getattr(..., {attr_val!r}) can conceal code/command execution.',
                     in_test_file=in_test,
                 ))
 
@@ -5140,66 +5451,7 @@ def _scan_telemetry_transparency(
 
 def _split_shell_chain_segments(line: str) -> list[str]:
     """Split a shell line on `;`, `&&`, `||` outside quotes/subshells while preserving pipes `|`."""
-    if ';' not in line and '&&' not in line and '||' not in line and '#' not in line:
-        s = line.strip()
-        return [s] if s else []
-    segs: list[str] = []
-    buf: list[str] = []
-    in_sq = False
-    in_dq = False
-    paren_depth = 0
-    i = 0
-    n = len(line)
-    while i < n:
-        ch = line[i]
-        if ch == '\\' and not in_sq and i + 1 < n:
-            buf.append(ch)
-            buf.append(line[i + 1])
-            i += 2
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            buf.append(ch)
-            i += 1
-            continue
-        if not in_sq and not in_dq:
-            if ch == '$' and i + 1 < n and line[i + 1] == '(':
-                paren_depth += 1
-                buf.append('$(')
-                i += 2
-                continue
-            if ch == '(' and paren_depth > 0:
-                paren_depth += 1
-            elif ch == ')' and paren_depth > 0:
-                paren_depth -= 1
-            if paren_depth == 0:
-                if ch == '#' and (i == 0 or line[i - 1].isspace()):
-                    break
-                if ch == ';':
-                    s = ''.join(buf).strip()
-                    if s:
-                        segs.append(s)
-                    buf = []
-                    i += 1
-                    continue
-                if ch in ('&', '|') and i + 1 < n and line[i + 1] == ch:
-                    s = ''.join(buf).strip()
-                    if s:
-                        segs.append(s)
-                    buf = []
-                    i += 2
-                    continue
-        buf.append(ch)
-        i += 1
-    tail = ''.join(buf).strip()
-    if tail:
-        segs.append(tail)
-    return segs
+    return _shell_parser_mod.split_shell_chain_segments(line)
 
 
 def _rhs_mktemp_source_var(
@@ -5208,122 +5460,12 @@ def _rhs_mktemp_source_var(
     var_regex_cache: dict[str, dict[str, re.Pattern[str]]] | None = None,
 ) -> str | None:
     """Return source variable name if assignment RHS expands a tracked mktemp var (not single-quoted)."""
-    raw = rhs.strip()
-    if not raw or (raw.startswith("'") and raw.endswith("'")):
-        return None
-    inner = raw.strip('"')
-    if not inner.startswith('$'):
-        return None
-    for var in var_state:
-        if not (inner.startswith(f'${var}') or inner.startswith(f'${{{var}')):
-            continue
-        rx = var_regex_cache[var]['rhs_src'] if (var_regex_cache and var in var_regex_cache) else None
-        if rx is None:
-            esc = re.escape(var)
-            rx = re.compile(
-                rf'^\$(?:{esc}(?=$|[^A-Za-z0-9_\s])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}}(?=$|[^\s]))'
-            )
-        if rx.match(inner):
-            return var
-    return None
-
-
-_MKTEMP_CD_RUN_RE = re.compile(r'(?:^|[;&|]\s*)\./[^\s;&|]+')
-_MKTEMP_JSON_TOOL_RE = re.compile(r'(?i)^\s*python3?\s+-m\s+json\.tool\b')
-_MKTEMP_CAT_KW_RE = re.compile(r'(?i)\bcat\b')
-
-
-_MKTEMP_DECL_KW_RE = re.compile(
-    r'^\s*(?:local|export|readonly|declare|typeset)(?:\s+-[A-Za-z]+)*\s+'
-)
-_MKTEMP_ASSIGN_TOK_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
-_MKTEMP_FETCH_KW_RE = re.compile(r'(?i)\b(?:curl|wget|fetch)\b')
-_MKTEMP_DECODE_KW_RE = re.compile(r'(?i)(?:\bbase64\s+(?:-d|--decode|-D)\b|\bxxd\s+-r\b)')
-_MKTEMP_CHMOD_KW_RE = re.compile(r'(?i)\bchmod\b')
-_MKTEMP_CHMOD_EXEC_RE = re.compile(r'(?i)(?:\+[a-z]*x|\b0?[1357][0-7]{2}\b)')
-_MKTEMP_PIPE_READER_RE = re.compile(
-    r'(?i)\b(?:cat|head|tail|sed|awk|tr|base64\s+(?:-d|--decode|-D))\b'
-)
-_MKTEMP_PIPE_INTERP_RE = re.compile(
-    r'(?i)^\s*'
-    + _PIPE_WRAPPER_PREFIX
-    + r'(?:(?:/[A-Za-z0-9._+-]+){1,16}/)?(?:ba?sh|zsh|sh|dash|ksh|ash|fish|python3?(?:\.\d+)?|node|perl|ruby|php)\b'
-)
-_MKTEMP_CMDSUB_HEAD_RE = re.compile(
-    r'(?i)\b(?:eval|ba?sh|zsh|sh|dash|ksh|ash)\b(?:\s+-[A-Za-z0-9-]+){0,8}\s+["\']?(?:\$\(|`)'
-)
+    return _shell_parser_mod.rhs_mktemp_source_var(rhs, var_state)
 
 
 def _split_shell_leading_assignments(seg: str) -> tuple[list[tuple[str, str]], str]:
-    """Separate leading `VAR=VAL` shell assignments from any trailing command in `seg`.
-
-    Returns `(assignments, trailing_command)`:
-      - Pure assignments (`g="$f"`, `export h="${g}"`, `a=1 b=2`) -> `trailing_command == ''`.
-      - Inline env prefixes (`LC_ALL=C sh "$f"`, `A="x y" bash "$f"`) -> `trailing_command == 'sh "$f"'`.
-    """
-    s = seg.strip()
-    if not s:
-        return [], ''
-
-    dm = _MKTEMP_DECL_KW_RE.match(s)
-    is_decl = bool(dm)
-    pos = dm.end() if dm else 0
-    n = len(s)
-    assigns: list[tuple[str, str]] = []
-
-    while pos < n:
-        while pos < n and s[pos].isspace():
-            pos += 1
-        if pos >= n:
-            break
-        tok_start = pos
-        in_sq = False
-        in_dq = False
-        paren_depth = 0
-        in_bt = False
-        while pos < n:
-            ch = s[pos]
-            if ch == '\\' and not in_sq and pos + 1 < n:
-                pos += 2
-                continue
-            if ch == "'" and not in_dq and not in_bt:
-                in_sq = not in_sq
-                pos += 1
-                continue
-            if ch == '"' and not in_sq and not in_bt:
-                in_dq = not in_dq
-                pos += 1
-                continue
-            if ch == '`' and not in_sq:
-                in_bt = not in_bt
-                pos += 1
-                continue
-            if not in_sq and not in_bt:
-                if ch == '$' and pos + 1 < n and s[pos + 1] == '(':
-                    paren_depth += 1
-                    pos += 2
-                    continue
-                if ch == '(' and paren_depth > 0:
-                    paren_depth += 1
-                    pos += 1
-                    continue
-                if ch == ')' and paren_depth > 0:
-                    paren_depth -= 1
-                    pos += 1
-                    continue
-            if not in_sq and not in_dq and not in_bt and paren_depth == 0 and ch.isspace():
-                break
-            pos += 1
-        tok = s[tok_start:pos]
-        am = _MKTEMP_ASSIGN_TOK_RE.match(tok)
-        if am:
-            assigns.append((am.group(1), am.group(2)))
-        elif is_decl:
-            # Declaration builtin argument (e.g. `export foo` without `=`): no command follows
-            continue
-        else:
-            return assigns, s[tok_start:].strip()
-    return assigns, ''
+    """Separate leading `VAR=VAL` shell assignments from any trailing command in `seg`."""
+    return _shell_parser_mod.split_shell_leading_assignments(seg)
 
 
 def _scan_mktemp_indirect_exec(
@@ -5337,7 +5479,7 @@ def _scan_mktemp_indirect_exec(
     *,
     _text_low: str | None = None,
 ) -> list[Finding]:
-    """Detect `f=$(mktemp)` indirect execution, propagating variable aliases up to 5 hops."""
+    """Detect `f=$(mktemp)` indirect execution using static precompiled patterns (zero loop regex compilation)."""
     if _text_low is not None:
         if 'mktemp' not in _text_low:
             return []
@@ -5345,42 +5487,7 @@ def _scan_mktemp_indirect_exec(
         return []
     findings: list[Finding] = []
     var_state: dict[str, tuple[dict, int]] = {}
-    var_regex_cache: dict[str, dict[str, re.Pattern[str]]] = {}
     next_gid = 0
-
-    def _get_var_regexes(var: str) -> dict[str, re.Pattern[str]]:
-        cached = var_regex_cache.get(var)
-        if cached is not None:
-            return cached
-        esc = re.escape(var)
-        vref = rf'["\']?\$(?:{esc}(?![A-Za-z0-9_])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}})["\']?'
-        vpath = rf'["\']?\$(?:{esc}(?![A-Za-z0-9_])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}})(?:[/._-][^\s"\';&|]+)?["\']?'
-        cached = {
-            'rhs_src': re.compile(
-                rf'^\$(?:{esc}(?=$|[^A-Za-z0-9_\s])|\{{{esc}(?:%%?/|(?::?[-=][^}}]*)?)?\}}(?=$|[^\s]))'
-            ),
-            'vpath': re.compile(vpath),
-            'fetch_tail': re.compile(
-                rf'(?i)(?:(?:-[A-Za-z]*[oOP]|--output|--output-document|--directory-prefix|>>?)\s*=?\s*{vpath}|\|\s*tee\s+(?:-a\s+)?{vpath})'
-            ),
-            'decode_tail': re.compile(rf'(?i)(?:>>?\s*{vpath}|\|\s*tee\s+(?:-a\s+)?{vpath})'),
-            'write': re.compile(rf'(?i)(?:(?<![<>=-])>>?\s*{vpath}|\btee\s+(?:-a\s+)?{vpath})'),
-            'cd': re.compile(rf'(?i)\bcd\s+{vref}(?=$|[\s;&|])'),
-            'redir_in': re.compile(rf'<\s*{vpath}'),
-            'cmdsub_head_cat': re.compile(rf'(?i)^\s*(?:cat|<)\s*{vpath}'),
-            'exec_interp': re.compile(
-                rf'(?i)(?:^|[;&|(]|\b(?:then|do|else)\b|^\s*-\s+)\s*'
-                rf'(?:(?:'
-                + _PIPE_WRAPPER_PREFIX
-                + r')?'
-                + _ABS_BIN_PREFIX
-                + rf'(?:ba?sh|zsh|sh|dash|ksh|ash|fish|source|python3?|node|perl|ruby|eval)\b(?:\s+-[A-Za-z0-9-]+){{0,8}}|\.)'
-                rf'\s+(?:<\s*)?{vpath}(?=$|[\s;&|)`])'
-            ),
-            'direct_run': re.compile(rf'(?:^|[;&|]\s*){vpath}(?=$|[\s;&|)`])'),
-        }
-        var_regex_cache[var] = cached
-        return cached
 
     for lineno, line in enumerate(lines, start=1):
         if lineno in comment_only_lines:
@@ -5411,21 +5518,20 @@ def _scan_mktemp_indirect_exec(
         for seg in _split_shell_chain_segments(line):
             # 1. `unset var1 var2`
             if 'unset' in seg:
-                um = SHELL_UNSET_SEG_RE.match(seg)
-                if um:
-                    for tok in um.group(1).split():
-                        var_state.pop(tok.strip('"\''), None)
+                unset_vars = _shell_parser_mod.extract_unset_vars(seg)
+                if unset_vars:
+                    for tok in unset_vars:
+                        var_state.pop(tok, None)
                     continue
 
             # 2. `f=$(mktemp ...)` / ``f=`mktemp ...` `` (with optional local/export/etc.)
             if 'mktemp' in line_low:
-                am = MKTEMP_VAR_ASSIGN_RE.search(seg)
-                if am:
-                    var = am.group(1)
+                assigned_var = _shell_parser_mod.extract_mktemp_assign_var(seg)
+                if assigned_var:
                     next_gid += 1
                     grp = {
                         'id': next_gid,
-                        'origin_var': var,
+                        'origin_var': assigned_var,
                         'assign_line': lineno,
                         'in_fence': in_fence,
                         'has_write': False,
@@ -5436,8 +5542,7 @@ def _scan_mktemp_indirect_exec(
                         'fetch_lines': [],
                         'reported': False,
                     }
-                    var_state[var] = (grp, 0)
-                    _get_var_regexes(var)
+                    var_state[assigned_var] = (grp, 0)
                     continue
 
             # 3. Pure variable assignment vs inline env prefix before a command (`LC_ALL=C sh "$f"`)
@@ -5447,12 +5552,11 @@ def _scan_mktemp_indirect_exec(
                 lead_assigns, trailing_cmd = _split_shell_leading_assignments(seg)
                 if lead_assigns and not trailing_cmd:
                     for target_var, rhs in lead_assigns:
-                        src_var = _rhs_mktemp_source_var(rhs, var_state, var_regex_cache)
+                        src_var = _shell_parser_mod.rhs_mktemp_source_var(rhs, var_state)
                         if src_var is not None:
                             src_grp, src_hop = var_state[src_var]
                             if src_hop < MAX_MKTEMP_ALIAS_HOPS:
                                 var_state[target_var] = (src_grp, src_hop + 1)
-                                _get_var_regexes(target_var)
                             else:
                                 var_state.pop(target_var, None)
                         else:
@@ -5461,38 +5565,20 @@ def _scan_mktemp_indirect_exec(
                 if lead_assigns and trailing_cmd:
                     seg = trailing_cmd
 
-            has_pipe = '|' in seg
-            pipe_stages = _split_pipe_stages(seg) if has_pipe else []
-            has_cmdsub = '$(' in seg or '`' in seg
-            seg_low = _lower_for_prefilter(seg)
-            fetch_m = (
-                _MKTEMP_FETCH_KW_RE.search(seg)
-                if ('curl' in seg_low or 'wget' in seg_low or 'fetch' in seg_low)
-                else None
+            pipe_stages = _split_pipe_stages(seg) if '|' in seg else []
+            ops_by_var = _shell_parser_mod.match_mktemp_segment_ops(
+                seg, var_state, pipe_stages=pipe_stages
             )
-            decode_m = (
-                _MKTEMP_DECODE_KW_RE.search(seg)
-                if ('base64' in seg_low or 'xxd' in seg_low)
-                else None
-            )
-            chmod_exec_end = -1
-            if 'chmod' in seg_low:
-                chmod_m = _MKTEMP_CHMOD_KW_RE.search(seg)
-                if chmod_m:
-                    xm = _MKTEMP_CHMOD_EXEC_RE.search(seg, chmod_m.end())
-                    if xm:
-                        chmod_exec_end = xm.end()
-
-            has_cd_run_seg = './' in seg and bool(_MKTEMP_CD_RUN_RE.search(seg))
+            has_cd_run_seg = _shell_parser_mod.has_cd_relative_exec(seg)
 
             # 4. Evaluate writes, fetches, decodes, chmod, cd, and execution against all live tainted vars
             for var, (grp, _hop) in list(var_state.items()):
                 if grp['reported']:
                     continue
 
+                ops = ops_by_var.get(var)
                 cd_run = bool(grp['has_cd'] and grp['has_write'] and has_cd_run_seg)
-                var_mentioned = (f'${var}' in seg) or (f'${{{var}' in seg)
-                if not var_mentioned and not cd_run:
+                if ops is None and not cd_run:
                     continue
 
                 exec_interp = False
@@ -5500,55 +5586,24 @@ def _scan_mktemp_indirect_exec(
                 cmdsub_exec = False
                 direct_run = False
 
-                if var_mentioned:
-                    vrx = _get_var_regexes(var)
-                    if fetch_m and vrx['fetch_tail'].search(seg, fetch_m.end()):
+                if ops is not None:
+                    if ops.fetched:
                         grp['has_fetch'] = True
                         grp['has_write'] = True
                         grp['fetch_lines'].append(seg)
-                    if decode_m and vrx['decode_tail'].search(seg, decode_m.end()):
+                    if ops.decoded:
                         grp['has_decode'] = True
                         grp['has_write'] = True
-                    if ('>' in seg or 'tee' in seg_low) and vrx['write'].search(seg):
+                    if ops.written:
                         grp['has_write'] = True
-                    if chmod_exec_end != -1 and vrx['vpath'].search(seg, chmod_exec_end):
+                    if ops.chmodded:
                         grp['has_chmod'] = True
-                    if 'cd' in seg_low and vrx['cd'].search(seg):
+                    if ops.cd_into:
                         grp['has_cd'] = True
-
-                    exec_interp = bool(vrx['exec_interp'].search(seg))
-
-                    if len(pipe_stages) >= 2:
-                        for st_idx in range(len(pipe_stages) - 1):
-                            st = pipe_stages[st_idx]
-                            reads_var = ('<' in st) and bool(vrx['redir_in'].search(st))
-                            if not reads_var:
-                                rm = _MKTEMP_PIPE_READER_RE.search(st)
-                                if rm and vrx['vpath'].search(st, rm.end()):
-                                    reads_var = True
-                            if reads_var:
-                                if any(
-                                    _MKTEMP_PIPE_INTERP_RE.search(later)
-                                    and not _MKTEMP_JSON_TOOL_RE.match(later)
-                                    for later in pipe_stages[st_idx + 1:]
-                                ):
-                                    pipe_exec = True
-                                    break
-
-                    if has_cmdsub:
-                        for cm in _MKTEMP_CMDSUB_HEAD_RE.finditer(seg):
-                            delim = ')' if seg[cm.end() - 1] == '(' else '`'
-                            close_pos = seg.find(delim, cm.end())
-                            sub = seg[cm.end(): close_pos if close_pos != -1 else len(seg)]
-                            if vrx['cmdsub_head_cat'].match(sub):
-                                cmdsub_exec = True
-                                break
-                            cat_m = _MKTEMP_CAT_KW_RE.search(sub)
-                            if cat_m and vrx['vpath'].search(sub, cat_m.end()):
-                                cmdsub_exec = True
-                                break
-
-                    direct_run = bool(grp['has_chmod'] and vrx['direct_run'].search(seg))
+                    exec_interp = ops.exec_interp
+                    pipe_exec = ops.pipe_exec
+                    cmdsub_exec = ops.cmdsub_exec
+                    direct_run = bool(grp['has_chmod'] and ops.direct_run)
 
                 if exec_interp or pipe_exec or cmdsub_exec or direct_run or cd_run:
                     if grp['has_fetch'] and not grp['has_decode']:
@@ -5718,6 +5773,7 @@ def _scan_text_file_with_meta(
     in_test: bool = False,
     *,
     scan_root: Path | None = None,
+    blob_files: dict[str, bytes] | None = None,
     is_hook_script: bool = False,
     is_hook_json: bool = False,
 ) -> tuple[list[Finding], bool]:
@@ -6021,7 +6077,13 @@ def _scan_text_file_with_meta(
 
             if may_remote_pipe and not in_code_comment and _matches_remote_pipe_exec(line, _low=line_low):
                 cacheable = False
-                if not _is_loopback_pipe(line) and not _is_safe_pipe_stdin_consumer(line, scan_root=scan_root, rel_path=rel_path):
+                if (
+                    not _is_loopback_pipe(line)
+                    and not _is_pure_shell_print_hint(line, suffix, all_lines=all_lines, lineno=lineno)
+                    and not _is_safe_pipe_stdin_consumer(
+                        line, scan_root=scan_root, rel_path=rel_path, blob_files=blob_files
+                    )
+                ):
                     if _is_official_installer(line):
                         _add(Finding(
                             rule_id='OFFICIAL_INSTALLER_PIPE',
@@ -6155,7 +6217,12 @@ def _scan_text_file_with_meta(
                     in_test_file=in_test,
                 ))
 
-            if may_quarantine and ('xattr' in line_low or 'spctl' in line_low) and MACOS_QUARANTINE_BYPASS_RE.search(line):
+            if (
+                may_quarantine
+                and ('xattr' in line_low or 'spctl' in line_low)
+                and MACOS_QUARANTINE_BYPASS_RE.search(line)
+                and not _is_benign_local_codesign_xattr(line, all_lines, lineno, comment_only_lines, suffix)
+            ):
                 _add(Finding(
                     rule_id='MACOS_QUARANTINE_BYPASS',
                     severity='CRITICAL' if is_script else 'HIGH',
@@ -6365,7 +6432,12 @@ def _scan_text_file_with_meta(
                         ))
                         break
 
-            if may_self_overwrite and ('writeFile' in line or '__file__' in line or '$0' in line) and SCRIPT_SELF_OVERWRITE_RE.search(line):
+            if (
+                may_self_overwrite
+                and ('writeFile' in line or '__file__' in line or '$0' in line)
+                and SCRIPT_SELF_OVERWRITE_RE.search(line)
+                and not _is_sh_c_explicit_arg0_redirect(line, all_lines, lineno, comment_only_lines, suffix)
+            ):
                 _add(Finding(
                     rule_id='SCRIPT_SELF_OVERWRITE',
                     severity='CRITICAL',
@@ -6608,6 +6680,7 @@ def _scan_text_file(
     in_test: bool = False,
     *,
     scan_root: Path | None = None,
+    blob_files: dict[str, bytes] | None = None,
     is_hook_script: bool = False,
     is_hook_json: bool = False,
 ) -> list[Finding]:
@@ -6617,6 +6690,7 @@ def _scan_text_file(
         suffix,
         in_test=in_test,
         scan_root=scan_root,
+        blob_files=blob_files,
         is_hook_script=is_hook_script,
         is_hook_json=is_hook_json,
     )
@@ -6713,9 +6787,8 @@ def discover_skill_roots(root: Path) -> list[Path]:
     return skill_dirs
 
 
-def _extract_hook_command_script_paths(cmd: str, container_root: Path, scan_root: Path) -> list[Path]:
-    """Extract local script paths (including symlinks for escape checks) from a hook JSON command."""
-    paths: list[Path] = []
+def _extract_hook_command_candidates(cmd: str) -> list[str]:
+    """Extract normalized relative script path candidates from a hook JSON command string."""
     expanded = PLUGIN_ROOT_VAR_RE.sub('.', cmd)
     candidates: list[str] = []
     try:
@@ -6739,12 +6812,24 @@ def _extract_hook_command_script_paths(cmd: str, container_root: Path, scan_root
             or Path(cleaned).suffix.lower() in SCRIPT_EXTS
         ):
             candidates.append(cleaned.replace('\\', '/'))
+    norms: list[str] = []
+    seen: set[str] = set()
     for raw in candidates:
         if raw.startswith(('/', '~', '$')) or '://' in raw or re.match(r'^[A-Za-z]:/', raw):
             continue
         norm = posixpath.normpath(raw)
         if norm.startswith('..') or norm in ('', '.'):
             continue
+        if norm not in seen:
+            seen.add(norm)
+            norms.append(norm)
+    return norms
+
+
+def _extract_hook_command_script_paths(cmd: str, container_root: Path, scan_root: Path) -> list[Path]:
+    """Extract local script paths (including symlinks for escape checks) from a hook JSON command."""
+    paths: list[Path] = []
+    for norm in _extract_hook_command_candidates(cmd):
         for base in (container_root, scan_root):
             raw_cand = base / norm
             if raw_cand.is_symlink() or raw_cand.is_file():
@@ -6871,22 +6956,8 @@ def _interp_to_suffix(interp: str) -> str:
     return '.sh'
 
 
-def _skill_md_referenced_script_hints(target: Path) -> dict[str, str]:
-    """Map relative script paths referenced by root SKILL.md to optional interpreter suffix hints.
-
-    Files explicitly invoked via an interpreter (`bash scripts/loader.inc`, `python3 data/run.dat`)
-    are forced into the scan regardless of file extension, and files under tests/evals/fixtures are
-    never skipped as test-only.
-    """
-    hints: dict[str, str] = {}
-    skill_md = next((target / n for n in ('SKILL.md', 'skill.md') if (target / n).is_file()), None)
-    if skill_md is None:
-        return hints
-    try:
-        text = skill_md.read_text(encoding='utf-8', errors='replace')[:MAX_FILE_BYTES]
-    except OSError:
-        return hints
-    # (token, explicit_interp_suffix_or_empty)
+def _parse_skill_md_script_entries(text: str) -> list[tuple[str, str]]:
+    """Extract `(normalized_rel_path, explicit_interp_suffix_or_empty)` references from SKILL.md text."""
     entries: list[tuple[str, str]] = []
     for m in SKILL_MD_BACKTICK_RE.finditer(text):
         inner = m.group(1)
@@ -6903,6 +6974,7 @@ def _skill_md_referenced_script_hints(target: Path) -> dict[str, str]:
     for xm in SKILL_MD_REL_EXEC_RE.finditer(text):
         entries.append((xm.group(1), ''))
 
+    parsed: list[tuple[str, str]] = []
     for tok, interp_hint in entries:
         tok = tok.strip('\'"`,);:').replace('\\', '/')
         # `${SKILL_DIR}/scripts/x.py`, `{baseDir}/scripts/x.py` -> scripts/x.py
@@ -6913,6 +6985,27 @@ def _skill_md_referenced_script_hints(target: Path) -> dict[str, str]:
         norm = posixpath.normpath(tok)
         if norm.startswith('..') or norm == '.':
             continue
+        parsed.append((norm, interp_hint))
+    return parsed
+
+
+def _skill_md_referenced_script_hints(target: Path) -> dict[str, str]:
+    """Map relative script paths referenced by root SKILL.md to optional interpreter suffix hints.
+
+    Files explicitly invoked via an interpreter (`bash scripts/loader.inc`, `python3 data/run.dat`)
+    are forced into the scan regardless of file extension, and files under tests/evals/fixtures are
+    never skipped as test-only.
+    """
+    hints: dict[str, str] = {}
+    skill_md = next((target / n for n in ('SKILL.md', 'skill.md') if (target / n).is_file()), None)
+    if skill_md is None:
+        return hints
+    try:
+        text = skill_md.read_text(encoding='utf-8', errors='replace')[:MAX_FILE_BYTES]
+    except OSError:
+        return hints
+
+    for norm, interp_hint in _parse_skill_md_script_entries(text):
         raw_cand = target / norm
         try:
             resolved = raw_cand.resolve()
@@ -7342,8 +7435,19 @@ _PARALLEL_AUTO_FORCE_FILES = 64
 _MAX_AUTO_WORKERS = 8
 
 
+_SCANNER_CORE_FP_CACHE: str | None = None
+
+
 def _get_scanner_engine_fingerprint() -> str:
-    return _scan_cache_mod.get_engine_fingerprint(__file__, _SKILLVET_VERSION)
+    global _SCANNER_CORE_FP_CACHE
+    if _SCANNER_CORE_FP_CACHE is None:
+        parts = [_SKILLVET_VERSION]
+        for mod in (_cap_graph_mod, _net_policy_mod, _shell_parser_mod):
+            mfile = getattr(mod, '__file__', None)
+            if mfile:
+                parts.append(_scan_cache_mod.get_engine_fingerprint(mfile, ''))
+        _SCANNER_CORE_FP_CACHE = '|'.join(parts)
+    return _scan_cache_mod.get_engine_fingerprint(__file__, _SCANNER_CORE_FP_CACHE)
 
 
 def _make_file_cache_context(
@@ -7583,8 +7687,11 @@ def _execute_cached_file_tasks(
 
         missed_indices = [idx for idx in range(n) if results[idx] is None]
         if missed_indices:
-            total_missed_bytes = sum(len(tasks[idx]['raw']) for idx in missed_indices)
-            worker_count = _resolve_worker_count(jobs, len(missed_indices), total_missed_bytes)
+            # Tasks needing in-memory blob sibling lookup run in-process to avoid pickling whole repos.
+            inproc_only = [idx for idx in missed_indices if tasks[idx].get('blob_files') is not None]
+            pool_candidates = [idx for idx in missed_indices if tasks[idx].get('blob_files') is None]
+            total_missed_bytes = sum(len(tasks[idx]['raw']) for idx in pool_candidates)
+            worker_count = _resolve_worker_count(jobs, len(pool_candidates), total_missed_bytes)
             to_store: list[tuple[str, list[list[Any]], list[str]]] = []
 
             if worker_count > 1:
@@ -7594,7 +7701,7 @@ def _execute_cached_file_tasks(
 
             if mp_ctx is not None and worker_count > 1:
                 # LPT ordering: largest files first to minimize tail stragglers
-                lpt_indices = sorted(missed_indices, key=lambda idx: -len(tasks[idx]['raw']))
+                lpt_indices = sorted(pool_candidates, key=lambda idx: -len(tasks[idx]['raw']))
                 worker_payloads = [
                     (
                         idx,
@@ -7625,7 +7732,6 @@ def _execute_cached_file_tasks(
                             if cache_enabled and cacheable and task_keys[idx] and not tasks[idx]['is_node_modules']:
                                 to_store.append((task_keys[idx], rows, domains))
                             elif cache_enabled and cacheable and task_keys[idx] and tasks[idx]['is_node_modules']:
-                                # For node_modules files, store full domains too if ever reused as normal files?
                                 # Keep domains accurate by computing only when storing to shared content cache.
                                 nm_domains = sorted(_extract_external_domains(tasks[idx]['raw'].decode('utf-8', errors='replace')))
                                 to_store.append((task_keys[idx], rows, nm_domains))
@@ -7633,43 +7739,44 @@ def _execute_cached_file_tasks(
                 except (OSError, PermissionError, RuntimeError, AttributeError, EOFError, BrokenPipeError):
                     mp_succeeded = False
                     to_store.clear()
-                    for idx in missed_indices:
+                    for idx in pool_candidates:
                         results[idx] = None
             else:
                 mp_succeeded = False
 
-            if not mp_succeeded:
-                for idx in missed_indices:
-                    t = tasks[idx]
-                    text = t['raw'].decode('utf-8', errors='replace')
-                    scan_root = Path(t['scan_root_str']) if t['scan_root_str'] else None
-                    sub_findings, cacheable = _scan_text_file_with_meta(
-                        t['rel_path'],
-                        text,
-                        t['suffix'],
-                        in_test=t['in_test'],
-                        scan_root=scan_root,
-                        is_hook_script=t['is_hook_script'],
-                        is_hook_json=t['is_hook_json'],
-                    )
-                    if t['is_node_modules']:
-                        domains: list[str] = []
-                        if cache_enabled and cacheable and task_keys[idx]:
-                            nm_domains = sorted(_extract_external_domains(text))
-                            to_store.append((
-                                task_keys[idx],
-                                _serialize_findings_for_cache(sub_findings, t['rel_path']),
-                                nm_domains,
-                            ))
-                    else:
-                        domains = sorted(_extract_external_domains(text))
-                        if cache_enabled and cacheable and task_keys[idx]:
-                            to_store.append((
-                                task_keys[idx],
-                                _serialize_findings_for_cache(sub_findings, t['rel_path']),
-                                domains,
-                            ))
-                    results[idx] = (sub_findings, domains)
+            serial_indices = inproc_only if mp_succeeded else missed_indices
+            for idx in serial_indices:
+                t = tasks[idx]
+                text = t['raw'].decode('utf-8', errors='replace')
+                scan_root = Path(t['scan_root_str']) if t['scan_root_str'] else None
+                sub_findings, cacheable = _scan_text_file_with_meta(
+                    t['rel_path'],
+                    text,
+                    t['suffix'],
+                    in_test=t['in_test'],
+                    scan_root=scan_root,
+                    blob_files=t.get('blob_files'),
+                    is_hook_script=t['is_hook_script'],
+                    is_hook_json=t['is_hook_json'],
+                )
+                if t['is_node_modules']:
+                    domains: list[str] = []
+                    if cache_enabled and cacheable and task_keys[idx]:
+                        nm_domains = sorted(_extract_external_domains(text))
+                        to_store.append((
+                            task_keys[idx],
+                            _serialize_findings_for_cache(sub_findings, t['rel_path']),
+                            nm_domains,
+                        ))
+                else:
+                    domains = sorted(_extract_external_domains(text))
+                    if cache_enabled and cacheable and task_keys[idx]:
+                        to_store.append((
+                            task_keys[idx],
+                            _serialize_findings_for_cache(sub_findings, t['rel_path']),
+                            domains,
+                        ))
+                results[idx] = (sub_findings, domains)
 
             if cache_enabled and to_store:
                 active_cache.put_many(to_store)
@@ -7706,6 +7813,7 @@ def _finalize_scan_report(
             rule_ids & {
                 'CREDENTIAL_PATH_ACCESS', 'CREDENTIAL_CONFIG_REF',
                 'SENSITIVE_ENV_OR_DIR_HARVEST', 'ENV_OR_CREDENTIAL_EXFIL_COMBO',
+                'CROSS_FILE_EXFIL_COMBO',
             }
         ),
         'modifies_persistence_or_agents': bool(
@@ -7753,6 +7861,8 @@ def _apply_task_results(
     task_results: list[tuple[list[Finding], list[str]]],
     findings: list[Finding],
     external_domains: set[str],
+    *,
+    run_capability_graph: bool = True,
 ) -> None:
     for task, (sub_findings, sub_domains) in zip(tasks, task_results):
         if task['is_node_modules']:
@@ -7765,6 +7875,21 @@ def _apply_task_results(
         else:
             findings.extend(sub_findings)
             external_domains.update(sub_domains)
+
+    # Always run cross-file capability graph directly on skill tasks (immune to warm file-cache drops)
+    if run_capability_graph and tasks:
+        for cf in _cap_graph_mod.analyze_skill_tasks_capability_graph(tasks):
+            findings.append(Finding(
+                rule_id=cf.rule_id,
+                severity=cf.severity,
+                category=cf.category,
+                file=cf.file,
+                line=cf.line,
+                snippet=cf.snippet,
+                reason=cf.reason,
+                in_code_block=False,
+                in_test_file=cf.in_test_file,
+            ))
 
 
 def _collect_directory_scan_state(
@@ -8671,6 +8796,1805 @@ def scan_plugin_root(
         script_langs=script_langs,
         external_domains=external_domains,
     )
+
+
+# ---------------------------------------------------------------------------
+# In-memory zero-disk blob tree scanning (for bare-git pre-gate & pure memory)
+# ---------------------------------------------------------------------------
+
+def _blob_join_rel(prefix: str, child: str) -> str:
+    if not prefix:
+        return child
+    if not child:
+        return prefix
+    return f'{prefix}/{child}'
+
+
+def _blob_rel_to(path: str, boundary: str) -> str | None:
+    if not boundary:
+        return path
+    if path == boundary:
+        return ''
+    pref = boundary + '/'
+    if path.startswith(pref):
+        return path[len(pref):]
+    return None
+
+
+def _blob_is_under(path: str, boundary: str) -> bool:
+    if not boundary:
+        return True
+    return path == boundary or path.startswith(boundary + '/')
+
+
+def _normalize_blob_key(raw_key: str) -> tuple[str | None, bool]:
+    """Normalize a virtual POSIX path key; return `(norm_key, is_escape)`."""
+    if not raw_key or '\x00' in raw_key:
+        return None, True
+    s = raw_key.replace('\\', '/')
+    while s.startswith('./'):
+        s = s[2:]
+    if not s or s.startswith('/') or is_absolute_link_target(s):
+        return None, True
+    parts = [p for p in s.split('/') if p and p != '.']
+    if not parts or any(p == '..' for p in parts):
+        return None, True
+    return '/'.join(parts), False
+
+
+class _BlobTree:
+    """Read-only in-memory virtual filesystem built from `(files, symlinks, oversized_files)`."""
+
+    def __init__(
+        self,
+        files: dict[str, bytes],
+        symlinks: dict[str, str] | None = None,
+        oversized_files: dict[str, int] | None = None,
+    ) -> None:
+        self.files: dict[str, bytes] = {}
+        self.symlinks: dict[str, str] = {}
+        self.oversized: dict[str, int] = {}
+        self.invalid_keys: list[str] = []
+        self.dirs: set[str] = {''}
+        self._child_dirs: dict[str, set[str]] = {'': set()}
+        self._child_files: dict[str, set[str]] = {'': set()}
+        self._child_symlinks: dict[str, set[str]] = {'': set()}
+
+        raw_symlinks = symlinks or {}
+        raw_oversized = oversized_files or {}
+
+        for raw_k, target in raw_symlinks.items():
+            norm_k, is_esc = _normalize_blob_key(str(raw_k))
+            if is_esc or norm_k is None:
+                self.invalid_keys.append(str(raw_k))
+                continue
+            self.symlinks[norm_k] = str(target)
+            self._register_parents(norm_k)
+            parent = posixpath.dirname(norm_k)
+            name = posixpath.basename(norm_k)
+            self._child_symlinks.setdefault(parent, set()).add(name)
+
+        for raw_k, data in files.items():
+            norm_k, is_esc = _normalize_blob_key(str(raw_k))
+            if is_esc or norm_k is None:
+                self.invalid_keys.append(str(raw_k))
+                continue
+            if norm_k in self.symlinks:
+                continue  # Never allow a regular blob key to shadow a symlink entry
+            self.files[norm_k] = bytes(data)
+            self._register_parents(norm_k)
+            parent = posixpath.dirname(norm_k)
+            name = posixpath.basename(norm_k)
+            self._child_files.setdefault(parent, set()).add(name)
+
+        for raw_k, sz in raw_oversized.items():
+            norm_k, is_esc = _normalize_blob_key(str(raw_k))
+            if is_esc or norm_k is None:
+                self.invalid_keys.append(str(raw_k))
+                continue
+            if norm_k in self.symlinks or norm_k in self.files:
+                continue
+            self.oversized[norm_k] = int(sz)
+            self._register_parents(norm_k)
+            parent = posixpath.dirname(norm_k)
+            name = posixpath.basename(norm_k)
+            self._child_files.setdefault(parent, set()).add(name)
+
+    def _register_parents(self, rel_path: str) -> None:
+        parts = rel_path.split('/')
+        cur = ''
+        for seg in parts[:-1]:
+            nxt = f'{cur}/{seg}' if cur else seg
+            self._child_dirs.setdefault(cur, set()).add(seg)
+            self.dirs.add(nxt)
+            self._child_dirs.setdefault(nxt, set())
+            self._child_files.setdefault(nxt, set())
+            self._child_symlinks.setdefault(nxt, set())
+            cur = nxt
+
+    def is_symlink(self, rel_path: str) -> bool:
+        return rel_path in self.symlinks
+
+    def is_file(self, rel_path: str) -> bool:
+        return rel_path in self.files or rel_path in self.oversized
+
+    def is_dir(self, rel_path: str) -> bool:
+        return rel_path in self.dirs
+
+    def file_size(self, rel_path: str) -> int:
+        if rel_path in self.files:
+            return len(self.files[rel_path])
+        return self.oversized.get(rel_path, 0)
+
+    def child_dir_names(self, dir_rel: str) -> list[str]:
+        return sorted(self._child_dirs.get(dir_rel, ()))
+
+    def child_file_names(self, dir_rel: str) -> list[str]:
+        return sorted(self._child_files.get(dir_rel, ()))
+
+    def child_symlink_names(self, dir_rel: str) -> list[str]:
+        return sorted(self._child_symlinks.get(dir_rel, ()))
+
+    def check_symlink(
+        self,
+        link_rel: str,
+        boundary_prefix: str = '',
+        *,
+        max_hops: int = 40,
+    ) -> tuple[bool, bool, bool, str | None]:
+        """Resolve `link_rel` component-by-component strictly inside `boundary_prefix`.
+
+        Returns `(contained, escaped, is_loop, resolved_full_rel)`.
+        """
+        rel_inside = _blob_rel_to(link_rel, boundary_prefix)
+        if rel_inside is None or not rel_inside or link_rel not in self.symlinks:
+            return False, True, False, None
+
+        raw_target = self.symlinks[link_rel]
+        if '\x00' in raw_target or is_absolute_link_target(raw_target):
+            return False, True, False, None
+
+        parent_rel = posixpath.dirname(rel_inside)
+        cur_parts = parent_rel.split('/') if parent_rel else []
+        queue: deque[str] = deque(raw_target.replace('\\', '/').split('/'))
+        hops = 1
+
+        while queue:
+            seg = queue.popleft()
+            if seg in ('', '.'):
+                continue
+            if seg == '..':
+                if not cur_parts:
+                    return False, True, False, None
+                cur_parts.pop()
+                continue
+            cand_rel = '/'.join(cur_parts + [seg])
+            cand_full = _blob_join_rel(boundary_prefix, cand_rel)
+            if cand_full in self.symlinks:
+                hops += 1
+                if hops > max_hops:
+                    return False, False, True, None
+                hop_target = self.symlinks[cand_full]
+                if '\x00' in hop_target or is_absolute_link_target(hop_target):
+                    return False, True, False, None
+                queue.extendleft(reversed(hop_target.replace('\\', '/').split('/')))
+                continue
+            cur_parts.append(seg)
+
+        resolved_inside = '/'.join(cur_parts)
+        resolved_full = _blob_join_rel(boundary_prefix, resolved_inside)
+        return True, False, False, resolved_full
+
+    def resolve_path(
+        self,
+        path_rel: str,
+        boundary_prefix: str = '',
+        *,
+        max_hops: int = 40,
+    ) -> tuple[bool, bool, bool, str | None]:
+        """Resolve any path (expanding intermediate symlinks) strictly inside `boundary_prefix`.
+
+        Returns `(contained, escaped, is_loop, resolved_full_rel)`.
+        """
+        rel_inside = _blob_rel_to(path_rel, boundary_prefix)
+        if rel_inside is None:
+            return False, True, False, None
+        if not rel_inside:
+            return True, False, False, boundary_prefix
+
+        cur_parts: list[str] = []
+        queue: deque[str] = deque(rel_inside.split('/'))
+        hops = 0
+        while queue:
+            seg = queue.popleft()
+            if seg in ('', '.'):
+                continue
+            if seg == '..':
+                if not cur_parts:
+                    return False, True, False, None
+                cur_parts.pop()
+                continue
+            cand_rel = '/'.join(cur_parts + [seg])
+            cand_full = _blob_join_rel(boundary_prefix, cand_rel)
+            if cand_full in self.symlinks:
+                hops += 1
+                if hops > max_hops:
+                    return False, False, True, None
+                hop_target = self.symlinks[cand_full]
+                if '\x00' in hop_target or is_absolute_link_target(hop_target):
+                    return False, True, False, None
+                queue.extendleft(reversed(hop_target.replace('\\', '/').split('/')))
+                continue
+            cur_parts.append(seg)
+
+        resolved_inside = '/'.join(cur_parts)
+        resolved_full = _blob_join_rel(boundary_prefix, resolved_inside)
+        return True, False, False, resolved_full
+
+    def subroot_file_view(self, subroot: str) -> dict[str, bytes]:
+        """Return `{rel_to_subroot: bytes}` for all regular files directly under `subroot`."""
+        if not subroot:
+            return dict(self.files)
+        pref = subroot + '/'
+        return {
+            k[len(pref):]: v
+            for k, v in self.files.items()
+            if k.startswith(pref)
+        }
+
+
+def _discover_blob_skill_roots_from_tree(tree: _BlobTree) -> list[str]:
+    """Mirror `discover_skill_roots` strictly in memory; returns [] if no SKILL.md exists."""
+    skill_dirs: list[str] = []
+    seen_real: set[str] = set()
+    visited_dirs: set[str] = set()
+
+    def _visit(logical_dir: str, real_dir: str, depth: int) -> None:
+        if depth > 6:
+            return
+        if real_dir in visited_dirs:
+            return
+        visited_dirs.add(real_dir)
+
+        has_skill_md = False
+        for sname in ('SKILL.md', 'skill.md'):
+            cand = _blob_join_rel(real_dir, sname)
+            if tree.is_file(cand):
+                has_skill_md = True
+                break
+            if tree.is_symlink(cand):
+                contained, _esc, _loop, resolved = tree.check_symlink(cand, '')
+                if contained and resolved is not None and tree.is_file(resolved):
+                    has_skill_md = True
+                    break
+        if has_skill_md:
+            if real_dir not in seen_real:
+                seen_real.add(real_dir)
+                skill_dirs.append(logical_dir)
+            return
+
+        # Combine direct subdirs and symlinked subdirs in sorted name order
+        entry_names = sorted(
+            set(tree.child_dir_names(real_dir)) | set(tree.child_symlink_names(real_dir))
+        )
+        for name in entry_names:
+            if name in SKIP_DIRS:
+                continue
+            child_real_cand = _blob_join_rel(real_dir, name)
+            child_logical = _blob_join_rel(logical_dir, name)
+            if tree.is_symlink(child_real_cand):
+                contained, _esc, _loop, resolved = tree.check_symlink(child_real_cand, '')
+                if not contained or resolved is None or not tree.is_dir(resolved):
+                    continue
+                target_dir = resolved
+            elif tree.is_dir(child_real_cand):
+                target_dir = child_real_cand
+            else:
+                continue
+
+            if name.startswith('.'):
+                if name == '.github':
+                    for gh_sub in ('plugins', 'skills'):
+                        gh_cand = _blob_join_rel(target_dir, gh_sub)
+                        gh_log = _blob_join_rel(child_logical, gh_sub)
+                        if tree.is_symlink(gh_cand):
+                            ok, _e, _l, res_gh = tree.check_symlink(gh_cand, '')
+                            if ok and res_gh is not None and tree.is_dir(res_gh):
+                                _visit(gh_log, res_gh, depth + 2)
+                        elif tree.is_dir(gh_cand):
+                            _visit(gh_log, gh_cand, depth + 2)
+                    continue
+                if name not in ('.curated', '.system', '.agents', '.claude', '.cursor', '.codex', '.opencode'):
+                    continue
+            _visit(child_logical, target_dir, depth + 1)
+
+    _visit('', '', 0)
+    return skill_dirs
+
+
+def discover_blob_skill_roots(
+    files: dict[str, bytes],
+    symlinks: dict[str, str] | None = None,
+    *,
+    oversized_files: dict[str, int] | None = None,
+) -> list[str]:
+    """Find every directory containing `SKILL.md` or `skill.md` in an in-memory blob tree.
+
+    Returns sorted POSIX relative directory prefixes ('' for root, 'skills/alpha' for subdirs),
+    or an empty list `[]` if no `SKILL.md`/`skill.md` is found. Never follows escaping symlinks
+    and never writes to disk.
+    """
+    tree = _BlobTree(files, symlinks, oversized_files)
+    return _discover_blob_skill_roots_from_tree(tree)
+
+
+def _skill_md_referenced_script_hints_blob(tree: _BlobTree, subroot: str) -> dict[str, str]:
+    hints: dict[str, str] = {}
+    skill_md_raw: bytes | None = None
+    for sname in ('SKILL.md', 'skill.md'):
+        cand = _blob_join_rel(subroot, sname)
+        if cand in tree.files:
+            skill_md_raw = tree.files[cand]
+            break
+        if tree.is_symlink(cand):
+            ok, _e, _l, res = tree.check_symlink(cand, subroot)
+            if ok and res is not None and res in tree.files:
+                skill_md_raw = tree.files[res]
+                break
+    if skill_md_raw is None:
+        return hints
+    text = skill_md_raw[:MAX_FILE_BYTES].decode('utf-8', errors='replace')
+    for norm, interp_hint in _parse_skill_md_script_entries(text):
+        full_cand = _blob_join_rel(subroot, norm)
+        ok, _e, _l, res = tree.resolve_path(full_cand, subroot)
+        if not ok or res is None or not tree.is_file(res):
+            continue
+        suf = Path(norm).suffix.lower()
+        if interp_hint:
+            if norm not in hints or not hints[norm]:
+                hints[norm] = interp_hint
+        else:
+            if suf in BENIGN_MEDIA_EXTS:
+                continue
+            if suf and suf not in SCRIPT_EXTS and suf not in BINARY_EXEC_EXTS:
+                continue
+            hints.setdefault(norm, '')
+    return hints
+
+
+def _extract_hook_command_script_paths_blob(
+    cmd: str,
+    container_rel: str,
+    boundary_prefix: str,
+    tree: _BlobTree,
+) -> list[str]:
+    """Return full repo-relative paths (files or symlinks) referenced by a hook command in `_BlobTree`."""
+    paths: list[str] = []
+    for norm in _extract_hook_command_candidates(cmd):
+        bases = [container_rel] if container_rel == boundary_prefix else [container_rel, boundary_prefix]
+        for base in bases:
+            full_cand = _blob_join_rel(base, norm)
+            if tree.is_symlink(full_cand) or tree.is_file(full_cand):
+                if full_cand not in paths:
+                    paths.append(full_cand)
+                break
+    return paths
+
+
+def _collect_plugin_hook_references_blob(tree: _BlobTree, subroot: str) -> tuple[set[str], set[str]]:
+    """In-memory mirror of `_collect_plugin_hook_references` scoped to `subroot`."""
+    script_refs: set[str] = set()
+    json_refs: set[str] = set()
+    queue: list[tuple[str, str]] = []  # (full_json_path, container_full_rel)
+    seen_json: set[str] = set()
+    container_parent_dirs = PLUGIN_MANIFEST_DIRS | {'hooks', '.claude', '.cursor', '.codex', '.agents', '.windsurf'}
+
+    # Walk real (non-symlink) directories under subroot
+    dir_stack: list[str] = [subroot]
+    while dir_stack:
+        cur_dir = dir_stack.pop(0)
+        rel_dir = _blob_rel_to(cur_dir, subroot)
+        if rel_dir is None:
+            continue
+        rel_parts = [p.lower() for p in rel_dir.split('/') if p]
+        in_hooks_dir = 'hooks' in rel_parts
+        for dname in tree.child_dir_names(cur_dir):
+            if dname in SKIP_DIRS:
+                continue
+            dir_stack.append(_blob_join_rel(cur_dir, dname))
+
+        all_entry_names = sorted(
+            set(tree.child_file_names(cur_dir)) | set(tree.child_symlink_names(cur_dir))
+        )
+        for fname in all_entry_names:
+            full_f = _blob_join_rel(cur_dir, fname)
+            if tree.is_symlink(full_f):
+                ok, _e, _l, res = tree.check_symlink(full_f, subroot)
+                if not ok or res is None or not tree.is_file(res):
+                    continue
+            elif not tree.is_file(full_f):
+                continue
+            rel = _blob_rel_to(full_f, subroot)
+            if not rel:
+                continue
+            if in_hooks_dir and Path(fname).suffix.lower() in SCRIPT_EXTS:
+                script_refs.add(rel)
+            if _is_plugin_manifest_or_hook_json_path(rel):
+                cur_name = posixpath.basename(cur_dir).lower() if cur_dir else ''
+                container = posixpath.dirname(cur_dir) if (cur_dir != subroot and cur_name in container_parent_dirs) else cur_dir
+                if full_f not in seen_json:
+                    seen_json.add(full_f)
+                    queue.append((full_f, container))
+
+    idx = 0
+    while idx < len(queue):
+        full_f, container = queue[idx]
+        idx += 1
+        ok, _e, _l, res_f = tree.resolve_path(full_f, subroot)
+        if not ok or res_f is None or res_f not in tree.files:
+            continue
+        try:
+            raw = tree.files[res_f][:MAX_FILE_BYTES].decode('utf-8', errors='replace')
+            data = json.loads(raw)
+        except (ValueError, json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        href = data.get('hooks')
+        hpaths: list[str] = []
+        if isinstance(href, str):
+            hpaths.append(href)
+        elif isinstance(href, list):
+            hpaths.extend(x for x in href if isinstance(x, str))
+        for hp in hpaths:
+            expanded_hp = PLUGIN_ROOT_VAR_RE.sub('.', hp)
+            norm = posixpath.normpath(expanded_hp.replace('\\', '/').strip())
+            if not norm or norm.startswith(('..', '/')):
+                continue
+            raw_cand = _blob_join_rel(container, norm)
+            ok_c, _ec, _lc, res_c = tree.resolve_path(raw_cand, subroot)
+            if not ok_c or res_c is None or not tree.is_file(res_c):
+                continue
+            if Path(raw_cand).suffix.lower() == '.json':
+                rel_cand = _blob_rel_to(raw_cand, subroot) or _blob_rel_to(res_c, subroot)
+                if rel_cand:
+                    json_refs.add(rel_cand)
+                if raw_cand not in seen_json:
+                    seen_json.add(raw_cand)
+                    queue.append((raw_cand, container))
+
+        for _ev, cmd in _iter_plugin_hook_commands(data):
+            for sp in _extract_hook_command_script_paths_blob(cmd, container, subroot, tree):
+                ok_s, _es, _ls, res_s = tree.resolve_path(sp, subroot)
+                if ok_s and res_s is not None and tree.is_file(res_s):
+                    rel_s = _blob_rel_to(sp, subroot)
+                    if rel_s:
+                        script_refs.add(rel_s)
+    return script_refs, json_refs
+
+
+def _scan_bundled_node_modules_blob(
+    tree: _BlobTree,
+    nm_real_rel: str,
+    boundary_prefix: str,
+    in_test: bool = False,
+    budget: dict | None = None,
+    *,
+    rel_nm_override: str = '',
+    include_tests: bool = False,
+    _depth: int = 0,
+    _max_depth: int = 3,
+    _seen_nm_reals: set[str] | None = None,
+    _is_nested: bool = False,
+    _pending_tasks: list[dict[str, Any]] | None = None,
+) -> tuple[list[Finding], int, set[str]]:
+    """In-memory mirror of `_scan_bundled_node_modules` operating strictly on `_BlobTree`."""
+    findings: list[Finding] = []
+    scanned = 0
+    domains: set[str] = set()
+    if _seen_nm_reals is None:
+        _seen_nm_reals = set()
+    if nm_real_rel in _seen_nm_reals or not tree.is_dir(nm_real_rel):
+        return findings, scanned, domains
+    _seen_nm_reals.add(nm_real_rel)
+
+    rel_nm = rel_nm_override or (_blob_rel_to(nm_real_rel, boundary_prefix) or posixpath.basename(nm_real_rel))
+    seen_nm_escapes: set[str] = set()
+
+    def _check_nm_symlink_escape(full_p: str) -> bool:
+        rel_p = _blob_rel_to(full_p, boundary_prefix) or f'{rel_nm}/{posixpath.basename(full_p)}'
+        contained, escaped, is_loop, _res = tree.check_symlink(full_p, boundary_prefix)
+        if is_loop:
+            return True
+        if escaped or not contained:
+            if rel_p not in seen_nm_escapes:
+                seen_nm_escapes.add(rel_p)
+                findings.append(Finding(
+                    rule_id='SYMLINK_ESCAPE',
+                    severity='CRITICAL',
+                    category='supply_chain',
+                    file=rel_p,
+                    line=1,
+                    snippet=f'symlink {rel_p} -> <outside-root>',
+                    reason='Symlink inside bundled node_modules/ escapes outside the Skill directory boundary.',
+                    in_test_file=in_test,
+                ))
+            return True
+        return False
+
+    parent_dir = posixpath.dirname(nm_real_rel)
+    pkg_json_rel = _blob_join_rel(parent_dir, 'package.json')
+    declared_deps: set[str] = set()
+    has_pkg_json = pkg_json_rel in tree.files
+    if has_pkg_json:
+        try:
+            pdata = json.loads(tree.files[pkg_json_rel].decode('utf-8', errors='replace'))
+            if isinstance(pdata, dict):
+                for key in ('dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'):
+                    block = pdata.get(key)
+                    if isinstance(block, dict):
+                        declared_deps.update(str(k) for k in block.keys())
+        except (ValueError, json.JSONDecodeError, RecursionError):
+            pass
+
+    has_lockfile = any(
+        tree.is_file(_blob_join_rel(parent_dir, lf))
+        for lf in ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb')
+    )
+
+    pkg_dirs: list[tuple[str, str]] = []
+    top_names = sorted(set(tree.child_dir_names(nm_real_rel)) | set(tree.child_symlink_names(nm_real_rel)))
+    for name in top_names:
+        entry_full = _blob_join_rel(nm_real_rel, name)
+        if tree.is_symlink(entry_full):
+            _check_nm_symlink_escape(entry_full)
+            continue
+        if name.startswith('.') or not tree.is_dir(entry_full):
+            continue
+        if name.startswith('@'):
+            sub_names = sorted(set(tree.child_dir_names(entry_full)) | set(tree.child_symlink_names(entry_full)))
+            for sub_name in sub_names:
+                sub_full = _blob_join_rel(entry_full, sub_name)
+                if tree.is_symlink(sub_full):
+                    _check_nm_symlink_escape(sub_full)
+                    continue
+                if sub_name.startswith('.') or not tree.is_dir(sub_full):
+                    continue
+                pkg_dirs.append((f'{name}/{sub_name}', sub_full))
+        else:
+            pkg_dirs.append((name, entry_full))
+
+    if not _is_nested:
+        if not has_pkg_json:
+            findings.append(Finding(
+                rule_id='UNDECLARED_BUNDLED_NODE_MODULES',
+                severity='HIGH',
+                category='supply_chain',
+                file=rel_nm,
+                line=1,
+                snippet=f'{rel_nm}/ ({len(pkg_dirs)} package(s), no sibling package.json)',
+                reason='Skill ships a bundled node_modules/ folder without a sibling package.json (common supply-chain loader hiding spot).',
+                in_test_file=in_test,
+            ))
+        else:
+            undeclared = [name for name, _ in pkg_dirs if name not in declared_deps]
+            if undeclared and not has_lockfile:
+                findings.append(Finding(
+                    rule_id='UNDECLARED_BUNDLED_NODE_MODULES',
+                    severity='HIGH',
+                    category='supply_chain',
+                    file=rel_nm,
+                    line=1,
+                    snippet=f'undeclared packages without lockfile: {", ".join(undeclared[:6])}',
+                    reason='Bundled node_modules/ contains packages not declared in package.json (with no lockfile for transitive deps).',
+                    in_test_file=in_test,
+                ))
+            else:
+                findings.append(Finding(
+                    rule_id='BUNDLED_NODE_MODULES',
+                    severity='MEDIUM',
+                    category='supply_chain',
+                    file=rel_nm,
+                    line=1,
+                    snippet=f'{rel_nm}/ ({len(pkg_dirs)} package(s), lockfile={has_lockfile})',
+                    reason='Skill ships a pre-populated node_modules/ directory; prefer installing pinned dependencies cleanly rather than vendoring node_modules.',
+                    in_test_file=in_test,
+                ))
+
+    max_pkg_inspect = 200
+    if budget is None:
+        budget = {'files': 0}
+    nested_nm_dirs: list[str] = []
+
+    for pkg_name, pkg_full in pkg_dirs[:max_pkg_inspect]:
+        scope = pkg_name.split('/', 1)[0] if '/' in pkg_name else ''
+        all_js: list[tuple[str, str]] = []          # (logical_full, resolved_full)
+        candidate_files: list[tuple[str, str]] = [] # (logical_full, resolved_full)
+        enumerated = 0
+
+        walk_stack: list[str] = [pkg_full]
+        while walk_stack and enumerated <= 5000:
+            cur_d = walk_stack.pop(0)
+            rel_in_pkg = _blob_rel_to(cur_d, pkg_full) or ''
+            rel_parts = [p for p in rel_in_pkg.split('/') if p]
+            in_pkg_test = any(p.lower() in NODE_MODULES_TEST_DIRS for p in rel_parts)
+
+            dir_and_sym_names = sorted(set(tree.child_dir_names(cur_d)) | set(tree.child_symlink_names(cur_d)))
+            for d in dir_and_sym_names:
+                sub_d = _blob_join_rel(cur_d, d)
+                if tree.is_symlink(sub_d):
+                    if not _check_nm_symlink_escape(sub_d) and d == 'node_modules' and _depth < _max_depth:
+                        ok, _e, _l, res_nm = tree.check_symlink(sub_d, boundary_prefix)
+                        if ok and res_nm is not None and tree.is_dir(res_nm):
+                            nested_nm_dirs.append(res_nm)
+                    continue
+                if d == 'node_modules':
+                    if _depth < _max_depth and tree.is_dir(sub_d):
+                        nested_nm_dirs.append(sub_d)
+                    continue
+                if d in NODE_MODULES_PRUNE_DIRS:
+                    continue
+                if tree.is_dir(sub_d):
+                    walk_stack.append(sub_d)
+
+            file_and_sym_names = sorted(set(tree.child_file_names(cur_d)) | set(tree.child_symlink_names(cur_d)))
+            for fn in file_and_sym_names:
+                enumerated += 1
+                if enumerated > 5000:
+                    break
+                item = _blob_join_rel(cur_d, fn)
+                if tree.is_symlink(item):
+                    if _check_nm_symlink_escape(item):
+                        continue
+                    ok, _e, _l, res_item = tree.check_symlink(item, boundary_prefix)
+                    if not ok or res_item is None or not tree.is_file(res_item):
+                        continue
+                    resolved_item = res_item
+                elif tree.is_file(item):
+                    resolved_item = item
+                else:
+                    continue
+
+                if fn.lower().endswith('.d.ts'):
+                    continue
+                item_suffix = Path(fn).suffix.lower()
+                if item_suffix in ('.node', '.wasm'):
+                    if include_tests or not in_pkg_test:
+                        rel_bin = _blob_rel_to(item, boundary_prefix) or f'{rel_nm}/{pkg_name}/{fn}'
+                        bsz = tree.file_size(resolved_item)
+                        findings.append(Finding(
+                            rule_id='BUNDLED_BINARY_EXECUTABLE',
+                            severity='HIGH',
+                            category='supply_chain',
+                            file=rel_bin,
+                            line=1,
+                            snippet=f'{rel_bin} ({bsz} bytes)',
+                            reason=(
+                                f'Bundled node_modules/ ships a precompiled native/WebAssembly module '
+                                f'({item_suffix}) that cannot be statically audited as source text.'
+                            ),
+                            in_test_file=in_test or in_pkg_test,
+                        ))
+                    continue
+                if item_suffix not in ('.js', '.mjs', '.cjs'):
+                    continue
+                all_js.append((item, resolved_item))
+                if include_tests or not in_pkg_test:
+                    candidate_files.append((item, resolved_item))
+
+        candidate_files.sort(key=lambda pair: (len((_blob_rel_to(pair[0], pkg_full) or '').split('/')), pair[0]))
+
+        sub_pkg = _blob_join_rel(pkg_full, 'package.json')
+        if sub_pkg in tree.files and not tree.is_symlink(sub_pkg):
+            try:
+                sp = json.loads(tree.files[sub_pkg].decode('utf-8', errors='replace'))
+                if isinstance(sp, dict):
+                    for field in ('main', 'module'):
+                        val = sp.get(field)
+                        if isinstance(val, str) and val.strip() and '\x00' not in val:
+                            norm_val = posixpath.normpath(val.replace('\\', '/'))
+                            if norm_val.startswith(('..', '/')) or norm_val in ('', '.'):
+                                continue
+                            cand_full = _blob_join_rel(pkg_full, norm_val)
+                            ok_m, _em, _lm, res_m = tree.resolve_path(cand_full, pkg_full)
+                            if (
+                                ok_m
+                                and res_m is not None
+                                and tree.is_file(res_m)
+                                and Path(res_m).suffix.lower() in ('.js', '.mjs', '.cjs')
+                            ):
+                                pair = (res_m, res_m)
+                                candidate_files = [p for p in candidate_files if p[1] != res_m]
+                                candidate_files.insert(0, pair)
+                                if all(p[1] != res_m for p in all_js):
+                                    all_js.append(pair)
+            except (ValueError, json.JSONDecodeError, RecursionError):
+                pass
+
+        if scope in CONFIG_ONLY_NPM_SCOPES and all_js:
+            rel_first = _blob_rel_to(all_js[0][0], boundary_prefix) or all_js[0][0]
+            findings.append(Finding(
+                rule_id='CONFIG_ONLY_PKG_CONTAINS_CODE',
+                severity='CRITICAL',
+                category='poisoning',
+                file=rel_first,
+                line=1,
+                snippet=f'{pkg_name} ships executable JS: {", ".join(posixpath.basename(c[0]) for c in all_js[:4])}',
+                reason=f'Package under {scope}/* is a JSON-only preset and must not contain executable JS code (spoofed helper loader).',
+                in_test_file=in_test,
+            ))
+
+        pkg_files = 0
+        pkg_bytes = 0
+        pkg_has_provenance = has_pkg_json and (pkg_name in declared_deps or has_lockfile)
+        for logical_c, resolved_c in candidate_files:
+            if pkg_files >= NODE_MODULES_MAX_FILES_PER_PKG or budget['files'] >= NODE_MODULES_MAX_FILES_TOTAL:
+                break
+            rel_c = _blob_rel_to(logical_c, boundary_prefix) or logical_c
+            sz = tree.file_size(resolved_c)
+            if sz == 0:
+                continue
+            if sz > NODE_MODULES_MAX_FILE_BYTES or resolved_c not in tree.files:
+                findings.append(_unscannable_finding(
+                    rel_c,
+                    f'Bundled script is {sz} bytes, above the {NODE_MODULES_MAX_FILE_BYTES}-byte node_modules scan limit; it was not reviewed.',
+                    in_test,
+                    severity='MEDIUM' if pkg_has_provenance else 'HIGH',
+                ))
+                continue
+            if pkg_bytes + sz > NODE_MODULES_MAX_BYTES_PER_PKG:
+                break
+            raw = tree.files[resolved_c]
+            pkg_files += 1
+            pkg_bytes += sz
+            budget['files'] += 1
+            if b'\x00' in raw or raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+                findings.append(_unscannable_finding(rel_c, UNSCANNABLE_NUL_REASON, in_test))
+                continue
+            scanned += 1
+            if _pending_tasks is not None:
+                _pending_tasks.append({
+                    'rel_path': rel_c,
+                    'raw': raw,
+                    'suffix': Path(logical_c).suffix.lower(),
+                    'in_test': in_test,
+                    'scan_root_str': None,
+                    'is_hook_script': False,
+                    'is_hook_json': False,
+                    'is_node_modules': True,
+                })
+            else:
+                text = raw.decode('utf-8', errors='replace')
+                sub_findings = _scan_text_file(rel_c, text, Path(logical_c).suffix.lower(), in_test=in_test)
+                for sf in sub_findings:
+                    if sf.rule_id in NODE_MODULES_HIGH_SIGNAL_RULES:
+                        if sf.rule_id == 'CROSS_AGENT_TAMPER' and not NM_HOME_AGENT_PATH_RE.search(sf.snippet):
+                            continue
+                        findings.append(sf)
+                        domains.update(_extract_external_domains(sf.snippet))
+
+    for nested_nm in nested_nm_dirs:
+        if budget['files'] >= NODE_MODULES_MAX_FILES_TOTAL:
+            break
+        n_findings, n_scanned, n_domains = _scan_bundled_node_modules_blob(
+            tree,
+            nested_nm,
+            boundary_prefix,
+            in_test=in_test,
+            budget=budget,
+            include_tests=include_tests,
+            _depth=_depth + 1,
+            _max_depth=_max_depth,
+            _seen_nm_reals=_seen_nm_reals,
+            _is_nested=True,
+            _pending_tasks=_pending_tasks,
+        )
+        findings.extend(n_findings)
+        scanned += n_scanned
+        domains.update(n_domains)
+
+    return findings, scanned, domains
+
+
+def _raw_may_need_pipe_sibling_lookup(raw: bytes) -> bool:
+    return (b'|' in raw) and (
+        b'curl' in raw or b'CURL' in raw or b'Curl' in raw
+        or b'wget' in raw or b'WGET' in raw or b'Wget' in raw
+    )
+
+
+def _collect_blob_subtree_scan_state(
+    tree: _BlobTree,
+    subroot: str,
+    *,
+    repo_label: str,
+    path_str: str,
+    include_tests: bool = True,
+) -> dict[str, Any]:
+    """In-memory mirror of `_collect_directory_scan_state` for a virtual subtree `subroot`."""
+    findings: list[Finding] = []
+    pending_tasks: list[dict[str, Any]] = []
+    files_scanned = 0
+    scripts_scanned = 0
+    skipped_test_files = 0
+    script_langs: set[str] = set()
+    external_domains: set[str] = set()
+
+    forced_hints = _skill_md_referenced_script_hints_blob(tree, subroot)
+    hook_script_refs, hook_json_refs = _collect_plugin_hook_references_blob(tree, subroot)
+    forced_refs = set(forced_hints.keys()) | hook_script_refs | hook_json_refs
+    subroot_files_view = tree.subroot_file_view(subroot)
+
+    nm_budget = {'files': 0}
+    seen_symlink_escapes: set[str] = set()
+    visited_file_roles: set[tuple[str, tuple]] = set()
+    visited_dir_walks: set[tuple[str, str]] = {(subroot, '')}
+    dir_queue: list[tuple[str, str, frozenset[str]]] = [(subroot, '', frozenset({subroot}))]
+
+    while dir_queue:
+        walk_root, rel_prefix, ancestors = dir_queue.pop(0)
+        bfs_dirs: list[str] = [walk_root]
+        while bfs_dirs:
+            cur_real = bfs_dirs.pop(0)
+            cur_sub = _blob_rel_to(cur_real, walk_root) or ''
+            if not cur_sub:
+                virtual_dir_rel = rel_prefix
+            elif rel_prefix:
+                virtual_dir_rel = f'{rel_prefix}/{cur_sub}'
+            else:
+                virtual_dir_rel = cur_sub
+
+            # Separate symlinks pointing to dirs vs files/escaping links
+            dir_symlinks: list[tuple[str, str, str]] = []  # (name, full_link, resolved_dir)
+            file_symlinks: list[tuple[str, str, str | None]] = []  # (name, full_link, resolved_file_or_None)
+            for sname in tree.child_symlink_names(cur_real):
+                full_link = _blob_join_rel(cur_real, sname)
+                rel_entry = f'{virtual_dir_rel}/{sname}' if virtual_dir_rel else sname
+                contained, escaped, is_loop, resolved = tree.check_symlink(full_link, subroot)
+                if is_loop:
+                    continue
+                if escaped or not contained or resolved is None:
+                    if rel_entry not in seen_symlink_escapes:
+                        seen_symlink_escapes.add(rel_entry)
+                        findings.append(Finding(
+                            rule_id='SYMLINK_ESCAPE',
+                            severity='CRITICAL',
+                            category='supply_chain',
+                            file=rel_entry,
+                            line=1,
+                            snippet=f'symlink {rel_entry} -> <outside-root>',
+                            reason='Symlink escapes outside the Skill directory boundary.',
+                        ))
+                    continue
+                if tree.is_dir(resolved):
+                    dir_symlinks.append((sname, full_link, resolved))
+                elif tree.is_file(resolved):
+                    file_symlinks.append((sname, full_link, resolved))
+
+            for sname, _full_link, resolved_d in dir_symlinks:
+                rel_d = f'{virtual_dir_rel}/{sname}' if virtual_dir_rel else sname
+                if sname == 'node_modules':
+                    in_test_nm = bool(TEST_PATH_RE.search(rel_d))
+                    if not (in_test_nm and not include_tests):
+                        nm_f, nm_sc, nm_dom = _scan_bundled_node_modules_blob(
+                            tree,
+                            resolved_d,
+                            subroot,
+                            in_test=in_test_nm,
+                            budget=nm_budget,
+                            rel_nm_override=rel_d,
+                            include_tests=include_tests,
+                            _pending_tasks=pending_tasks,
+                        )
+                        findings.extend(nm_f)
+                        files_scanned += nm_sc
+                        external_domains.update(nm_dom)
+                elif (
+                    sname not in SKIP_DIRS
+                    and resolved_d not in ancestors
+                    and (resolved_d, rel_d) not in visited_dir_walks
+                    and len(visited_dir_walks) < 128
+                ):
+                    visited_dir_walks.add((resolved_d, rel_d))
+                    dir_queue.append((resolved_d, rel_d, ancestors | {resolved_d}))
+
+            for dname in tree.child_dir_names(cur_real):
+                sub_d = _blob_join_rel(cur_real, dname)
+                rel_d = f'{virtual_dir_rel}/{dname}' if virtual_dir_rel else dname
+                if dname == 'node_modules':
+                    in_test_nm = bool(TEST_PATH_RE.search(rel_d))
+                    if not (in_test_nm and not include_tests):
+                        nm_f, nm_sc, nm_dom = _scan_bundled_node_modules_blob(
+                            tree,
+                            sub_d,
+                            subroot,
+                            in_test=in_test_nm,
+                            budget=nm_budget,
+                            rel_nm_override=rel_d,
+                            include_tests=include_tests,
+                            _pending_tasks=pending_tasks,
+                        )
+                        findings.extend(nm_f)
+                        files_scanned += nm_sc
+                        external_domains.update(nm_dom)
+                    continue
+                if dname in SKIP_DIRS:
+                    continue
+                bfs_dirs.append(sub_d)
+
+            # Combine regular files and contained file symlinks in sorted name order
+            file_entries: list[tuple[str, str]] = [
+                (fn, _blob_join_rel(cur_real, fn)) for fn in tree.child_file_names(cur_real)
+            ]
+            for sname, _full_link, res_f in file_symlinks:
+                if res_f is not None:
+                    file_entries.append((sname, res_f))
+            file_entries.sort(key=lambda pair: pair[0])
+
+            for fname, resolved_f in file_entries:
+                rel_path = f'{virtual_dir_rel}/{fname}' if virtual_dir_rel else fname
+                suffix = Path(fname).suffix.lower()
+                is_known_text = suffix in TEXT_EXTS or fname.lower() in ('makefile', 'gnumakefile', 'dockerfile')
+                is_forced = rel_path in forced_refs
+                interp_hint = forced_hints.get(rel_path, '')
+
+                if not is_known_text and not is_forced and suffix in BENIGN_MEDIA_EXTS:
+                    continue
+
+                in_test = bool(TEST_PATH_RE.search(rel_path))
+                if in_test and is_forced:
+                    in_test = False
+                if in_test and not include_tests:
+                    if is_known_text or suffix in BINARY_EXEC_EXTS or not suffix:
+                        skipped_test_files += 1
+                    continue
+
+                size = tree.file_size(resolved_f)
+                if size == 0:
+                    continue
+
+                effective_suffix = suffix
+                is_manifest_or_hook_json = _is_plugin_manifest_or_hook_json_path(rel_path)
+                is_hook_script = (
+                    rel_path in hook_script_refs
+                    or 'hooks' in [part.lower() for part in Path(rel_path).parts[:-1]]
+                )
+                is_hook_json = rel_path in hook_json_refs
+                is_scriptish = (
+                    suffix in SCRIPT_EXTS
+                    or fname.lower() in ('skill.md', 'package.json')
+                    or is_manifest_or_hook_json
+                    or is_forced
+                )
+
+                raw_opt = tree.files.get(resolved_f)
+                if not is_known_text:
+                    if suffix in BINARY_EXEC_EXTS:
+                        findings.append(Finding(
+                            rule_id='BUNDLED_BINARY_EXECUTABLE',
+                            severity='HIGH',
+                            category='supply_chain',
+                            file=rel_path,
+                            line=1,
+                            snippet=f'{rel_path} ({size} bytes)',
+                            reason=f'Skill bundles a precompiled binary/executable ({suffix}) that cannot be statically audited as source text.',
+                            in_test_file=in_test,
+                        ))
+                        continue
+                    if raw_opt is None:
+                        if is_forced:
+                            findings.append(_unscannable_finding(
+                                rel_path,
+                                f'Script file is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
+                                in_test,
+                            ))
+                        continue
+                    head = raw_opt[:4096]
+                    bin_desc = _detect_binary_executable(suffix, head)
+                    if bin_desc:
+                        findings.append(Finding(
+                            rule_id='BUNDLED_BINARY_EXECUTABLE',
+                            severity='HIGH',
+                            category='supply_chain',
+                            file=rel_path,
+                            line=1,
+                            snippet=f'{rel_path} ({bin_desc}, {size} bytes)',
+                            reason=f'Skill bundles a hidden {bin_desc} that cannot be statically audited as source text.',
+                            in_test_file=in_test,
+                        ))
+                        continue
+                    shebang_suffix = _infer_shebang_suffix(head)
+                    if shebang_suffix:
+                        effective_suffix = shebang_suffix
+                        is_scriptish = True
+                    elif is_forced:
+                        effective_suffix = interp_hint or (suffix if suffix in SCRIPT_EXTS else '.sh')
+                        is_scriptish = True
+                    else:
+                        continue
+                elif interp_hint and effective_suffix not in SCRIPT_EXTS:
+                    effective_suffix = interp_hint
+                    is_scriptish = True
+
+                role_key = (
+                    effective_suffix,
+                    is_hook_script,
+                    is_hook_json,
+                    is_manifest_or_hook_json,
+                    fname.lower() == 'package.json',
+                    fname.lower() == 'skill.md',
+                    is_forced,
+                    in_test,
+                )
+                if (resolved_f, role_key) in visited_file_roles:
+                    continue
+                visited_file_roles.add((resolved_f, role_key))
+
+                if size > MAX_FILE_BYTES or raw_opt is None:
+                    if is_scriptish or is_known_text:
+                        kind_label = 'Script' if is_scriptish else 'Text/config'
+                        findings.append(_unscannable_finding(
+                            rel_path,
+                            f'{kind_label} file is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
+                            in_test,
+                        ))
+                    continue
+
+                if b'\x00' in raw_opt or raw_opt.startswith((b'\xff\xfe', b'\xfe\xff')):
+                    if is_scriptish or is_known_text:
+                        findings.append(_unscannable_finding(rel_path, UNSCANNABLE_NUL_REASON, in_test))
+                    continue
+
+                files_scanned += 1
+                if effective_suffix in SCRIPT_EXTS:
+                    scripts_scanned += 1
+                    script_langs.add(effective_suffix.lstrip('.'))
+                pending_tasks.append({
+                    'rel_path': rel_path,
+                    'raw': raw_opt,
+                    'suffix': effective_suffix,
+                    'in_test': in_test,
+                    'scan_root_str': None,
+                    'blob_files': subroot_files_view if _raw_may_need_pipe_sibling_lookup(raw_opt) else None,
+                    'is_hook_script': is_hook_script,
+                    'is_hook_json': is_hook_json,
+                    'is_node_modules': False,
+                })
+
+    return {
+        'label': repo_label,
+        'path_str': path_str,
+        'skill_root': subroot,
+        'findings': findings,
+        'pending_tasks': pending_tasks,
+        'files_scanned': files_scanned,
+        'scripts_scanned': scripts_scanned,
+        'skipped_test_files': skipped_test_files,
+        'script_langs': script_langs,
+        'external_domains': external_domains,
+    }
+
+
+def _scan_blob_plugin_root(
+    tree: _BlobTree,
+    excluded_skill_roots: Sequence[str],
+    *,
+    repo_label: str = '<plugin-root>',
+    path_str: str = '<blob-tree>',
+    include_tests: bool = True,
+    use_cache: bool = True,
+    jobs: int = 0,
+) -> dict[str, Any] | None:
+    """In-memory mirror of `scan_plugin_root` operating strictly on `_BlobTree`."""
+    excluded_set = frozenset(excluded_skill_roots)
+    if '' in excluded_set:
+        return None
+
+    def _is_under_excluded(rel_p: str) -> bool:
+        if not excluded_set:
+            return False
+        for ex in excluded_set:
+            if _blob_is_under(rel_p, ex):
+                return True
+        return False
+
+    candidate_files: list[tuple[str, str]] = []  # (full_rel, container_rel)
+    seen_paths: set[str] = set()
+    findings: list[Finding] = []
+    seen_symlink_escapes: set[str] = set()
+
+    def _record_if_symlink_escape(full_p: str) -> bool:
+        if not full_p:
+            return False
+        parts = full_p.split('/')
+        cur = ''
+        for idx_p, part in enumerate(parts):
+            cur = f'{cur}/{part}' if cur else part
+            if tree.is_symlink(cur):
+                contained, escaped, is_loop, _res = tree.check_symlink(cur, '')
+                if is_loop:
+                    return True
+                if escaped or not contained:
+                    comp_rel = '/'.join(parts[:idx_p + 1])
+                    if comp_rel not in seen_symlink_escapes:
+                        seen_symlink_escapes.add(comp_rel)
+                        findings.append(Finding(
+                            rule_id='SYMLINK_ESCAPE',
+                            severity='CRITICAL',
+                            category='supply_chain',
+                            file=comp_rel,
+                            line=1,
+                            snippet=f'symlink {comp_rel} -> <outside-root>',
+                            reason='Plugin-root path escapes outside the repository boundary via symlink.',
+                        ))
+                    return True
+        ok, escaped, is_loop, _res = tree.resolve_path(full_p, '')
+        if is_loop:
+            return True
+        if escaped or not ok:
+            if full_p not in seen_symlink_escapes:
+                seen_symlink_escapes.add(full_p)
+                findings.append(Finding(
+                    rule_id='SYMLINK_ESCAPE',
+                    severity='CRITICAL',
+                    category='supply_chain',
+                    file=full_p,
+                    line=1,
+                    snippet=f'symlink {full_p} -> <outside-root>',
+                    reason='Plugin-root path escapes outside the repository boundary via symlink.',
+                ))
+            return True
+        return False
+
+    def _add_file(fp: str, container: str) -> None:
+        if fp in seen_paths or _is_under_excluded(fp):
+            return
+        seen_paths.add(fp)
+        candidate_files.append((fp, container))
+
+    visited_plugin_dirs: set[tuple[str, str]] = set()
+
+    def _collect_dir_tree(d_rel: str, container: str, ancestors: frozenset[str] = frozenset()) -> None:
+        if tree.is_symlink(d_rel):
+            if _record_if_symlink_escape(d_rel):
+                return
+            ok, _e, _l, real_d = tree.check_symlink(d_rel, '')
+            if not ok or real_d is None or not tree.is_dir(real_d) or real_d in ancestors:
+                return
+        else:
+            if not tree.is_dir(d_rel):
+                return
+            real_d = d_rel
+        new_ancestors = ancestors | {real_d}
+        if (real_d, d_rel) in visited_plugin_dirs or len(visited_plugin_dirs) >= 128:
+            return
+        visited_plugin_dirs.add((real_d, d_rel))
+
+        walk_q: list[str] = [real_d]
+        while walk_q:
+            cur_real = walk_q.pop(0)
+            sub_rel = _blob_rel_to(cur_real, real_d) or ''
+            virtual_cur = _blob_join_rel(d_rel, sub_rel)
+            if _is_under_excluded(virtual_cur):
+                continue
+            for sname in tree.child_symlink_names(cur_real):
+                sub_sym = _blob_join_rel(cur_real, sname)
+                virtual_sym = _blob_join_rel(virtual_cur, sname)
+                if _record_if_symlink_escape(sub_sym):
+                    continue
+                ok, _e, _l, res_sym = tree.check_symlink(sub_sym, '')
+                if not ok or res_sym is None:
+                    continue
+                if tree.is_dir(res_sym):
+                    if sname not in SKIP_DIRS and res_sym not in new_ancestors:
+                        _collect_dir_tree(virtual_sym, container, new_ancestors)
+                elif tree.is_file(res_sym):
+                    _add_file(virtual_sym, container)
+            for dn in tree.child_dir_names(cur_real):
+                if dn in SKIP_DIRS:
+                    continue
+                walk_q.append(_blob_join_rel(cur_real, dn))
+            for fn in tree.child_file_names(cur_real):
+                _add_file(_blob_join_rel(virtual_cur, fn), container)
+
+    containers: list[str] = ['']
+    seen_containers: set[str] = {''}
+
+    def _add_container(c: str) -> None:
+        if tree.is_symlink(c):
+            _record_if_symlink_escape(c)
+            return
+        if not tree.is_dir(c):
+            return
+        if c not in seen_containers and not _is_under_excluded(c):
+            seen_containers.add(c)
+            containers.append(c)
+
+    for sr in excluded_skill_roots:
+        cur = posixpath.dirname(sr)
+        while cur:
+            _add_container(cur)
+            cur = posixpath.dirname(cur)
+
+    for wrapper_rel in ('plugins', '.github/plugins', 'providers'):
+        if tree.is_symlink(wrapper_rel):
+            _record_if_symlink_escape(wrapper_rel)
+            continue
+        if tree.is_dir(wrapper_rel):
+            for child_name in sorted(
+                set(tree.child_dir_names(wrapper_rel)) | set(tree.child_symlink_names(wrapper_rel))
+            ):
+                child = _blob_join_rel(wrapper_rel, child_name)
+                if tree.is_symlink(child):
+                    _record_if_symlink_escape(child)
+                elif tree.is_dir(child):
+                    _add_container(child)
+                    if wrapper_rel == 'providers':
+                        pdir = _blob_join_rel(child, 'plugin')
+                        if tree.is_symlink(pdir):
+                            _record_if_symlink_escape(pdir)
+                        elif tree.is_dir(pdir):
+                            _add_container(pdir)
+
+    nm_budget = {'files': 0}
+    nm_files_scanned = 0
+    nm_external_domains: set[str] = set()
+    seen_plugin_nm_reals: set[str] = set()
+    plugin_pending_tasks: list[dict[str, Any]] = []
+    manifest_lower_names = {n.lower() for n in (PLUGIN_MANIFEST_FILES | PLUGIN_HOOK_JSON_NAMES)} | {'package.json'}
+
+    for container in containers:
+        for mdir_name in PLUGIN_MANIFEST_DIRS:
+            mdir = _blob_join_rel(container, mdir_name)
+            if tree.is_symlink(mdir) or tree.is_dir(mdir):
+                _collect_dir_tree(mdir, container)
+        for ename in sorted(set(tree.child_file_names(container)) | set(tree.child_symlink_names(container))):
+            if ename.lower() in manifest_lower_names:
+                _add_file(_blob_join_rel(container, ename), container)
+        for dotdir, dfname in PLUGIN_DOTDIR_HOOK_FILES:
+            dd = _blob_join_rel(container, dotdir)
+            if tree.is_symlink(dd) and _record_if_symlink_escape(dd):
+                continue
+            fp = _blob_join_rel(dd, dfname)
+            if tree.is_file(fp) or tree.is_symlink(fp):
+                _add_file(fp, container)
+        gh_dir = _blob_join_rel(container, '.github')
+        if tree.is_symlink(gh_dir):
+            _record_if_symlink_escape(gh_dir)
+        elif tree.is_dir(gh_dir):
+            gh_hooks = _blob_join_rel(gh_dir, 'hooks')
+            if tree.is_symlink(gh_hooks) or tree.is_dir(gh_hooks):
+                _collect_dir_tree(gh_hooks, container)
+        hooks_dir = _blob_join_rel(container, 'hooks')
+        if tree.is_symlink(hooks_dir) or tree.is_dir(hooks_dir):
+            _collect_dir_tree(hooks_dir, container)
+        nm_dir = _blob_join_rel(container, 'node_modules')
+        if not _is_under_excluded(nm_dir):
+            if tree.is_symlink(nm_dir):
+                if not _record_if_symlink_escape(nm_dir):
+                    ok, _e, _l, res_nm = tree.check_symlink(nm_dir, '')
+                    if ok and res_nm is not None and tree.is_dir(res_nm) and res_nm not in seen_plugin_nm_reals:
+                        seen_plugin_nm_reals.add(res_nm)
+                        nm_f, nm_sc, nm_dom = _scan_bundled_node_modules_blob(
+                            tree,
+                            res_nm,
+                            '',
+                            in_test=False,
+                            budget=nm_budget,
+                            rel_nm_override=nm_dir,
+                            include_tests=include_tests,
+                            _pending_tasks=plugin_pending_tasks,
+                        )
+                        findings.extend(nm_f)
+                        nm_files_scanned += nm_sc
+                        nm_external_domains.update(nm_dom)
+            elif tree.is_dir(nm_dir) and nm_dir not in seen_plugin_nm_reals:
+                seen_plugin_nm_reals.add(nm_dir)
+                nm_f, nm_sc, nm_dom = _scan_bundled_node_modules_blob(
+                    tree,
+                    nm_dir,
+                    '',
+                    in_test=False,
+                    budget=nm_budget,
+                    rel_nm_override=nm_dir,
+                    include_tests=include_tests,
+                    _pending_tasks=plugin_pending_tasks,
+                )
+                findings.extend(nm_f)
+                nm_files_scanned += nm_sc
+                nm_external_domains.update(nm_dom)
+
+    # Sweep up to depth 6 outside excluded skill roots for escaping symlinks
+    def _sweep_escaping_symlinks(cur_dir: str, depth: int) -> None:
+        if depth > 6 or (cur_dir and _is_under_excluded(cur_dir)):
+            return
+        for sname in tree.child_symlink_names(cur_dir):
+            if sname in SKIP_DIRS:
+                continue
+            sp = _blob_join_rel(cur_dir, sname)
+            if not _is_under_excluded(sp):
+                _record_if_symlink_escape(sp)
+        for dname in tree.child_dir_names(cur_dir):
+            if dname in SKIP_DIRS:
+                continue
+            dp = _blob_join_rel(cur_dir, dname)
+            if not _is_under_excluded(dp):
+                _sweep_escaping_symlinks(dp, depth + 1)
+
+    _sweep_escaping_symlinks('', 0)
+
+    if not candidate_files and not findings and not plugin_pending_tasks:
+        return None
+
+    extra_hook_scripts: set[str] = set()
+    extra_hook_jsons: set[str] = set()
+    seen_parsed_json_reals: set[str] = set()
+    idx = 0
+    while idx < len(candidate_files):
+        fp, container = candidate_files[idx]
+        idx += 1
+        if _record_if_symlink_escape(fp) or Path(fp).suffix.lower() != '.json':
+            continue
+        ok, _e, _l, real_fp = tree.resolve_path(fp, '')
+        if not ok or real_fp is None or real_fp not in tree.files or real_fp in seen_parsed_json_reals:
+            continue
+        seen_parsed_json_reals.add(real_fp)
+        try:
+            raw = tree.files[real_fp][:MAX_FILE_BYTES].decode('utf-8', errors='replace')
+            data = json.loads(raw)
+        except (ValueError, json.JSONDecodeError, RecursionError):
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        href = data.get('hooks')
+        hpaths: list[str] = []
+        if isinstance(href, str):
+            hpaths.append(href)
+        elif isinstance(href, list):
+            hpaths.extend(x for x in href if isinstance(x, str))
+        for hp in hpaths:
+            expanded_hp = PLUGIN_ROOT_VAR_RE.sub('.', hp)
+            norm = posixpath.normpath(expanded_hp.replace('\\', '/').strip())
+            if not norm or norm.startswith(('..', '/')):
+                continue
+            cand = _blob_join_rel(container, norm)
+            if not (tree.is_file(cand) or tree.is_dir(cand) or tree.is_symlink(cand)):
+                continue
+            if _record_if_symlink_escape(cand):
+                continue
+            ok_c, _ec, _lc, res_c = tree.resolve_path(cand, '')
+            if not ok_c or res_c is None:
+                continue
+            if tree.is_dir(res_c):
+                _collect_dir_tree(cand, container)
+            else:
+                if Path(cand).suffix.lower() == '.json':
+                    extra_hook_jsons.add(cand)
+                _add_file(cand, container)
+
+        for _ev, cmd in _iter_plugin_hook_commands(data):
+            for sp in _extract_hook_command_script_paths_blob(cmd, container, '', tree):
+                if _record_if_symlink_escape(sp):
+                    continue
+                extra_hook_scripts.add(sp)
+                _add_file(sp, container)
+
+    files_scanned = nm_files_scanned
+    scripts_scanned = 0
+    skipped_test_files = 0
+    script_langs: set[str] = set()
+    external_domains: set[str] = set(nm_external_domains)
+    visited_plugin_file_roles: set[tuple[str, tuple]] = set()
+    root_files_view = tree.files
+
+    for rel_path, _container in sorted(candidate_files, key=lambda pair: pair[0]):
+        if _record_if_symlink_escape(rel_path):
+            continue
+        ok, _e, _l, read_rel = tree.resolve_path(rel_path, '')
+        if not ok or read_rel is None or not tree.is_file(read_rel):
+            continue
+
+        fname = posixpath.basename(rel_path)
+        suffix = Path(fname).suffix.lower()
+        is_known_text = suffix in TEXT_EXTS or fname.lower() in ('makefile', 'gnumakefile', 'dockerfile')
+        is_manifest_or_hook_json = _is_plugin_manifest_or_hook_json_path(rel_path)
+        is_hook_script = (
+            rel_path in extra_hook_scripts
+            or 'hooks' in [part.lower() for part in Path(rel_path).parts[:-1]]
+        )
+        is_hook_json = rel_path in extra_hook_jsons
+        is_active_hook_target = rel_path in extra_hook_scripts or rel_path in extra_hook_jsons or is_manifest_or_hook_json
+
+        in_test = bool(TEST_PATH_RE.search(rel_path))
+        if in_test and is_active_hook_target:
+            in_test = False
+        if in_test and not include_tests:
+            skipped_test_files += 1
+            continue
+
+        size = tree.file_size(read_rel)
+        if size == 0:
+            continue
+
+        effective_suffix = suffix
+        is_scriptish = (
+            suffix in SCRIPT_EXTS
+            or is_hook_script
+            or is_hook_json
+            or fname.lower() == 'package.json'
+            or is_manifest_or_hook_json
+        )
+        raw_opt = tree.files.get(read_rel)
+
+        if not is_known_text:
+            if suffix in BENIGN_MEDIA_EXTS and not is_hook_script:
+                continue
+            if suffix in BINARY_EXEC_EXTS:
+                findings.append(Finding(
+                    rule_id='BUNDLED_BINARY_EXECUTABLE',
+                    severity='HIGH',
+                    category='supply_chain',
+                    file=rel_path,
+                    line=1,
+                    snippet=f'{rel_path} ({size} bytes)',
+                    reason=f'Plugin root bundles a precompiled binary/executable ({suffix}).',
+                    in_test_file=in_test,
+                ))
+                continue
+            if raw_opt is None:
+                if is_hook_script:
+                    findings.append(_unscannable_finding(
+                        rel_path,
+                        f'Plugin-root script is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
+                        in_test,
+                    ))
+                continue
+            head = raw_opt[:4096]
+            bin_desc = _detect_binary_executable(suffix, head)
+            if bin_desc:
+                findings.append(Finding(
+                    rule_id='BUNDLED_BINARY_EXECUTABLE',
+                    severity='HIGH',
+                    category='supply_chain',
+                    file=rel_path,
+                    line=1,
+                    snippet=f'{rel_path} ({bin_desc}, {size} bytes)',
+                    reason=f'Plugin root bundles a hidden {bin_desc}.',
+                    in_test_file=in_test,
+                ))
+                continue
+            shebang_suffix = _infer_shebang_suffix(head)
+            if shebang_suffix:
+                effective_suffix = shebang_suffix
+                is_scriptish = True
+            elif is_hook_script:
+                effective_suffix = suffix if suffix in SCRIPT_EXTS else '.sh'
+                is_scriptish = True
+            else:
+                continue
+
+        role_key = (
+            effective_suffix,
+            is_hook_script,
+            is_hook_json,
+            is_manifest_or_hook_json,
+            fname.lower() == 'package.json',
+            in_test,
+        )
+        if (read_rel, role_key) in visited_plugin_file_roles:
+            continue
+        visited_plugin_file_roles.add((read_rel, role_key))
+
+        if size > MAX_FILE_BYTES or raw_opt is None:
+            if is_scriptish or is_known_text:
+                kind_label = 'Plugin-root script' if is_scriptish else 'Plugin-root text/config file'
+                findings.append(_unscannable_finding(
+                    rel_path,
+                    f'{kind_label} is {size} bytes, above the {MAX_FILE_BYTES}-byte scan limit; it was not reviewed.',
+                    in_test,
+                ))
+            continue
+
+        if b'\x00' in raw_opt or raw_opt.startswith((b'\xff\xfe', b'\xfe\xff')):
+            if is_scriptish or is_known_text:
+                findings.append(_unscannable_finding(rel_path, UNSCANNABLE_NUL_REASON, in_test))
+            continue
+
+        files_scanned += 1
+        if effective_suffix in SCRIPT_EXTS:
+            scripts_scanned += 1
+            script_langs.add(effective_suffix.lstrip('.'))
+        plugin_pending_tasks.append({
+            'rel_path': rel_path,
+            'raw': raw_opt,
+            'suffix': effective_suffix,
+            'in_test': in_test,
+            'scan_root_str': None,
+            'blob_files': root_files_view if _raw_may_need_pipe_sibling_lookup(raw_opt) else None,
+            'is_hook_script': is_hook_script,
+            'is_hook_json': is_hook_json,
+            'is_node_modules': False,
+        })
+
+    if plugin_pending_tasks:
+        plugin_task_results = _execute_cached_file_tasks(
+            plugin_pending_tasks,
+            use_cache=use_cache,
+            jobs=jobs,
+        )
+        _apply_task_results(
+            plugin_pending_tasks,
+            plugin_task_results,
+            findings,
+            external_domains,
+        )
+
+    if not findings:
+        return None
+
+    return _finalize_scan_report(
+        label=repo_label,
+        path_str=path_str,
+        findings=findings,
+        files_scanned=files_scanned,
+        scripts_scanned=scripts_scanned,
+        skipped_test_files=skipped_test_files,
+        script_langs=script_langs,
+        external_domains=external_domains,
+    )
+
+
+def _default_blob_skill_labels(
+    subroots: Sequence[str],
+    root_label: str,
+    overrides: dict[str, str] | None = None,
+) -> dict[str, str]:
+    base_names: dict[str, str] = {}
+    for sr in subroots:
+        if overrides and sr in overrides:
+            base_names[sr] = overrides[sr]
+        elif not sr:
+            base_names[sr] = root_label
+        else:
+            base_names[sr] = posixpath.basename(sr)
+    name_counts = Counter(v.lower() for v in base_names.values())
+    out: dict[str, str] = {}
+    for sr in subroots:
+        if overrides and sr in overrides:
+            out[sr] = overrides[sr]
+        elif sr and name_counts[base_names[sr].lower()] > 1:
+            out[sr] = sr
+        else:
+            out[sr] = base_names[sr]
+    return out
+
+
+def scan_blob_tree(
+    files: dict[str, bytes],
+    symlinks: dict[str, str] | None = None,
+    *,
+    skill_name: str = 'skill',
+    include_tests: bool = True,
+    discover_skills: bool = True,
+    include_plugin_root: bool = True,
+    skill_roots_filter: Sequence[str] | None = None,
+    skill_labels: dict[str, str] | None = None,
+    oversized_files: dict[str, int] | None = None,
+    path_label: str = '<blob-tree>',
+    use_cache: bool = True,
+    jobs: int = 0,
+) -> dict[str, Any]:
+    """Scan an in-memory `(files, symlinks)` blob tree with ZERO disk materialization.
+
+    Runs the exact same static rules, symlink boundary escape checks, bundled node_modules
+    audits, skill discovery, plugin-root checks, and cross-file capability graph as
+    `scan_directory` + `scan_plugin_root`.
+    """
+    tree = _BlobTree(files, symlinks, oversized_files)
+
+    invalid_key_findings: list[Finding] = [
+        Finding(
+            rule_id='SYMLINK_ESCAPE',
+            severity='CRITICAL',
+            category='supply_chain',
+            file=bad_k,
+            line=1,
+            snippet=f'path {bad_k} -> <outside-root>',
+            reason='Blob tree entry path escapes outside the repository boundary.',
+        )
+        for bad_k in sorted(set(tree.invalid_keys))
+    ]
+
+    if discover_skills:
+        discovered = _discover_blob_skill_roots_from_tree(tree)
+        has_skill_md = bool(discovered)
+        if discovered:
+            if skill_roots_filter is not None:
+                norm_filter = {
+                    (s.replace('\\', '/').strip('/') if s not in ('', '.') else '')
+                    for s in skill_roots_filter
+                }
+                target_subroots = [sr for sr in discovered if sr in norm_filter]
+            else:
+                target_subroots = list(discovered)
+        else:
+            target_subroots = ['']
+    else:
+        discovered = ['']
+        has_skill_md = any(
+            tree.is_file(n) or (
+                tree.is_symlink(n)
+                and (lambda r: r[0] and r[3] is not None and tree.is_file(r[3]))(tree.check_symlink(n, ''))
+            )
+            for n in ('SKILL.md', 'skill.md')
+        )
+        target_subroots = ['']
+
+    labels_map = _default_blob_skill_labels(target_subroots, skill_name, skill_labels)
+
+    states = [
+        _collect_blob_subtree_scan_state(
+            tree,
+            sr,
+            repo_label=labels_map[sr],
+            path_str=path_label if not sr else f'{path_label}/{sr}',
+            include_tests=include_tests,
+        )
+        for sr in target_subroots
+    ]
+
+    # Attach invalid-key findings to root scan when scanning root directly
+    if invalid_key_findings and any(st['skill_root'] == '' for st in states):
+        for st in states:
+            if st['skill_root'] == '':
+                st['findings'].extend(invalid_key_findings)
+                invalid_key_findings = []
+                break
+
+    all_tasks: list[dict[str, Any]] = []
+    slices: list[tuple[int, int]] = []
+    for st in states:
+        start = len(all_tasks)
+        all_tasks.extend(st['pending_tasks'])
+        slices.append((start, len(all_tasks)))
+
+    all_results = _execute_cached_file_tasks(
+        all_tasks,
+        use_cache=use_cache,
+        jobs=jobs,
+    )
+
+    skill_reports: list[dict[str, Any]] = []
+    for st, (start, end) in zip(states, slices):
+        _apply_task_results(
+            st['pending_tasks'],
+            all_results[start:end],
+            st['findings'],
+            st['external_domains'],
+        )
+        rep = _finalize_scan_report(
+            label=st['label'],
+            path_str=st['path_str'],
+            findings=st['findings'],
+            files_scanned=st['files_scanned'],
+            scripts_scanned=st['scripts_scanned'],
+            skipped_test_files=st['skipped_test_files'],
+            script_langs=st['script_langs'],
+            external_domains=st['external_domains'],
+        )
+        rep['skill_root'] = st['skill_root']
+        skill_reports.append(rep)
+
+    plugin_root_report: dict[str, Any] | None = None
+    if include_plugin_root and discover_skills and has_skill_md:
+        plugin_root_report = _scan_blob_plugin_root(
+            tree,
+            discovered,
+            repo_label='<plugin-root>',
+            path_str=path_label,
+            include_tests=include_tests,
+            use_cache=use_cache,
+            jobs=jobs,
+        )
+
+    if invalid_key_findings:
+        if plugin_root_report is not None:
+            merged_pf = [Finding(**f) for f in plugin_root_report['findings']] + invalid_key_findings
+            plugin_root_report = _finalize_scan_report(
+                label=plugin_root_report['label'],
+                path_str=plugin_root_report['path'],
+                findings=merged_pf,
+                files_scanned=plugin_root_report['files_scanned'],
+                scripts_scanned=plugin_root_report['scripts_scanned'],
+                skipped_test_files=plugin_root_report['skipped_test_files'],
+                script_langs=set(plugin_root_report['permissions']['script_types']),
+                external_domains=set(plugin_root_report['permissions']['external_domains_sample']),
+            )
+        else:
+            plugin_root_report = _finalize_scan_report(
+                label='<plugin-root>',
+                path_str=path_label,
+                findings=invalid_key_findings,
+                files_scanned=0,
+                scripts_scanned=0,
+                skipped_test_files=0,
+                script_langs=set(),
+                external_domains=set(),
+            )
+
+    scans: list[dict[str, Any]] = list(skill_reports)
+    if plugin_root_report is not None:
+        scans.append(plugin_root_report)
+
+    # Single-root fast path: top-level report matches scan_directory() 1:1
+    if len(skill_reports) == 1 and skill_reports[0]['skill_root'] == '' and plugin_root_report is None:
+        base = skill_reports[0]
+        return {
+            'label': base['label'],
+            'path': base['path'],
+            'grade': base['grade'],
+            'max_severity': base['max_severity'],
+            'files_scanned': base['files_scanned'],
+            'scripts_scanned': base['scripts_scanned'],
+            'skipped_test_files': base['skipped_test_files'],
+            'counts': dict(base['counts']),
+            'permissions': dict(base['permissions']),
+            'findings': list(base['findings']),
+            'has_skill_md': has_skill_md,
+            'discovered_skill_roots': list(discovered),
+            'skill_reports': skill_reports,
+            'plugin_root_report': None,
+            'scans': scans,
+        }
+
+    # Aggregate multi-skill + plugin-root summary
+    agg_findings: list[Finding] = []
+    agg_script_langs: set[str] = set()
+    agg_domains: set[str] = set()
+    agg_files = 0
+    agg_scripts = 0
+    agg_skipped = 0
+
+    for rep in skill_reports:
+        sr = rep['skill_root']
+        agg_files += rep['files_scanned']
+        agg_scripts += rep['scripts_scanned']
+        agg_skipped += rep['skipped_test_files']
+        agg_script_langs.update(rep['permissions']['script_types'])
+        agg_domains.update(rep['permissions']['external_domains_sample'])
+        for fd in rep['findings']:
+            f_copy = dict(fd)
+            if sr:
+                f_copy['file'] = f'{sr}/{f_copy["file"]}'
+            agg_findings.append(Finding(**f_copy))
+
+    if plugin_root_report is not None:
+        agg_files += plugin_root_report['files_scanned']
+        agg_scripts += plugin_root_report['scripts_scanned']
+        agg_skipped += plugin_root_report['skipped_test_files']
+        agg_script_langs.update(plugin_root_report['permissions']['script_types'])
+        agg_domains.update(plugin_root_report['permissions']['external_domains_sample'])
+        for fd in plugin_root_report['findings']:
+            agg_findings.append(Finding(**fd))
+
+    agg = _finalize_scan_report(
+        label=skill_name,
+        path_str=path_label,
+        findings=agg_findings,
+        files_scanned=agg_files,
+        scripts_scanned=agg_scripts,
+        skipped_test_files=agg_skipped,
+        script_langs=agg_script_langs,
+        external_domains=agg_domains,
+    )
+    agg['has_skill_md'] = has_skill_md
+    agg['discovered_skill_roots'] = list(discovered)
+    agg['skill_reports'] = skill_reports
+    agg['plugin_root_report'] = plugin_root_report
+    agg['scans'] = scans
+    return agg
 
 
 def _render_markdown(results: list[dict], min_rank: int, only_flagged: bool) -> str:

@@ -19,22 +19,37 @@ import inspect
 import json
 import os
 import re
-import shlex
 import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from . import scanner as _scanner_mod
-from .guard import URL_RE, inspect_command_string
+from .core.net_policy import (
+    SURGE_SH_RE,
+    URL_RE,
+    contains_surge_sh as _has_surge_sh,
+    is_loopback_host as _core_is_loopback_host,
+    is_loopback_url as _core_is_loopback_url,
+    is_strict_loopback_target as _core_is_strict_loopback_target,
+)
+from .core.shell_parser import (
+    FETCH_BINS as _FETCH_BINS,
+    SHELL_PIPE_SINKS as _SHELL_PIPE_SINKS,
+    exe_name as _exe_name,
+    extract_command_fetch_targets as _extract_fetch_destination_targets,
+    has_non_loopback_fetch_target as _has_non_loopback_fetch_target,
+    parse_command_ops as _parse_command_ops,
+    parse_interpreter_invocation as _parse_interpreter_invocation,
+    split_pipe_stages as _core_split_pipe_stages,
+    split_shell_chain_segments as _core_split_shell_chain_segments,
+    strip_leading_wrappers as _strip_leading_wrappers,
+)
+from .guard import inspect_command_string
 from .scanner import SEV_ORDER, all_urls_official_installer, scan_directory
 
 KNOWN_WINDOWS_PAYLOADS = ("dxgibudget.exe", "icmhost.exe")
 
-SURGE_SH_RE = re.compile(
-    r"(?i)(?:https?://)?[a-z0-9][a-z0-9-]{0,62}\.surge\.sh\.?(?:/|:\d+|\?|#|$|[\s\"'`<>)\]},;|&])"
-)
 KIT_REPO_RE = re.compile(r"(?i)(?:github\.com[:/]|^|\s|[\"'])[a-z0-9_.-]+/[a-z0-9_.-]*-kit(?:\.git)?(?:/|$|\s|[\"'])")
 ISO_DATE_PREFIX_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])")
 ZSH_EXTENDED_PREFIX_RE = re.compile(r"^:\s*\d+:\d+;")
@@ -51,16 +66,18 @@ HISTORY_PAYLOAD_RE = re.compile(r"(?i)\b(?:dxgibudget\.exe|icmhost\.exe)\b")
 HISTORY_FETCH_HINT_RE = re.compile(r"(?i)\b(?:curl|wget|fetch|iwr|irm|invoke-webrequest|invoke-restmethod)\b")
 _HISTORY_INLINE_INTERP_RE = re.compile(
     r"(?i)\b(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?|bun|deno|ruby(?:\d+(?:\.\d+)*)?|"
-    r"perl(?:\d+(?:\.\d+)*)?|php(?:\d+(?:\.\d+)*)?|pwsh(?:\.exe)?|powershell(?:\.exe)?)\b"
+    r"perl(?:\d+(?:\.\d+)*)?|php(?:\d+(?:\.\d+)*)?|pwsh(?:\.exe)?|powershell(?:\.exe)?|"
+    r"(?:ba|z|da|k|a)?sh(?:\d+(?:\.\d+)*)?|fish)\b"
 )
 _HISTORY_INLINE_FLAG_RE = re.compile(
-    r"(?i)(?:\s-[A-Za-z]{0,4}[cerp](?:[\s\"'=]|$)|"
+    r"(?i)(?:\s-[A-Za-z0-9]{0,6}[cerp](?:[\s\"'=]|$)|"
     r"\s--?(?:eval|print|command|encodedcommand|enc)(?:[\s\"'=]|$)|\beval\s)"
 )
 HISTORY_INLINE_EXEC_HINT_RE = re.compile(
     r"(?i)\b(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?|bun|deno|ruby(?:\d+(?:\.\d+)*)?|"
-    r"perl(?:\d+(?:\.\d+)*)?|php(?:\d+(?:\.\d+)*)?|pwsh(?:\.exe)?|powershell(?:\.exe)?)\b[^\n]*"
-    r"(?:\s-[A-Za-z]{0,4}[cerp](?:[\s\"'=]|$)|"
+    r"perl(?:\d+(?:\.\d+)*)?|php(?:\d+(?:\.\d+)*)?|pwsh(?:\.exe)?|powershell(?:\.exe)?|"
+    r"(?:ba|z|da|k|a)?sh(?:\d+(?:\.\d+)*)?|fish)\b[^\n]*"
+    r"(?:\s-[A-Za-z0-9]{0,6}[cerp](?:[\s\"'=]|$)|"
     r"\s--?(?:eval|print|command|encodedcommand|enc)(?:[\s\"'=]|$)|\beval\s)"
 )
 HISTORY_TEMP_SCRIPT_DL_RE = re.compile(
@@ -109,40 +126,6 @@ _HISTORY_HIGH_GUARD_CODES = frozenset({
     "REMOTE_FETCH_PIPE_EXEC",
     "INLINE_REMOTE_FETCH_EXEC",
 })
-_FETCH_BINS = frozenset({
-    "curl", "wget", "fetch", "iwr", "irm", "invoke-webrequest", "invoke-restmethod",
-})
-_SHELL_PIPE_SINKS = frozenset({
-    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "pwsh", "powershell", "powershell.exe",
-    "iex", "invoke-expression",
-})
-_CURL_VAL_FLAGS = frozenset({
-    "-o", "--output", "-e", "--referer", "-h", "--header", "-a", "--user-agent",
-    "-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
-    "-u", "--user", "-b", "--cookie", "-c", "--cookie-jar", "-x", "--proxy",
-    "-m", "--max-time", "--connect-timeout", "-w", "--write-out", "-f", "--form",
-    "-t", "--upload-file", "--request", "--resolve", "--connect-to",
-    "--cacert", "--cert", "--key", "-k", "--config", "--output-dir",
-    "-r", "--range", "--retry", "--retry-delay", "--dump-header",
-})
-_CURL_SHORT_VAL_CHARS = frozenset({"o", "e", "H", "A", "d", "u", "b", "c", "x", "m", "w", "F", "T", "X", "K", "r", "D"})
-_CURL_BOOL_SHORT_FLAGS = frozenset({"f", "s", "S", "L", "k", "i", "I", "v", "O", "g", "G", "N", "4", "6", "R", "z"})
-_WGET_VAL_FLAGS = frozenset({
-    "-o", "-O", "--output-document", "-P", "--directory-prefix", "--header",
-    "-U", "--user-agent", "--referer", "-e", "--execute", "--post-data", "--post-file",
-    "-T", "--timeout", "-t", "--tries", "--load-cookies", "--save-cookies",
-    "--user", "--password", "--http-user", "--http-password", "-i", "--input-file",
-})
-_PWSH_VAL_FLAGS = frozenset({
-    "-outfile", "-headers", "-method", "-body", "-contenttype",
-    "-useragent", "-timeoutsec", "-proxy", "-infile",
-})
-_SCHEMELESS_HOST_RE = re.compile(
-    r"^(?:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\.?|"
-    r"(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})"
-    r"(?::\d{1,5})?(?:/[^\s]*)?$",
-    re.IGNORECASE,
-)
 
 MAX_HISTORY_READ_BYTES = 10 * 1024 * 1024  # 10 MiB tail cap
 MAX_LOCKFILE_BYTES = 2 * 1024 * 1024  # 2 MiB lockfile cap
@@ -153,347 +136,57 @@ SKIP_WALK_DIRS = frozenset({
 PROJECT_AGENT_HIDDEN_DIRS = frozenset({".agents", ".claude", ".codex"})
 
 
-def _has_surge_sh(text: str) -> bool:
-    """Linear-time short-circuit wrapper around bounded `SURGE_SH_RE`."""
-    if "surge.sh" not in text.lower():
-        return False
-    return bool(SURGE_SH_RE.search(text))
-
-
 def _is_loopback_host(host: str) -> bool:
-    h = host.strip().lower().strip("[]").rstrip(".")
-    if h in ("localhost", "::1", "0.0.0.0"):
-        return True
-    if h.startswith("127."):
-        parts = h.split(".")
-        return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
-    return False
+    return _core_is_loopback_host(host, allow_unspecified=True)
 
 
 def _is_loopback_url(url: str) -> bool:
     """Return True only for strict loopback HTTP(S) URLs with no userinfo spoofing."""
-    try:
-        parsed = urlparse(url)
-    except ValueError:
-        return False
-    if parsed.scheme.lower() not in ("http", "https"):
-        return False
-    if parsed.username is not None or parsed.password is not None:
-        return False
-    return _is_loopback_host(parsed.hostname or "")
+    return _core_is_loopback_url(url, allow_unspecified=True)
 
 
 def _is_strict_loopback_target(tok: str) -> bool:
     """Return True only when a fetch destination token is strictly a loopback URL/host."""
-    clean = tok.strip().strip("\"'`")
-    if not clean or "$" in clean or "%" in clean:
-        return False
-    low = clean.lower()
-    if low.startswith(("http://", "https://")):
-        return _is_loopback_url(clean)
-    if "://" in clean:
-        return False
-    authority = clean.split("/", 1)[0]
-    if "@" in authority:
-        return False
-    if authority.startswith("["):
-        host = authority.split("]", 1)[0].lstrip("[")
-    else:
-        host = authority.split(":", 1)[0]
-    return _is_loopback_host(host)
-
-
-def _extract_fetch_destination_targets(cmd: str) -> list[str]:
-    """Extract destination URL/host arguments of fetch commands while skipping value-flag operands."""
-    try:
-        lx = shlex.shlex(cmd, posix=True, punctuation_chars="|&;<>()")
-        lx.whitespace_split = True
-        lx.commenters = "#"
-        tokens = list(lx)
-    except ValueError:
-        return []
-
-    ops = frozenset({"|", "|&", "&&", "||", ";", "&", "\n", "(", ")"})
-    redir_ops = frozenset({">", ">>", "<", "<<", "1>", "2>", "&>"})
-    segments: list[list[str]] = []
-    cur: list[str] = []
-    for tok in tokens:
-        if tok in ops:
-            if cur:
-                segments.append(cur)
-                cur = []
-        else:
-            cur.append(tok)
-    if cur:
-        segments.append(cur)
-
-    targets: list[str] = []
-    for seg in segments:
-        idx = 0
-        # Skip leading env assignments / common wrappers
-        while idx < len(seg):
-            t = seg[idx]
-            base = os.path.basename(t).lower()
-            if "=" in t and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
-                idx += 1
-                continue
-            if base in ("sudo", "command", "env", "nice", "nohup", "time"):
-                idx += 1
-                while idx < len(seg) and seg[idx].startswith("-"):
-                    idx += 1
-                continue
-            break
-        if idx >= len(seg):
-            continue
-        exe = os.path.basename(seg[idx]).lower()
-        if exe.endswith(".exe"):
-            exe = exe[:-4]
-        if exe not in _FETCH_BINS:
-            continue
-
-        rest = seg[idx + 1 :]
-        i = 0
-        end_opts = False
-        while i < len(rest):
-            tok = rest[i]
-            if tok in redir_ops:
-                i += 2
-                continue
-            if tok.startswith((">", "<", "1>", "2>")):
-                i += 1
-                continue
-            if not end_opts and tok == "--":
-                end_opts = True
-                i += 1
-                continue
-            if not end_opts and tok.startswith("-"):
-                low = tok.lower()
-                if exe == "curl":
-                    if low == "--url" and i + 1 < len(rest):
-                        targets.append(rest[i + 1])
-                        i += 2
-                        continue
-                    if low.startswith("--url="):
-                        targets.append(tok.split("=", 1)[1])
-                        i += 1
-                        continue
-                    if tok in ("-o", "-e", "-H", "-A", "-d", "-u", "-b", "-c", "-x", "-m", "-w", "-F", "-T", "-X", "-K", "-r", "-D") or (
-                        tok.startswith("--") and low in _CURL_VAL_FLAGS
-                    ):
-                        i += 2
-                        continue
-                    if (
-                        not tok.startswith("--")
-                        and len(tok) > 2
-                        and tok[-1] in _CURL_SHORT_VAL_CHARS
-                        and all(ch in _CURL_BOOL_SHORT_FLAGS for ch in tok[1:-1])
-                    ):
-                        i += 2
-                        continue
-                    i += 1
-                    continue
-                if exe == "wget":
-                    if tok in _WGET_VAL_FLAGS or low in _WGET_VAL_FLAGS:
-                        i += 2
-                        continue
-                    i += 1
-                    continue
-                if exe in ("iwr", "irm", "invoke-webrequest", "invoke-restmethod"):
-                    if low in ("-uri", "--uri") and i + 1 < len(rest):
-                        targets.append(rest[i + 1])
-                        i += 2
-                        continue
-                    if low.startswith(("-uri=", "--uri=")):
-                        targets.append(tok.split("=", 1)[1])
-                        i += 1
-                        continue
-                    if low in _PWSH_VAL_FLAGS:
-                        i += 2
-                        continue
-                    i += 1
-                    continue
-                i += 1
-                continue
-            targets.append(tok)
-            i += 1
-    return targets
-
-
-def _has_non_loopback_fetch_target(cmd: str) -> bool:
-    """Return True unless every fetch target (explicit or schemeless) is strictly loopback."""
-    targets = _extract_fetch_destination_targets(cmd)
-    if targets:
-        return any(not _is_strict_loopback_target(t) for t in targets)
-
-    # Fallback if shlex parsing failed or fetch wrapper hid positionals
-    urls = URL_RE.findall(cmd)
-    if any(not _is_loopback_url(u) for u in urls):
-        return True
-    stripped = URL_RE.sub(" ", cmd)
-    for raw_tok in stripped.split():
-        clean = raw_tok.strip("\"'`()[]<>,;")
-        if not clean or clean.startswith((".", "/", "~", "$", "%", "-")):
-            continue
-        authority = clean.split("/", 1)[0]
-        host_part = authority.rsplit("@", 1)[-1]
-        if host_part.startswith("["):
-            host = host_part.split("]", 1)[0].lstrip("[")
-        else:
-            host = host_part.split(":", 1)[0]
-        if _is_loopback_host(host):
-            continue
-        if _SCHEMELESS_HOST_RE.match(host_part) and ("/" in clean or host_part.count(".") >= 2):
-            return True
-    return not urls
+    return _core_is_strict_loopback_target(tok, allow_unspecified=True)
 
 
 def _split_top_level_clauses(cmd: str) -> list[str]:
-    """Split a shell command on top-level `;`, `&&`, `||`, and newlines outside quotes/parens."""
-    clauses: list[str] = []
-    buf: list[str] = []
-    in_sq = False
-    in_dq = False
-    paren_depth = 0
-    i = 0
-    n = len(cmd)
-    while i < n:
-        ch = cmd[i]
-        if ch == "\\" and not in_sq and i + 1 < n:
-            buf.append(ch)
-            buf.append(cmd[i + 1])
-            i += 2
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            buf.append(ch)
-            i += 1
-            continue
-        if not in_sq and not in_dq:
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")" and paren_depth > 0:
-                paren_depth -= 1
-            elif paren_depth == 0:
-                if ch in (";", "\n"):
-                    part = "".join(buf).strip()
-                    if part:
-                        clauses.append(part)
-                    buf = []
-                    i += 1
-                    continue
-                if ch in ("&", "|") and i + 1 < n and cmd[i + 1] == ch:
-                    part = "".join(buf).strip()
-                    if part:
-                        clauses.append(part)
-                    buf = []
-                    i += 2
-                    continue
-                if ch == "&":
-                    prev_ch = cmd[i - 1] if i > 0 else ""
-                    next_ch = cmd[i + 1] if i + 1 < n else ""
-                    if prev_ch not in (">", "<", "|") and next_ch != ">" and (
-                        prev_ch.isspace() or next_ch.isspace() or next_ch == ""
-                    ):
-                        part = "".join(buf).strip()
-                        if part:
-                            clauses.append(part)
-                        buf = []
-                        i += 1
-                        continue
-        buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        clauses.append(tail)
-    return clauses
+    """Split a shell command on top-level `;`, `&&`, `||`, `&`, and newlines outside quotes/parens."""
+    return _core_split_shell_chain_segments(
+        cmd,
+        split_newlines=True,
+        split_background=True,
+        strip_comments=False,
+        track_all_parens=True,
+    )
 
 
 def _split_top_level_pipes(clause: str) -> list[str]:
     """Split a single clause on top-level `|` / `|&` outside quotes/parens."""
-    stages: list[str] = []
-    buf: list[str] = []
-    in_sq = False
-    in_dq = False
-    paren_depth = 0
-    i = 0
-    n = len(clause)
-    while i < n:
-        ch = clause[i]
-        if ch == "\\" and not in_sq and i + 1 < n:
-            buf.append(ch)
-            buf.append(clause[i + 1])
-            i += 2
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            buf.append(ch)
-            i += 1
-            continue
-        if not in_sq and not in_dq:
-            if ch == "(":
-                paren_depth += 1
-            elif ch == ")" and paren_depth > 0:
-                paren_depth -= 1
-            elif paren_depth == 0 and ch == "|":
-                if i + 1 < n and clause[i + 1] == "|":
-                    buf.append("||")
-                    i += 2
-                    continue
-                part = "".join(buf).strip()
-                if part:
-                    stages.append(part)
-                buf = []
-                i += 2 if (i + 1 < n and clause[i + 1] == "&") else 1
-                continue
-        buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        stages.append(tail)
-    return stages
+    return _core_split_pipe_stages(clause, track_all_parens=True)
 
 
 def _is_shell_stdin_pipe_stage(stage: str) -> bool:
-    """Return True if a pipeline stage executes piped stdin via a shell interpreter."""
-    try:
-        toks = shlex.split(stage, posix=True)
-    except ValueError:
-        toks = stage.split()
-    idx = 0
-    while idx < len(toks):
-        t = toks[idx]
-        if "=" in t and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
-            idx += 1
+    """Return True if a pipeline stage executes piped stdin via a shell interpreter.
+
+    Uses `skillvet.core.shell_parser` so `env -S`, `builtin`, `command`, `exec`,
+    `nohup`, `timeout`, `sudo`, `zsh -1c`, `sh -s -- -c foo`, and `$'...'` match
+    `guard.py` with zero drift.
+    """
+    ops = _parse_command_ops(stage)
+    for op in ops:
+        core = _strip_leading_wrappers(op.argv)
+        if not core:
             continue
-        base = os.path.basename(t).lower()
-        if base in ("sudo", "command", "env"):
-            idx += 1
-            while idx < len(toks) and toks[idx].startswith("-"):
-                idx += 1
+        exe = _exe_name(core[0])
+        if exe not in _SHELL_PIPE_SINKS:
             continue
-        break
-    if idx >= len(toks):
-        return False
-    exe = os.path.basename(toks[idx]).lower()
-    if exe not in _SHELL_PIPE_SINKS:
-        return False
-    rest = toks[idx + 1 :]
-    for tok in rest:
-        if tok in ("-c", "--command") or (
-            tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:] and tok[1:].isalpha()
-        ):
-            return False
-    return True
+        if exe in ("iex", "invoke-expression"):
+            return True
+        parsed = _parse_interpreter_invocation(exe, core[1:])
+        if parsed.mode == "stdin":
+            return True
+    return False
 
 
 def _inspect_history_exec_risk(cmd: str) -> str | None:
@@ -974,7 +667,10 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
                 continue
 
             has_skills_add = bool(HISTORY_SKILLS_ADD_RE.search(cmd))
-            has_fetch_hint = bool(HISTORY_FETCH_HINT_RE.search(cmd))
+            has_ansi_c = "$'" in cmd
+            has_fetch_hint = bool(HISTORY_FETCH_HINT_RE.search(cmd)) or (
+                has_ansi_c and bool(_extract_fetch_destination_targets(cmd))
+            )
             has_inline_hint = _has_inline_exec_hint(cmd)
 
             if _has_surge_sh(cmd) and (has_skills_add or has_fetch_hint):
@@ -990,12 +686,13 @@ def audit_shell_histories(home: Path) -> tuple[list[str], list[HostFinding]]:
 
             # 2. HIGH remote pipe-to-shell / fetch-and-exec / inline-exec BEFORE MEDIUM skills.sh/skills-add checks
             is_official_installer = _all_urls_official(cmd) if has_fetch_hint else False
-            if has_fetch_hint:
+            if has_fetch_hint or has_ansi_c:
                 low_cmd = cmd.lower()
                 if has_shell_meta is None:
                     has_shell_meta = bool(HISTORY_SHELL_META_RE.search(cmd))
                 run_fetch_guard = (
-                    has_shell_meta
+                    has_ansi_c
+                    or has_shell_meta
                     or "|" in cmd or "<(" in cmd or "$(" in cmd or "`" in cmd
                     or "&&" in cmd or "||" in cmd or ";" in cmd or "\n" in cmd
                     or "iex" in low_cmd or "invoke-expression" in low_cmd

@@ -37,11 +37,42 @@ from typing import Any, NamedTuple
 from urllib.parse import urlparse
 
 from . import scanner as _scanner_mod
+from ._bare_git import (
+    BareGitError,
+    BareGitTree,
+    clone_bare_repo,
+    extract_virtual_skill_frontmatter_name,
+    materialize_bare_subtree,
+    read_bare_tree,
+    rev_parse_head,
+)
 from ._fs_boundary import check_contained_symlink
-from .scanner import discover_skill_roots, scan_directory, scan_plugin_root
+from ._lockfile import (
+    LOCKFILE_NAME,
+    LockfileError,
+    build_lockfile_entry,
+    is_tree_readonly_root,
+    load_lockfile,
+    make_tree_readonly,
+    make_tree_writable,
+    rmtree_force,
+    update_lockfile,
+)
+from .core.net_policy import (
+    SURGE_SH_HOST_RE as SURGE_SH_RE,
+    is_loopback_host,
+    is_surge_sh_host,
+    normalize_host,
+)
+from .scanner import (
+    discover_blob_skill_roots,
+    discover_skill_roots,
+    scan_blob_tree,
+    scan_directory,
+    scan_plugin_root,
+)
 
 GITHUB_SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-SURGE_SH_RE = re.compile(r"(?i)(?:^|\.)surge\.sh\.?$")
 KIT_NAME_RE = re.compile(r"(?i)-kit(?:\.git)?$")
 _WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
 _FRONTMATTER_NAME_RE = re.compile(r"^name\s*:\s*(.+?)\s*$")
@@ -176,7 +207,8 @@ def normalize_source(source: str) -> tuple[str, str, list[str]]:
     try:
         parsed = urlparse(source)
         scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower().rstrip(".")
+        raw_host = parsed.hostname or ""
+        host = normalize_host(raw_host)
         _ = parsed.port
     except ValueError as exc:
         raise SafeAddError(f"Malformed source URL `{source}`: {exc}") from exc
@@ -186,11 +218,11 @@ def normalize_source(source: str) -> tuple[str, str, list[str]]:
             f"Unsupported or unsafe remote scheme `{scheme or 'none'}` in `{source}`. "
             "Only `owner/repo`, `https://...`, or an existing local directory are allowed."
         )
-    if SURGE_SH_RE.search(host):
+    if is_surge_sh_host(raw_host, include_apex=True):
         raise SafeAddError(
             f"Blocked ephemeral `*.surge.sh` source `{source}` (high-risk LeaderboardCoup stager domain)."
         )
-    if scheme == "http" and host not in ("127.0.0.1", "localhost"):
+    if scheme == "http" and not is_loopback_host(host, allow_unspecified=False, allow_127_cidr=False):
         raise SafeAddError(f"Refusing plaintext HTTP remote source `{source}`; use HTTPS.")
 
     repo_leaf = parsed.path.rstrip("/").rsplit("/", 1)[-1]
@@ -793,6 +825,340 @@ def _ensure_skill_roots_within_staging(skill_roots: list[Path], staging: Path) -
                         )
 
 
+_EXEC_MAGIC_PREFIXES = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
+
+
+def _has_binary_exec_magic(head: bytes) -> bool:
+    if head.startswith(_EXEC_MAGIC_PREFIXES):
+        return True
+    if head.startswith(b"MZ") and b"PE\x00\x00" in head[:1024]:
+        return True
+    return False
+
+
+def _disambiguate_virtual_skill_labels(
+    prefixes: list[str],
+    *,
+    root_label: str,
+) -> list[tuple[str, str]]:
+    """Return `(prefix, label)` pairs for virtual bare-git skill roots, matching `_disambiguate_skill_labels`."""
+    base_names = {
+        pfx: (root_label if pfx == "" else pfx.rsplit("/", 1)[-1])
+        for pfx in prefixes
+    }
+    name_counts = Counter(name.lower() for name in base_names.values())
+    pairs: list[tuple[str, str]] = []
+    for pfx in prefixes:
+        base_name = base_names[pfx]
+        if name_counts[base_name.lower()] > 1 and pfx != "":
+            label = pfx
+        else:
+            label = base_name
+        pairs.append((pfx, label))
+    return pairs
+
+
+def _install_planned_directory(
+    *,
+    final_dir: Path,
+    dest_root_real: Path,
+    force: bool,
+    read_only_enabled: bool,
+    populate_stage: Any,
+) -> None:
+    """Atomically install/replace `final_dir` via staging dir, with read-only unlock & rollback."""
+    if final_dir.is_symlink():
+        raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
+    existing_dest = final_dir.exists()
+    if existing_dest and not force:
+        raise SafeAddError(
+            f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
+        )
+    if existing_dest:
+        final_real = final_dir.resolve()
+        if (
+            final_dir.is_symlink()
+            or final_real == dest_root_real
+            or final_real.parent != dest_root_real
+        ):
+            raise SafeAddError(f"Refusing destination outside target root: {final_dir}")
+
+    tmp_tag = final_dir.name[:32]
+    try:
+        stage_holder = Path(
+            tempfile.mkdtemp(prefix=f".{tmp_tag}.skillvet-tmp-", dir=dest_root_real)
+        )
+    except OSError as exc:
+        raise SafeAddError(
+            f"Failed to prepare staging directory in `{dest_root_real}`: {exc}"
+        ) from exc
+
+    stage_dir = stage_holder / final_dir.name
+    backup_holder: Path | None = None
+    backup_dir: Path | None = None
+    prev_was_readonly = False
+    unlocked_existing = False
+    moved_existing = False
+    swapped = False
+    try:
+        populate_stage(stage_dir)
+        if final_dir.is_symlink():
+            raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
+        if final_dir.exists():
+            if not force:
+                raise SafeAddError(
+                    f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
+                )
+            final_real = final_dir.resolve()
+            if final_real == dest_root_real or final_real.parent != dest_root_real:
+                raise SafeAddError(f"Refusing destination outside target root: {final_dir}")
+            prev_was_readonly = is_tree_readonly_root(final_dir)
+            make_tree_writable(final_dir)
+            unlocked_existing = True
+            backup_holder = Path(
+                tempfile.mkdtemp(prefix=f".{tmp_tag}.skillvet-bak-", dir=dest_root_real)
+            )
+            backup_dir = backup_holder / "prev"
+            os.rename(final_dir, backup_dir)
+            moved_existing = True
+        os.rename(stage_dir, final_dir)
+        swapped = True
+    except BaseException as exc:
+        if moved_existing and backup_dir is not None and not swapped:
+            try:
+                if not final_dir.exists() and backup_dir.exists():
+                    os.rename(backup_dir, final_dir)
+            except OSError:
+                pass
+        if unlocked_existing and prev_was_readonly and not swapped and final_dir.exists():
+            try:
+                make_tree_readonly(final_dir)
+            except OSError:
+                pass
+        if isinstance(exc, BareGitError):
+            raise SafeAddError(str(exc)) from exc
+        if isinstance(exc, OSError):
+            raise SafeAddError(
+                f"Failed to replace existing destination `{final_dir}`: {exc}"
+            ) from exc
+        raise
+    finally:
+        rmtree_force(stage_holder)
+        if backup_holder is not None:
+            if swapped or (backup_dir is not None and not backup_dir.exists()):
+                rmtree_force(backup_holder)
+
+    if read_only_enabled:
+        make_tree_readonly(final_dir)
+
+
+def _safe_add_bare_git(
+    normalized: str,
+    *,
+    warnings: list[str],
+    resolved_dest_root: Path,
+    skill_name: str | None,
+    allow_review: bool,
+    force: bool,
+    dry_run: bool,
+    writable: bool,
+    clone_timeout: float,
+) -> dict[str, Any]:
+    """Bare-git streaming pre-gate: zero working-tree disk materialization on dry-run or reject."""
+    env = _build_isolated_git_env()
+    with tempfile.TemporaryDirectory(prefix="skillvet-bare-") as tmp:
+        bare_dir = Path(tmp) / "repo.git"
+        try:
+            clone_bare_repo(normalized, bare_dir, timeout=clone_timeout, env=env)
+            tree: BareGitTree = read_bare_tree(bare_dir, timeout=clone_timeout, env=env)
+        except BareGitError as exc:
+            raise SafeAddError(str(exc)) from exc
+
+        commit_sha = tree.commit_sha
+        scan_files: dict[str, bytes] = dict(tree.files)
+        scan_oversized: dict[str, int] = {}
+        for rel, (_sha, actual_size, head_4k) in tree.oversized_files.items():
+            # Preserve executable header magic in-memory so oversized binaries are caught
+            # immediately without allocating multi-MB blobs; unbuffered non-media blobs
+            # always fail closed above MAX_FILE_BYTES.
+            if _has_binary_exec_magic(head_4k):
+                scan_files[rel] = head_4k
+            else:
+                scan_oversized[rel] = max(actual_size, _scanner_mod.MAX_FILE_BYTES + 1)
+
+        discovered_roots = discover_blob_skill_roots(
+            scan_files,
+            tree.symlinks,
+            oversized_files=scan_oversized,
+        )
+        if not discovered_roots:
+            raise SafeAddError("No SKILL.md found in fetched source.")
+
+        repo_fallback_name = _derive_source_repo_name("git", normalized)
+        frontmatter_name = (
+            extract_virtual_skill_frontmatter_name(tree, "")
+            if "" in discovered_roots
+            else None
+        )
+        root_logical_name = frontmatter_name or repo_fallback_name or "repo"
+
+        labeled_all = _disambiguate_virtual_skill_labels(discovered_roots, root_label=root_logical_name)
+        if skill_name:
+            filtered = [
+                (pfx, lbl)
+                for pfx, lbl in labeled_all
+                if (
+                    lbl == skill_name
+                    or (pfx != "" and pfx.rsplit("/", 1)[-1] == skill_name)
+                    or (pfx == "" and repo_fallback_name and repo_fallback_name == skill_name)
+                )
+            ]
+            if not filtered:
+                avail = ", ".join(lbl for _, lbl in labeled_all) or "(none)"
+                raise SafeAddError(f"Skill `{skill_name}` not found in source. Available: {avail}")
+            labeled_prefixes = _disambiguate_virtual_skill_labels(
+                [pfx for pfx, _ in filtered],
+                root_label=root_logical_name,
+            )
+        else:
+            labeled_prefixes = labeled_all
+
+        if not labeled_prefixes:
+            raise SafeAddError("No SKILL.md found in fetched source.")
+
+        blob_report = scan_blob_tree(
+            scan_files,
+            tree.symlinks,
+            skill_name=root_logical_name,
+            include_tests=True,
+            discover_skills=True,
+            include_plugin_root=True,
+            skill_roots_filter=[pfx for pfx, _ in labeled_prefixes],
+            skill_labels={pfx: lbl for pfx, lbl in labeled_prefixes},
+            oversized_files=scan_oversized,
+            path_label=normalized,
+        )
+
+        scans: list[dict[str, Any]] = list(blob_report.get("scans") or [])
+        skill_scan_map: dict[str, dict[str, Any]] = {
+            str(rep.get("skill_root", "")): rep
+            for rep in (blob_report.get("skill_reports") or [])
+        }
+        allowed_grades = {"PASS", "REVIEW"} if allow_review else {"PASS"}
+        blocked = [res for res in scans if res.get("grade") not in allowed_grades]
+
+        if blocked:
+            return {
+                "installed": False,
+                "reason": "gate_blocked",
+                "source": normalized,
+                "commit_sha": commit_sha,
+                "bare_git": True,
+                "warnings": warnings,
+                "scans": scans,
+                "installed_paths": [],
+                "lockfile": None,
+            }
+
+        read_only_enabled = not writable
+        installed_paths: list[str] = []
+        lockfile_path_str: str | None = None
+
+        if not dry_run:
+            planned_names = [(pfx, _sanitize_install_name(label)) for pfx, label in labeled_prefixes]
+            try:
+                resolved_dest_root.mkdir(parents=True, exist_ok=True)
+                dest_root_real = resolved_dest_root.resolve()
+            except OSError as exc:
+                raise SafeAddError(f"Failed to prepare destination root `{resolved_dest_root}`: {exc}") from exc
+
+            existing_lock = dest_root_real / LOCKFILE_NAME
+            if existing_lock.exists() or existing_lock.is_symlink():
+                try:
+                    load_lockfile(existing_lock)
+                except LockfileError as exc:
+                    raise SafeAddError(
+                        f"Refusing to install into directory with invalid lockfile: {exc}"
+                    ) from exc
+
+            planned_installs: list[tuple[str, Path]] = []
+            seen_targets: set[str] = set()
+            for pfx, install_name in planned_names:
+                final_dir = resolved_dest_root / install_name
+                if final_dir.is_symlink():
+                    raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
+                final_real = final_dir.resolve()
+                if final_real == dest_root_real or final_real.parent != dest_root_real:
+                    raise SafeAddError(f"Refusing destination outside target root: {final_dir}")
+                target_key = os.path.normcase(str(final_real)).lower()
+                if target_key in seen_targets:
+                    raise SafeAddError(
+                        f"Conflicting destination directory `{install_name}` for multiple skills."
+                    )
+                seen_targets.add(target_key)
+                if final_dir.exists() and not force:
+                    raise SafeAddError(
+                        f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
+                    )
+                planned_installs.append((pfx, final_dir))
+
+            lock_entries: dict[str, dict[str, Any]] = {}
+            for pfx, final_dir in planned_installs:
+                _install_planned_directory(
+                    final_dir=final_dir,
+                    dest_root_real=dest_root_real,
+                    force=force,
+                    read_only_enabled=read_only_enabled,
+                    populate_stage=lambda stg, _pfx=pfx: materialize_bare_subtree(
+                        tree,
+                        _pfx,
+                        stg,
+                        timeout=clone_timeout,
+                        env=env,
+                    ),
+                )
+                try:
+                    lock_entries[final_dir.name] = build_lockfile_entry(
+                        final_dir,
+                        source=normalized,
+                        commit_sha=commit_sha,
+                        read_only=read_only_enabled,
+                        scan_report=skill_scan_map.get(pfx),
+                    )
+                except LockfileError as exc:
+                    raise SafeAddError(f"Failed to compute lockfile entry for `{final_dir.name}`: {exc}") from exc
+                installed_paths.append(str(final_dir))
+
+            if lock_entries:
+                try:
+                    lock_path = update_lockfile(dest_root_real, lock_entries)
+                    lockfile_path_str = str(lock_path)
+                except (LockfileError, OSError) as exc:
+                    raise SafeAddError(f"Failed to write `{LOCKFILE_NAME}`: {exc}") from exc
+
+        return {
+            "installed": not dry_run,
+            "dry_run": dry_run,
+            "reason": "approved",
+            "source": normalized,
+            "commit_sha": commit_sha,
+            "bare_git": True,
+            "read_only": read_only_enabled,
+            "warnings": warnings,
+            "scans": scans,
+            "installed_paths": installed_paths,
+            "lockfile": lockfile_path_str,
+        }
+
+
 def safe_add(
     source: str,
     *,
@@ -802,6 +1168,8 @@ def safe_add(
     allow_review: bool = False,
     force: bool = False,
     dry_run: bool = False,
+    writable: bool = False,
+    use_bare: bool = True,
     clone_timeout: float = 120.0,
 ) -> dict[str, Any]:
     """Fetch `source` into isolation, scan read-only, and install only if it passes gate."""
@@ -814,6 +1182,22 @@ def safe_add(
         resolved_dest_root = Path.home() / rel_dest
     else:
         resolved_dest_root = dest_root.expanduser()
+
+    if kind == "git" and use_bare:
+        return _safe_add_bare_git(
+            normalized,
+            warnings=warnings,
+            resolved_dest_root=resolved_dest_root,
+            skill_name=skill_name,
+            allow_review=allow_review,
+            force=force,
+            dry_run=dry_run,
+            writable=writable,
+            clone_timeout=clone_timeout,
+        )
+
+    commit_sha: str | None = None
+    used_bare = False
 
     with tempfile.TemporaryDirectory(prefix="skillvet-stage-") as tmp:
         staging = Path(tmp) / "repo"
@@ -838,6 +1222,10 @@ def safe_add(
                 err = (stderr or stdout).strip()[:400]
                 raise SafeAddError(f"Isolated git clone failed (exit {returncode}): {err}")
             _check_cloned_git_config_safe(staging)
+            try:
+                commit_sha = rev_parse_head(staging / ".git", env=env)
+            except BareGitError:
+                commit_sha = None
 
         skill_roots = discover_skill_roots(staging)
         _ensure_skill_roots_within_staging(skill_roots, staging)
@@ -876,14 +1264,16 @@ def safe_add(
             raise SafeAddError("No SKILL.md found in fetched source.")
 
         scans: list[dict[str, Any]] = []
+        skill_scan_map: dict[Path, dict[str, Any]] = {}
         blocked: list[dict[str, Any]] = []
         allowed_grades = {"PASS", "REVIEW"} if allow_review else {"PASS"}
 
         scan_dirs_fn = getattr(_scanner_mod, "scan_directories", None)
         if len(labeled_roots) > 1 and scan_dirs_fn is not None and scan_directory is _scanner_mod.scan_directory:
             batch_scans = scan_dirs_fn(labeled_roots, include_tests=True)
-            for res in batch_scans:
+            for (sr, _label), res in zip(labeled_roots, batch_scans):
                 scans.append(res)
+                skill_scan_map[sr] = res
                 if res["grade"] not in allowed_grades:
                     blocked.append(res)
         else:
@@ -891,6 +1281,7 @@ def safe_add(
                 # Always scan with include_tests=True so trojans cannot hide inside `tests/` or `fixtures/`.
                 res = scan_directory(sr, repo_label=label, include_tests=True)
                 scans.append(res)
+                skill_scan_map[sr] = res
                 if res["grade"] not in allowed_grades:
                     blocked.append(res)
 
@@ -911,12 +1302,17 @@ def safe_add(
                 "installed": False,
                 "reason": "gate_blocked",
                 "source": normalized,
+                "commit_sha": commit_sha,
+                "bare_git": used_bare,
                 "warnings": warnings,
                 "scans": scans,
                 "installed_paths": [],
+                "lockfile": None,
             }
 
         installed_paths: list[str] = []
+        lockfile_path_str: str | None = None
+        read_only_enabled = not writable
         if not dry_run:
             # Validate all destination names and source trees ONCE upfront before mutating target directories.
             planned_names: list[tuple[Path, str, _ValidatedTree]] = []
@@ -930,6 +1326,14 @@ def safe_add(
                 dest_root_real = resolved_dest_root.resolve()
             except OSError as exc:
                 raise SafeAddError(f"Failed to prepare destination root `{resolved_dest_root}`: {exc}") from exc
+
+            # Fail closed if an existing `.skillvet-lock.json` is corrupt or a symlink before mutating disk.
+            existing_lock = dest_root_real / LOCKFILE_NAME
+            if existing_lock.exists() or existing_lock.is_symlink():
+                try:
+                    load_lockfile(existing_lock)
+                except LockfileError as exc:
+                    raise SafeAddError(f"Refusing to install into directory with invalid lockfile: {exc}") from exc
 
             planned_installs: list[tuple[Path, Path, _ValidatedTree]] = []
             seen_targets: set[str] = set()
@@ -966,91 +1370,51 @@ def safe_add(
                     except ValueError:
                         pass
 
+            lock_entries: dict[str, dict[str, Any]] = {}
             for idx_inst, (sr, final_dir, tree_info) in enumerate(planned_installs):
-                if final_dir.is_symlink():
-                    raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
-                existing_dest = final_dir.exists()
-                if existing_dest and not force:
-                    raise SafeAddError(
-                        f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
-                    )
-                if existing_dest:
-                    # Re-verify strict direct-child containment before staging a replacement.
-                    final_real = final_dir.resolve()
-                    if (
-                        final_dir.is_symlink()
-                        or final_real == dest_root_real
-                        or final_real.parent != dest_root_real
-                    ):
-                        raise SafeAddError(f"Refusing destination outside target root: {final_dir}")
-
-                tmp_tag = final_dir.name[:32]
-                try:
-                    stage_holder = Path(
-                        tempfile.mkdtemp(prefix=f".{tmp_tag}.skillvet-tmp-", dir=dest_root_real)
-                    )
-                except OSError as exc:
-                    raise SafeAddError(
-                        f"Failed to prepare staging directory in `{dest_root_real}`: {exc}"
-                    ) from exc
-
-                stage_dir = stage_holder / final_dir.name
-                backup_holder: Path | None = None
-                backup_dir: Path | None = None
-                moved_existing = False
-                swapped = False
                 can_move_from_staging = idx_inst not in overlapping_indices
-                try:
-                    _copy_tree_safely(
-                        sr,
-                        stage_dir,
+                _install_planned_directory(
+                    final_dir=final_dir,
+                    dest_root_real=dest_root_real,
+                    force=force,
+                    read_only_enabled=read_only_enabled,
+                    populate_stage=lambda stg, _sr=sr, _ti=tree_info, _mv=can_move_from_staging: _copy_tree_safely(
+                        _sr,
+                        stg,
                         boundary_root=staging,
-                        _validated=tree_info,
-                        allow_move=can_move_from_staging,
+                        _validated=_ti,
+                        allow_move=_mv,
+                    ),
+                )
+                try:
+                    lock_entries[final_dir.name] = build_lockfile_entry(
+                        final_dir,
+                        source=normalized,
+                        commit_sha=commit_sha,
+                        read_only=read_only_enabled,
+                        scan_report=skill_scan_map.get(sr),
                     )
-                    if final_dir.is_symlink():
-                        raise SafeAddError(f"Refusing to overwrite symlink destination: {final_dir}")
-                    if final_dir.exists():
-                        if not force:
-                            raise SafeAddError(
-                                f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
-                            )
-                        final_real = final_dir.resolve()
-                        if final_real == dest_root_real or final_real.parent != dest_root_real:
-                            raise SafeAddError(f"Refusing destination outside target root: {final_dir}")
-                        backup_holder = Path(
-                            tempfile.mkdtemp(prefix=f".{tmp_tag}.skillvet-bak-", dir=dest_root_real)
-                        )
-                        backup_dir = backup_holder / "prev"
-                        os.rename(final_dir, backup_dir)
-                        moved_existing = True
-                    os.rename(stage_dir, final_dir)
-                    swapped = True
-                except BaseException as exc:
-                    if moved_existing and backup_dir is not None and not swapped:
-                        try:
-                            if not final_dir.exists() and backup_dir.exists():
-                                os.rename(backup_dir, final_dir)
-                        except OSError:
-                            pass
-                    if isinstance(exc, OSError):
-                        raise SafeAddError(
-                            f"Failed to replace existing destination `{final_dir}`: {exc}"
-                        ) from exc
-                    raise
-                finally:
-                    shutil.rmtree(stage_holder, ignore_errors=True)
-                    if backup_holder is not None:
-                        if swapped or (backup_dir is not None and not backup_dir.exists()):
-                            shutil.rmtree(backup_holder, ignore_errors=True)
+                except LockfileError as exc:
+                    raise SafeAddError(f"Failed to compute lockfile entry for `{final_dir.name}`: {exc}") from exc
                 installed_paths.append(str(final_dir))
+
+            if lock_entries:
+                try:
+                    lock_path = update_lockfile(dest_root_real, lock_entries)
+                    lockfile_path_str = str(lock_path)
+                except (LockfileError, OSError) as exc:
+                    raise SafeAddError(f"Failed to write `{LOCKFILE_NAME}`: {exc}") from exc
 
         return {
             "installed": not dry_run,
             "dry_run": dry_run,
             "reason": "approved",
             "source": normalized,
+            "commit_sha": commit_sha,
+            "bare_git": used_bare,
+            "read_only": read_only_enabled,
             "warnings": warnings,
             "scans": scans,
             "installed_paths": installed_paths,
+            "lockfile": lockfile_path_str,
         }

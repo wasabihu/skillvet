@@ -4,6 +4,7 @@ Subcommands:
   audit-host  Anti-self-delete host forensic audit (lockfiles + shell history + Windows/WSL IOCs + all agent dirs)
   scan        Read-only static security & permission checkup (text / markdown / json / sarif)
   safe-add    Fail-closed isolated git clone + mandatory scan + gated install
+  verify      Verify installed skills against .skillvet-lock.json Merkle hashes & read-only hardening
   hook        PreToolUse runtime guard (`run`, `install`, `uninstall`, `status`)
   self-test   Built-in positive/negative scanner regression suite
 """
@@ -37,7 +38,12 @@ _LAZY_SUBMODULE_EXPORTS: dict[str, tuple[str, str | None]] = {
     "render_host_audit_text": (".host_audit", "render_host_audit_text"),
     # safe_add exports
     "SafeAddError": (".safe_add", "SafeAddError"),
+    "TARGET_DEST_MAP": (".safe_add", "TARGET_DEST_MAP"),
     "safe_add": (".safe_add", "safe_add"),
+    # lockfile / verify exports
+    "LOCKFILE_NAME": ("._lockfile", "LOCKFILE_NAME"),
+    "render_verify_text": ("._lockfile", "render_verify_text"),
+    "verify_lockfile": ("._lockfile", "verify_lockfile"),
     # scanner exports
     "BENIGN_MEDIA_EXTS": (".scanner", "BENIGN_MEDIA_EXTS"),
     "MAX_FILE_BYTES": (".scanner", "MAX_FILE_BYTES"),
@@ -497,7 +503,8 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
 
     dest = Path(args.dest).expanduser() if args.dest else None
     try:
-        res = safe_add_fn(
+        res = _call_with_supported_kwargs(
+            safe_add_fn,
             args.source,
             dest_root=dest,
             target_agent=args.target,
@@ -505,6 +512,10 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
             allow_review=args.allow_review,
             force=args.force,
             dry_run=args.dry_run,
+            optional_kwargs={
+                "writable": bool(getattr(args, "writable", False)),
+                "use_bare": not bool(getattr(args, "no_bare", False)),
+            },
         )
     except (safe_add_err, OSError, shutil.Error, ValueError) as exc:
         if args.format == "json":
@@ -534,7 +545,10 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
                 for f in s["findings"][:6]:
                     print(f"    - [{f['severity']}] {f['rule_id']} {f['file']}:{f['line']} :: {f['snippet']}")
         if res["installed"]:
-            print(f"[INSTALLED] {', '.join(res['installed_paths'])}")
+            mode_note = " (writable)" if res.get("read_only") is False else " (read-only)"
+            print(f"[INSTALLED] {', '.join(res['installed_paths'])}{mode_note if 'read_only' in res else ''}")
+            if res.get("lockfile"):
+                print(f"[LOCKFILE] {res['lockfile']}")
         elif res.get("dry_run"):
             print("[DRY-RUN] Passed security gate; no files copied.")
         else:
@@ -545,6 +559,86 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
             )
 
     return 0 if (res["installed"] or res.get("dry_run")) else 2
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    import json
+    from pathlib import Path
+
+    verify_fn = _lazy_get("verify_lockfile")
+    render_txt = _lazy_get("render_verify_text")
+    lockfile_name = _lazy_get("LOCKFILE_NAME")
+    target_dest_map = _lazy_get("TARGET_DEST_MAP")
+
+    use_json = bool(getattr(args, "json", False)) or getattr(args, "format", "text") == "json"
+    skill_filter = getattr(args, "skill", None)
+
+    if args.path:
+        report = verify_fn(Path(args.path).expanduser(), skill_name=skill_filter)
+    else:
+        cwd = Path.cwd()
+        cwd_lock = cwd / lockfile_name
+        parent_lock = cwd.parent / lockfile_name if cwd.parent != cwd else None
+        if cwd_lock.exists() or cwd_lock.is_symlink():
+            report = verify_fn(cwd, skill_name=skill_filter)
+        elif (
+            skill_filter is None
+            and parent_lock is not None
+            and (parent_lock.exists() or parent_lock.is_symlink())
+        ):
+            report = verify_fn(cwd, skill_name=skill_filter)
+        else:
+            home = Path.home()
+            discovered_roots: list[Path] = []
+            seen_roots: set[Path] = set()
+            for rel in target_dest_map.values():
+                cand = home / rel
+                cand_lock = cand / lockfile_name
+                if cand_lock.exists() or cand_lock.is_symlink():
+                    try:
+                        real_cand = cand.resolve()
+                    except OSError:
+                        real_cand = cand
+                    if real_cand not in seen_roots:
+                        seen_roots.add(real_cand)
+                        discovered_roots.append(cand)
+
+            if len(discovered_roots) == 1:
+                report = verify_fn(discovered_roots[0], skill_name=skill_filter)
+            elif len(discovered_roots) > 1:
+                sub_reports = [verify_fn(r, skill_name=skill_filter) for r in discovered_roots]
+                all_skills = [s for rep in sub_reports for s in rep.get("skills", [])]
+                all_issues = [i for rep in sub_reports for i in rep.get("issues", [])]
+                overall_ok = all(rep.get("ok", False) for rep in sub_reports)
+                if overall_ok:
+                    overall_status = "ok"
+                elif any(rep.get("status") in ("tampered", "invalid_lockfile", "missing_lockfile") for rep in sub_reports):
+                    overall_status = "tampered"
+                else:
+                    overall_status = "drifted"
+                report = {
+                    "ok": overall_ok,
+                    "status": overall_status,
+                    "target_dir": str(home),
+                    "lockfile": ", ".join(rep.get("lockfile", "") for rep in sub_reports),
+                    "skills_checked": sum(rep.get("skills_checked", 0) for rep in sub_reports),
+                    "skills_ok": sum(rep.get("skills_ok", 0) for rep in sub_reports),
+                    "skills_failed": sum(rep.get("skills_failed", 0) for rep in sub_reports),
+                    "skills": all_skills,
+                    "issues": all_issues,
+                    "targets": sub_reports,
+                }
+            else:
+                report = verify_fn(cwd, skill_name=skill_filter)
+
+    if use_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        if "targets" in report:
+            print("\n\n".join(render_txt(rep) for rep in report["targets"]))
+        else:
+            print(render_txt(report))
+    return 0 if report.get("ok") else 2
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
@@ -681,8 +775,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--allow-review", action="store_true", help="Allow installing skills graded REVIEW (still blocks HIGH_RISK and BLOCK)")
     p_add.add_argument("--force", action="store_true", help="Overwrite an existing installed skill with the same name")
     p_add.add_argument("--dry-run", action="store_true", help="Fetch and scan in isolation without installing")
+    p_add.add_argument(
+        "--writable",
+        action="store_true",
+        help="Opt out of default read-only (chmod -R a-w) install hardening",
+    )
+    p_add.add_argument(
+        "--no-bare",
+        action="store_true",
+        help="Disable bare-git streaming pre-gate and use isolated working-tree clone instead",
+    )
     p_add.add_argument("--format", default="text", choices=["text", "json"])
     p_add.set_defaults(func=_cmd_safe_add)
+
+    # 3b. verify
+    p_verify = sub.add_parser(
+        "verify",
+        help="Verify installed skills against .skillvet-lock.json Merkle hashes and read-only permissions",
+    )
+    p_verify.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Skill installation root (containing .skillvet-lock.json) or single installed skill directory",
+    )
+    p_verify.add_argument("--skill", default=None, help="Verify only a specific named skill from the lockfile")
+    p_verify.add_argument("--json", action="store_true", help="Emit structured JSON verification report")
+    p_verify.add_argument("--format", default="text", choices=["text", "json"], help="Output format (text or json)")
+    p_verify.set_defaults(func=_cmd_verify)
 
     # 4. hook
     p_hook = sub.add_parser(

