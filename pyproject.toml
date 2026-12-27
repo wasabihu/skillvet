@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "skillvet"
-version = "0.5.0"
+version = "0.5.1"
 description = "Zero-dependency AI Agent Skill supply-chain firewall: PreToolUse install guard, anti-self-delete host forensics, safe-add isolator, and deterministic static scanner."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [
   { name = "Wasabi", email = "wasabihu@users.noreply.github.com" },
@@ -23,12 +24,12 @@ keywords = [
   "skills-sh",
   "leaderboardcoup",
   "static-analysis",
+  "github-action",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.9",
@@ -36,6 +37,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Security",
   "Topic :: Software Development :: Quality Assurance",
 ]
@@ -43,7 +45,9 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/wasabihu/skillvet"
+Documentation = "https://github.com/wasabihu/skillvet#readme"
 Repository = "https://github.com/wasabihu/skillvet"
+Changelog = "https://github.com/wasabihu/skillvet/blob/main/CHANGELOG.md"
 Issues = "https://github.com/wasabihu/skillvet/issues"
 
 [project.scripts]

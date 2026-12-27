@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.1 (2026-12-27)
+
+Distribution & CI integration release adding a reusable zero-dependency **GitHub Composite Action (`action.yml`)** and **PyPI Trusted Publishing** packaging workflow:
+
+- **Reusable GitHub Action (`action.yml`, `skillvet/_github_action.py`)**:
+  - Gate PRs and pushes on any AI Skill repository with `uses: wasabihu/skillvet@v0.5.1` — runs directly from the checked-out pure Python 3.9+ stdlib source (~1s cold start, zero `pip install` and zero external dependencies), reusing the runner's preinstalled Python 3.9+ unless `python-version` is explicitly requested or unavailable.
+  - Passes all `${{ inputs.* }}` strictly via environment variables (zero shell interpolation in `run:` blocks) with fail-closed validation on `fail-on`, `min-severity`, and boolean inputs.
+  - Emits properly escaped GitHub Actions inline PR annotations (`::error` / `::warning` / `::notice` mapped to workspace-relative file paths and lines), writes an injection-safe Markdown security & permission report to `$GITHUB_STEP_SUMMARY`, exports structured outputs (`verdict`, `exit-code`, `report-json`, finding counts, optional `sarif-file`), and returns the real scan exit code.
+- **PyPI Packaging & OIDC Trusted Publishing (`pyproject.toml`, `.github/workflows/publish-pypi.yml`)**:
+  - Migrated `pyproject.toml` to PEP 639 (`license = "MIT"`, `license-files = ["LICENSE"]`, `setuptools>=77.0.3`) with `Documentation` and `Changelog` project URLs for zero-warning `uv build` output.
+  - Added two-stage `.github/workflows/publish-pypi.yml` (`build` with version-parity verification, tests, `uv build`, and isolated wheel/sdist smoke tests -> least-privilege `publish` job scoped to `environment: pypi` with `id-token: write` via `pypa/gh-action-pypi-publish@release/v1`).
+
 ## 0.5.0 (2026-12-26)
 
 Supply-chain architecture and defense-depth release (Phase 2 of the first-principles roadmap) introducing a **shared `skillvet/core/` policy & parser layer**, **cross-file capability graph & Python AST constant folding**, **Bare Git zero-disk streaming pre-gate**, **`.skillvet-lock.json` Merkle integrity lockfile + default read-only installs**, **`skillvet verify`**, and **6 real-world false-positive calibrations** from a 100-repo high-risk & Chinese-skill wild scan (cumulative **240 repos / 13,193 skills**):

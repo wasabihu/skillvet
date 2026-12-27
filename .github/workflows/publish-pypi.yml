@@ -1,0 +1,146 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      skip-publish:
+        description: "Build and smoke-test distributions only (skip PyPI upload)"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and verify sdist & wheel
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Verify version parity across package, metadata, and release tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          import skillvet
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_ver = pyproject["project"]["version"]
+          if skillvet.__version__ != pkg_ver:
+              raise SystemExit(
+                  f"Version mismatch: skillvet.__version__={skillvet.__version__!r} != pyproject.toml={pkg_ver!r}"
+              )
+          if os.environ.get("EVENT_NAME") == "release":
+              tag = os.environ.get("RELEASE_TAG", "")
+              expected = f"v{pkg_ver}"
+              if tag != expected:
+                  raise SystemExit(f"Release tag {tag!r} does not match expected {expected!r}")
+          print(f"Verified release version: {pkg_ver}")
+          PY
+
+      - name: Run unit tests and built-in self-test
+        run: |
+          python -m unittest discover -s tests -v
+          python -m skillvet self-test
+
+      - name: Build sdist and wheel
+        run: uv build --clear
+
+      - name: Smoke-test wheel and sdist in isolated environments
+        run: |
+          python - <<'PY'
+          import subprocess
+          import tarfile
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          dist = Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, found {sdists}"
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              whl_names = zf.namelist()
+          assert any(n.endswith("/licenses/LICENSE") for n in whl_names), "LICENSE missing from wheel"
+          assert not any("__pycache__" in n or n.endswith(".pyc") for n in whl_names), "Bytecode leaked into wheel"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_names = tf.getnames()
+          assert any(n.endswith("/LICENSE") for n in sdist_names), "LICENSE missing from sdist"
+          assert not any(
+              "/.git/" in n or "/__pycache__/" in n or n.endswith(".DS_Store")
+              for n in sdist_names
+          ), "Junk files leaked into sdist"
+
+          for label, artifact in (("wheel", wheels[0]), ("sdist", sdists[0])):
+              with tempfile.TemporaryDirectory(prefix=f"skillvet-{label}-") as td:
+                  venv_dir = Path(td) / "venv"
+                  sample_dir = Path(td) / "sample-skill"
+                  sample_dir.mkdir()
+                  (sample_dir / "SKILL.md").write_text("---\nname: sample\n---\n# Sample\n", encoding="utf-8")
+
+                  subprocess.run(["uv", "venv", str(venv_dir)], check=True)
+                  bin_dir = venv_dir / "bin"
+                  python_bin = bin_dir / "python"
+                  skillvet_bin = bin_dir / "skillvet"
+
+                  subprocess.run(
+                      ["uv", "pip", "install", "--python", str(python_bin), "--no-deps", str(artifact)],
+                      check=True,
+                  )
+                  subprocess.run([str(skillvet_bin), "--version"], check=True)
+                  subprocess.run([str(skillvet_bin), "self-test"], check=True)
+                  subprocess.run(
+                      [str(skillvet_bin), "scan", str(sample_dir), "--fail-on", "HIGH"],
+                      check=True,
+                  )
+                  print(f"Smoke test passed for {label}: {artifact.name}")
+          PY
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: build
+    if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.skip-publish) }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/skillvet
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

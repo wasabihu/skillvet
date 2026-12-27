@@ -1,0 +1,130 @@
+name: "skillvet Security Check"
+description: "Zero-dependency deterministic security and permission checkup for AI Agent Skills (pure Python 3.9+ stdlib, zero pip install)."
+author: "Wasabi (wasabihu)"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Path (or newline-separated paths) to a skill directory, file, or repository root to scan."
+    required: false
+    default: "."
+  fail-on:
+    description: "Minimum severity threshold to fail the check: CRITICAL, HIGH, MEDIUM, LOW, or NONE (report-only)."
+    required: false
+    default: "HIGH"
+  min-severity:
+    description: "Minimum severity shown in job summary and PR annotations: CRITICAL, HIGH, MEDIUM, LOW, or INFO."
+    required: false
+    default: "MEDIUM"
+  discover-skills:
+    description: "Scan each SKILL.md subdirectory independently and include plugin-root hooks (true/false)."
+    required: false
+    default: "true"
+  include-tests:
+    description: "Also scan test, fixture, and eval directories (true/false)."
+    required: false
+    default: "false"
+  write-summary:
+    description: "Write a Markdown security and permission report to GITHUB_STEP_SUMMARY (true/false)."
+    required: false
+    default: "true"
+  annotate:
+    description: "Emit inline GitHub Actions PR annotations (::error / ::warning / ::notice) for findings (true/false)."
+    required: false
+    default: "true"
+  sarif-file:
+    description: "Optional output path for a SARIF 2.1.0 report (e.g. skillvet.sarif) for GitHub Code Scanning."
+    required: false
+    default: ""
+  python-version:
+    description: "Optional Python version to set up via actions/setup-python. Leave empty to reuse the runner's preinstalled Python 3.9+ for ~1s cold starts."
+    required: false
+    default: ""
+
+outputs:
+  verdict:
+    description: "Worst security verdict across scanned targets (PASS, REVIEW, HIGH_RISK, BLOCK, or ERROR)."
+    value: ${{ steps.scan.outputs.verdict }}
+  exit-code:
+    description: "Exit code returned by skillvet scan (0=pass, 2=findings at/above fail-on, 1=execution/missing-target error)."
+    value: ${{ steps.scan.outputs.exit-code }}
+  report-json:
+    description: "Filesystem path to the structured JSON scan report written under RUNNER_TEMP."
+    value: ${{ steps.scan.outputs.report-json }}
+  skills-scanned:
+    description: "Total number of skill targets scanned."
+    value: ${{ steps.scan.outputs.skills-scanned }}
+  findings-total:
+    description: "Total number of findings across all severities."
+    value: ${{ steps.scan.outputs.findings-total }}
+  findings-critical:
+    description: "Count of CRITICAL findings."
+    value: ${{ steps.scan.outputs.findings-critical }}
+  findings-high:
+    description: "Count of HIGH findings."
+    value: ${{ steps.scan.outputs.findings-high }}
+  findings-medium:
+    description: "Count of MEDIUM findings."
+    value: ${{ steps.scan.outputs.findings-medium }}
+  findings-low:
+    description: "Count of LOW findings."
+    value: ${{ steps.scan.outputs.findings-low }}
+  sarif-file:
+    description: "Path to the SARIF 2.1.0 report if sarif-file input was specified."
+    value: ${{ steps.scan.outputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Detect preinstalled Python 3.9+
+      id: detect-python
+      shell: bash
+      env:
+        INPUT_PYTHON_VERSION: ${{ inputs.python-version }}
+      run: |
+        PY=""
+        if [ -z "${INPUT_PYTHON_VERSION}" ]; then
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1; then
+              if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+                PY="$cand"
+                break
+              fi
+            fi
+          done
+        fi
+        if [ -n "$PY" ]; then
+          printf 'python=%s\n' "$PY" >> "$GITHUB_OUTPUT"
+          printf 'need_setup=false\n' >> "$GITHUB_OUTPUT"
+        else
+          printf 'python=\n' >> "$GITHUB_OUTPUT"
+          printf 'need_setup=true\n' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Python
+      id: setup-python
+      if: steps.detect-python.outputs.need_setup == 'true'
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version || '3.12' }}
+
+    - name: Run skillvet security check
+      id: scan
+      shell: bash
+      env:
+        SKILLVET_ACTION_PATH: ${{ github.action_path }}
+        SKILLVET_PYTHON: ${{ steps.setup-python.outputs.python-path || steps.detect-python.outputs.python }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_MIN_SEVERITY: ${{ inputs.min-severity }}
+        INPUT_DISCOVER_SKILLS: ${{ inputs.discover-skills }}
+        INPUT_INCLUDE_TESTS: ${{ inputs.include-tests }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+        INPUT_ANNOTATE: ${{ inputs.annotate }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        PY="${SKILLVET_PYTHON:-python3}"
+        exec "$PY" "${SKILLVET_ACTION_PATH}/skillvet/_github_action.py"

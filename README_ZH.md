@@ -42,6 +42,19 @@ git clone https://github.com/wasabihu/skillvet.git
 python3 -m skillvet audit-host
 ```
 
+### GitHub Action（PR 自动体检）
+
+无需 `pip install`，直接运行纯 Python 3.9+ 标准库源码（~1 秒冷启动），自动输出 PR 行内注解（`::error` / `::warning`）、在 `$GITHUB_STEP_SUMMARY` 写入 Markdown 体检报告，并支持可选 `sarif-file` 接入 GitHub Code Scanning：
+
+```yaml
+# .github/workflows/skillvet.yml
+- uses: actions/checkout@v4
+- uses: wasabihu/skillvet@v0.5.1
+  with:
+    path: .
+    fail-on: HIGH
+```
+
 ---
 
 ## 五条核心命令

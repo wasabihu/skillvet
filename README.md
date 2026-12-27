@@ -44,6 +44,19 @@ git clone https://github.com/wasabihu/skillvet.git
 python3 -m skillvet --help
 ```
 
+### GitHub Action (PR Gate)
+
+Gate pull requests on any AI Agent Skill repository with ~1s cold start (zero `pip install`, pure Python 3.9+ stdlib) — posts inline PR annotations (`::error` / `::warning`), writes a Markdown security report to `$GITHUB_STEP_SUMMARY`, and supports optional `sarif-file` output for GitHub Code Scanning:
+
+```yaml
+# .github/workflows/skillvet.yml
+- uses: actions/checkout@v4
+- uses: wasabihu/skillvet@v0.5.1
+  with:
+    path: .
+    fail-on: HIGH
+```
+
 ---
 
 ## 5 Core Commands
