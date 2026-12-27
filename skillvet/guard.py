@@ -26,7 +26,7 @@ import sys
 try:
     from . import __version__
 except ImportError:
-    __version__ = "0.5.2"
+    __version__ = "0.5.3"
 
 from .core import LazyPattern as _LazyPattern
 from .core.net_policy import (

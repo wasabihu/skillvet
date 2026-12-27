@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.3 (2026-12-27)
+
+Community-driven supply-chain hardening release adding **pinned egress domain upgrade gating** and **install-time host/project hook snapshotting** (`schema_version: 1` backward-compatible):
 
 - **Pinned Egress Domains & Upgrade Diff Gate (`skillvet/scanner.py`, `skillvet/_lockfile.py`, `skillvet/safe_add.py`, `skillvet/cli.py`)**:
   - Exposed the complete untruncated `permissions.external_domains` list in `scan_directory()` and `scan_blob_tree()` reports (preserving `external_domains_sample` for backward compatibility) and pinned full `approved_domains` per skill in `.skillvet-lock.json` (schema v1 compatible).
