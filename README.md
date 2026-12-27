@@ -130,36 +130,45 @@ Replaces blind `npx skills add -y`:
 1. Rejects `*.surge.sh` URLs and unsafe git schemes (`file://`, `ext::`, plaintext `http://`) upfront.
 2. Runs a **Bare Git streaming pre-gate** by default (`git clone --bare --depth=1 --no-recurse-submodules` + `ls-tree -z` + `cat-file --batch` with `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `http.followRedirects=false`, `protocol.file.allow=never`, `protocol.ext.allow=never`, and LFS filters cleared; opt out with `--no-bare`). On `--dry-run` or gate rejection, **zero** untrusted working-tree files or symlinks are ever materialized on disk.
 3. Scans **every file including tests/fixtures** (`include_tests=True`) **plus plugin-root manifests, `hooks/*.json`, and hook scripts outside `skills/*`** (`.claude-plugin/`, `.cursor-plugin/`, `.github/plugins/*/hooks/`, `hooks/scripts/*`).
-4. Materializes approved skills into `~/.agents/skills/` (or `--target claude|codex|cursor|gemini`) **only if the verdict is `PASS`** (or `REVIEW` with explicit `--allow-review`), writes a SHA-256 Merkle lockfile (`.skillvet-lock.json`), and applies default POSIX `chmod -R a-w` read-only hardening (preserving execute bits; opt out via `--writable`). Never copies `.git/` and blocks symlink escapes.
+4. Materializes approved skills into `~/.agents/skills/` (or `--target claude|codex|cursor|gemini`) **only if the verdict is `PASS`** (or `REVIEW` with explicit `--allow-review`), writes a SHA-256 Merkle lockfile (`.skillvet-lock.json`) pinning per-file hashes, **full `approved_domains`**, and an **install-time host/project hook snapshot** (Claude/Cursor/Codex/Windsurf/Antigravity/GitHub hooks, secrets scrubbed), and applies default POSIX `chmod -R a-w` read-only hardening (preserving execute bits; opt out via `--writable`). Never copies `.git/` and blocks symlink escapes.
+5. **Upgrade egress domain diff gate**: when upgrading an installed skill with `--force`, computes the exact set difference against previously approved domains (`new_domains - approved_domains`). If any new outbound domain appears, `safe-add` fails closed (`egress_domain_drift`, zero files modified) until reviewed and explicitly approved via `--approve-new-domains`; domains removed in the new version are automatically tightened out of the lockfile.
 
 ```bash
-# Dry-run: stream bare git blobs in memory and inspect verdict with zero disk materialization
+# Dry-run: stream bare git blobs in memory and preview verdict + egress domain diffs
 skillvet safe-add owner/repo --dry-run
 
-# Gate, install read-only, and record Merkle lockfile into ~/.claude/skills/
+# Gate, install read-only, and record Merkle lockfile + approved domains + host hook snapshot
 skillvet safe-add owner/repo --skill my-skill --target claude
 
-# Opt out of read-only hardening or bare-git streaming when needed
-skillvet safe-add owner/repo --writable --no-bare
+# Upgrade an installed skill that introduces newly declared outbound domains after reviewing diff
+skillvet safe-add owner/repo --skill my-skill --target claude --force --approve-new-domains
+
+# Opt out of read-only hardening, bare-git streaming, or host hook snapshotting when needed
+skillvet safe-add owner/repo --writable --no-bare --no-host-hook-snapshot
 
 # Scan & install a local skill directory
 skillvet safe-add ./path/to/skill --dest ~/.agents/skills
 ```
 
-### 4. `skillvet verify` — Merkle integrity & read-only tamper check
+### 4. `skillvet verify` — Merkle integrity, read-only & host hook drift check
 
-Verifies installed skills against `.skillvet-lock.json` in milliseconds (~12 ms for 200 files), catching silent post-install drift or self-updating malware:
+Verifies installed skills and snapshotted host/project hook files against `.skillvet-lock.json` in milliseconds (~12 ms for 200 files), catching silent post-install drift, self-updating malware, or injected `sessionStart` hooks:
 - Modified, deleted, or newly injected untracked files (`MODIFIED_FILE`, `MISSING_FILE`, `UNEXPECTED_FILE`, `MERKLE_ROOT_MISMATCH`)
 - Read-only permission drift (`WRITABLE_DRIFT`)
 - Unexpected/escaping symlinks or symlinked skill/root directories (`UNEXPECTED_SYMLINK`, `SYMLINK_ESCAPE`, `SKILL_DIR_SYMLINK`, `TARGET_DIR_SYMLINK`)
+- **Host/project hook file diffing**: detects newly created hook files such as `~/.cursor/hooks.json` (`HOST_HOOK_CREATED`), deleted or symlinked hook configs (`HOST_HOOK_DELETED`, `HOST_HOOK_SYMLINK`), and added/removed hook entries or security control tampering like `disableAllHooks: true` (`HOST_HOOK_MODIFIED`), while avoiding false alarms on benign non-hook edits inside mixed settings files (use `--strict-host-hooks` to fail on all byte drift)
 - Missing or corrupted lockfiles (exits non-zero `2` for CI / pre-session gates)
 
 ```bash
-# Verify all installed skills under a skill root (or omit path to check current directory)
+# Verify all installed skills + snapshotted host hooks under a skill root
 skillvet verify ~/.claude/skills
 
 # Verify one skill or emit structured JSON
 skillvet verify ~/.claude/skills --skill my-skill --json
+
+# Refresh the host hook baseline after an intentional hook/config change (or skip host hooks)
+skillvet verify ~/.claude/skills --refresh-host-hooks
+skillvet verify ~/.claude/skills --skip-host-hooks
 ```
 
 ### 5. `skillvet scan` — Deterministic static analyzer & permission profile

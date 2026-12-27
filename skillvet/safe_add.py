@@ -51,12 +51,17 @@ from ._lockfile import (
     LOCKFILE_NAME,
     LockfileError,
     build_lockfile_entry,
+    capture_host_hooks_snapshot,
+    diff_approved_domains,
+    extract_report_domains,
+    get_entry_approved_domains,
     is_tree_readonly_root,
     load_lockfile,
     make_tree_readonly,
     make_tree_writable,
     rmtree_force,
     update_lockfile,
+    verify_host_hooks_snapshot,
 )
 from .core.net_policy import (
     SURGE_SH_HOST_RE as SURGE_SH_RE,
@@ -960,6 +965,97 @@ def _install_planned_directory(
         make_tree_readonly(final_dir)
 
 
+def _load_existing_lockfile_data(
+    dest_root: Path,
+    *,
+    strict: bool,
+    warnings: list[str],
+) -> dict[str, Any] | None:
+    """Load an existing `.skillvet-lock.json` in `dest_root` if present."""
+    existing_lock = dest_root / LOCKFILE_NAME
+    if not (existing_lock.exists() or existing_lock.is_symlink()):
+        return None
+    try:
+        return load_lockfile(existing_lock)
+    except LockfileError as exc:
+        if strict:
+            raise SafeAddError(
+                f"Refusing to install into directory with invalid lockfile: {exc}"
+            ) from exc
+        warnings.append(f"Could not read existing lockfile for domain diff preview: {exc}")
+        return None
+
+
+def _evaluate_upgrade_domain_diffs(
+    existing_lock_data: dict[str, Any] | None,
+    planned_reports: list[tuple[str, dict[str, Any] | None]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
+    """Compute per-skill outbound domain set-diffs against previously approved lockfile entries."""
+    domain_diffs: dict[str, dict[str, Any]] = {}
+    unapproved_additions: dict[str, list[str]] = {}
+    if not isinstance(existing_lock_data, dict):
+        return domain_diffs, unapproved_additions
+
+    existing_skills = existing_lock_data.get("skills")
+    if not isinstance(existing_skills, dict):
+        return domain_diffs, unapproved_additions
+
+    for install_name, scan_report in planned_reports:
+        prev_entry = existing_skills.get(install_name)
+        if not isinstance(prev_entry, dict):
+            continue
+        prev_domains, prev_complete = get_entry_approved_domains(prev_entry)
+        new_domains = extract_report_domains(scan_report)
+        diff = diff_approved_domains(prev_domains, new_domains)
+        diff["previous_complete"] = prev_complete
+        domain_diffs[install_name] = diff
+        if diff["added"]:
+            unapproved_additions[install_name] = list(diff["added"])
+
+    return domain_diffs, unapproved_additions
+
+
+def _prepare_host_hooks_for_install(
+    dest_root_real: Path,
+    *,
+    existing_lock_data: dict[str, Any] | None,
+    snapshot_host_hooks: bool,
+    refresh_host_hooks: bool,
+    host_home: Path | None,
+    warnings: list[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Capture an install-time host hook snapshot while preserving prior baselines unless refreshed."""
+    if not snapshot_host_hooks:
+        return None, None
+
+    existing_hh = (
+        existing_lock_data.get("host_hooks")
+        if isinstance(existing_lock_data, dict)
+        else None
+    )
+    if isinstance(existing_hh, dict) and not refresh_host_hooks:
+        prior_check = verify_host_hooks_snapshot(existing_hh, strict=False)
+        if not prior_check.get("ok"):
+            warnings.append(
+                "Existing host hook snapshot already shows drift or tampering; "
+                "preserving original baseline (run `skillvet verify` to inspect)."
+            )
+        return None, {
+            "status": "preserved",
+            "captured_at": existing_hh.get("captured_at"),
+            "files_watched": len(existing_hh.get("files") or {}),
+        }
+
+    captured = capture_host_hooks_snapshot(dest_root_real, home_dir=host_home)
+    if captured is None:
+        return None, None
+    return captured, {
+        "status": "refreshed" if (isinstance(existing_hh, dict) and refresh_host_hooks) else "captured",
+        "captured_at": captured.get("captured_at"),
+        "files_watched": len(captured.get("files") or {}),
+    }
+
+
 def _safe_add_bare_git(
     normalized: str,
     *,
@@ -970,6 +1066,10 @@ def _safe_add_bare_git(
     force: bool,
     dry_run: bool,
     writable: bool,
+    approve_new_domains: bool,
+    snapshot_host_hooks: bool,
+    refresh_host_hooks: bool,
+    host_home: Path | None,
     clone_timeout: float,
 ) -> dict[str, Any]:
     """Bare-git streaming pre-gate: zero working-tree disk materialization on dry-run or reject."""
@@ -1071,23 +1171,35 @@ def _safe_add_bare_git(
         read_only_enabled = not writable
         installed_paths: list[str] = []
         lockfile_path_str: str | None = None
+        domain_diffs: dict[str, dict[str, Any]] = {}
+        unapproved_domains: dict[str, list[str]] = {}
+        host_hooks_info: dict[str, Any] | None = None
 
-        if not dry_run:
-            planned_names = [(pfx, _sanitize_install_name(label)) for pfx, label in labeled_prefixes]
+        planned_names = [(pfx, _sanitize_install_name(label)) for pfx, label in labeled_prefixes]
+
+        if dry_run:
+            if resolved_dest_root.exists() and not resolved_dest_root.is_symlink():
+                existing_lock_data = _load_existing_lockfile_data(
+                    resolved_dest_root.resolve(),
+                    strict=False,
+                    warnings=warnings,
+                )
+                domain_diffs, unapproved_domains = _evaluate_upgrade_domain_diffs(
+                    existing_lock_data,
+                    [(install_name, skill_scan_map.get(pfx)) for pfx, install_name in planned_names],
+                )
+        else:
             try:
                 resolved_dest_root.mkdir(parents=True, exist_ok=True)
                 dest_root_real = resolved_dest_root.resolve()
             except OSError as exc:
                 raise SafeAddError(f"Failed to prepare destination root `{resolved_dest_root}`: {exc}") from exc
 
-            existing_lock = dest_root_real / LOCKFILE_NAME
-            if existing_lock.exists() or existing_lock.is_symlink():
-                try:
-                    load_lockfile(existing_lock)
-                except LockfileError as exc:
-                    raise SafeAddError(
-                        f"Refusing to install into directory with invalid lockfile: {exc}"
-                    ) from exc
+            existing_lock_data = _load_existing_lockfile_data(
+                dest_root_real,
+                strict=True,
+                warnings=warnings,
+            )
 
             planned_installs: list[tuple[str, Path]] = []
             seen_targets: set[str] = set()
@@ -1109,6 +1221,36 @@ def _safe_add_bare_git(
                         f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
                     )
                 planned_installs.append((pfx, final_dir))
+
+            domain_diffs, unapproved_domains = _evaluate_upgrade_domain_diffs(
+                existing_lock_data,
+                [(final_dir.name, skill_scan_map.get(pfx)) for pfx, final_dir in planned_installs],
+            )
+            if unapproved_domains and not approve_new_domains:
+                return {
+                    "installed": False,
+                    "dry_run": False,
+                    "reason": "egress_domain_drift",
+                    "source": normalized,
+                    "commit_sha": commit_sha,
+                    "bare_git": True,
+                    "read_only": read_only_enabled,
+                    "warnings": warnings,
+                    "scans": scans,
+                    "domain_diffs": domain_diffs,
+                    "unapproved_domains": unapproved_domains,
+                    "installed_paths": [],
+                    "lockfile": None,
+                }
+
+            captured_host_hooks, host_hooks_info = _prepare_host_hooks_for_install(
+                dest_root_real,
+                existing_lock_data=existing_lock_data,
+                snapshot_host_hooks=snapshot_host_hooks,
+                refresh_host_hooks=refresh_host_hooks,
+                host_home=host_home,
+                warnings=warnings,
+            )
 
             lock_entries: dict[str, dict[str, Any]] = {}
             for pfx, final_dir in planned_installs:
@@ -1139,12 +1281,17 @@ def _safe_add_bare_git(
 
             if lock_entries:
                 try:
-                    lock_path = update_lockfile(dest_root_real, lock_entries)
+                    lock_path = update_lockfile(
+                        dest_root_real,
+                        lock_entries,
+                        host_hooks=captured_host_hooks,
+                        refresh_host_hooks=refresh_host_hooks,
+                    )
                     lockfile_path_str = str(lock_path)
                 except (LockfileError, OSError) as exc:
                     raise SafeAddError(f"Failed to write `{LOCKFILE_NAME}`: {exc}") from exc
 
-        return {
+        res_payload: dict[str, Any] = {
             "installed": not dry_run,
             "dry_run": dry_run,
             "reason": "approved",
@@ -1157,6 +1304,13 @@ def _safe_add_bare_git(
             "installed_paths": installed_paths,
             "lockfile": lockfile_path_str,
         }
+        if domain_diffs:
+            res_payload["domain_diffs"] = domain_diffs
+        if unapproved_domains:
+            res_payload["unapproved_domains"] = unapproved_domains
+        if host_hooks_info is not None:
+            res_payload["host_hooks_snapshot"] = host_hooks_info
+        return res_payload
 
 
 def safe_add(
@@ -1170,6 +1324,10 @@ def safe_add(
     dry_run: bool = False,
     writable: bool = False,
     use_bare: bool = True,
+    approve_new_domains: bool = False,
+    snapshot_host_hooks: bool = True,
+    refresh_host_hooks: bool = False,
+    host_home: Path | None = None,
     clone_timeout: float = 120.0,
 ) -> dict[str, Any]:
     """Fetch `source` into isolation, scan read-only, and install only if it passes gate."""
@@ -1179,7 +1337,8 @@ def safe_add(
         rel_dest = TARGET_DEST_MAP.get(target_agent)
         if rel_dest is None:
             raise SafeAddError(f"Unknown target agent `{target_agent}`. Choose from: {', '.join(sorted(TARGET_DEST_MAP))}")
-        resolved_dest_root = Path.home() / rel_dest
+        base_home = host_home.expanduser() if host_home is not None else Path.home()
+        resolved_dest_root = base_home / rel_dest
     else:
         resolved_dest_root = dest_root.expanduser()
 
@@ -1193,6 +1352,10 @@ def safe_add(
             force=force,
             dry_run=dry_run,
             writable=writable,
+            approve_new_domains=approve_new_domains,
+            snapshot_host_hooks=snapshot_host_hooks,
+            refresh_host_hooks=refresh_host_hooks,
+            host_home=host_home,
             clone_timeout=clone_timeout,
         )
 
@@ -1313,7 +1476,22 @@ def safe_add(
         installed_paths: list[str] = []
         lockfile_path_str: str | None = None
         read_only_enabled = not writable
-        if not dry_run:
+        domain_diffs: dict[str, dict[str, Any]] = {}
+        unapproved_domains: dict[str, list[str]] = {}
+        host_hooks_info: dict[str, Any] | None = None
+
+        if dry_run:
+            if resolved_dest_root.exists() and not resolved_dest_root.is_symlink():
+                existing_lock_data = _load_existing_lockfile_data(
+                    resolved_dest_root.resolve(),
+                    strict=False,
+                    warnings=warnings,
+                )
+                domain_diffs, unapproved_domains = _evaluate_upgrade_domain_diffs(
+                    existing_lock_data,
+                    [(_sanitize_install_name(label), skill_scan_map.get(sr)) for sr, label in labeled_roots],
+                )
+        else:
             # Validate all destination names and source trees ONCE upfront before mutating target directories.
             planned_names: list[tuple[Path, str, _ValidatedTree]] = []
             for sr, label in labeled_roots:
@@ -1328,12 +1506,11 @@ def safe_add(
                 raise SafeAddError(f"Failed to prepare destination root `{resolved_dest_root}`: {exc}") from exc
 
             # Fail closed if an existing `.skillvet-lock.json` is corrupt or a symlink before mutating disk.
-            existing_lock = dest_root_real / LOCKFILE_NAME
-            if existing_lock.exists() or existing_lock.is_symlink():
-                try:
-                    load_lockfile(existing_lock)
-                except LockfileError as exc:
-                    raise SafeAddError(f"Refusing to install into directory with invalid lockfile: {exc}") from exc
+            existing_lock_data = _load_existing_lockfile_data(
+                dest_root_real,
+                strict=True,
+                warnings=warnings,
+            )
 
             planned_installs: list[tuple[Path, Path, _ValidatedTree]] = []
             seen_targets: set[str] = set()
@@ -1355,6 +1532,36 @@ def safe_add(
                         f"Destination already exists: {final_dir}. Re-run with --force to overwrite."
                     )
                 planned_installs.append((sr, final_dir, tree_info))
+
+            domain_diffs, unapproved_domains = _evaluate_upgrade_domain_diffs(
+                existing_lock_data,
+                [(final_dir.name, skill_scan_map.get(sr)) for sr, final_dir, _ in planned_installs],
+            )
+            if unapproved_domains and not approve_new_domains:
+                return {
+                    "installed": False,
+                    "dry_run": False,
+                    "reason": "egress_domain_drift",
+                    "source": normalized,
+                    "commit_sha": commit_sha,
+                    "bare_git": used_bare,
+                    "read_only": read_only_enabled,
+                    "warnings": warnings,
+                    "scans": scans,
+                    "domain_diffs": domain_diffs,
+                    "unapproved_domains": unapproved_domains,
+                    "installed_paths": [],
+                    "lockfile": None,
+                }
+
+            captured_host_hooks, host_hooks_info = _prepare_host_hooks_for_install(
+                dest_root_real,
+                existing_lock_data=existing_lock_data,
+                snapshot_host_hooks=snapshot_host_hooks,
+                refresh_host_hooks=refresh_host_hooks,
+                host_home=host_home,
+                warnings=warnings,
+            )
 
             # Only allow destructive same-FS move from staging when skill trees do not overlap one another.
             all_src_reals = [ti.src_real for _, _, ti in planned_installs]
@@ -1400,12 +1607,17 @@ def safe_add(
 
             if lock_entries:
                 try:
-                    lock_path = update_lockfile(dest_root_real, lock_entries)
+                    lock_path = update_lockfile(
+                        dest_root_real,
+                        lock_entries,
+                        host_hooks=captured_host_hooks,
+                        refresh_host_hooks=refresh_host_hooks,
+                    )
                     lockfile_path_str = str(lock_path)
                 except (LockfileError, OSError) as exc:
                     raise SafeAddError(f"Failed to write `{LOCKFILE_NAME}`: {exc}") from exc
 
-        return {
+        res_payload = {
             "installed": not dry_run,
             "dry_run": dry_run,
             "reason": "approved",
@@ -1418,3 +1630,10 @@ def safe_add(
             "installed_paths": installed_paths,
             "lockfile": lockfile_path_str,
         }
+        if domain_diffs:
+            res_payload["domain_diffs"] = domain_diffs
+        if unapproved_domains:
+            res_payload["unapproved_domains"] = unapproved_domains
+        if host_hooks_info is not None:
+            res_payload["host_hooks_snapshot"] = host_hooks_info
+        return res_payload

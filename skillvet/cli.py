@@ -42,6 +42,8 @@ _LAZY_SUBMODULE_EXPORTS: dict[str, tuple[str, str | None]] = {
     "safe_add": (".safe_add", "safe_add"),
     # lockfile / verify exports
     "LOCKFILE_NAME": ("._lockfile", "LOCKFILE_NAME"),
+    "LockfileError": ("._lockfile", "LockfileError"),
+    "refresh_host_hooks_lockfile": ("._lockfile", "refresh_host_hooks_lockfile"),
     "render_verify_text": ("._lockfile", "render_verify_text"),
     "verify_lockfile": ("._lockfile", "verify_lockfile"),
     # scanner exports
@@ -166,6 +168,7 @@ def _unscannable_single_file_result(
             "has_scripts": False,
             "script_types": [],
             "external_domains_count": 0,
+            "external_domains": [],
             "external_domains_sample": [],
             "reads_credentials": False,
             "modifies_persistence_or_agents": False,
@@ -502,6 +505,7 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
     safe_add_fn = _lazy_get("safe_add")
 
     dest = Path(args.dest).expanduser() if args.dest else None
+    host_home = Path(args.home).expanduser() if getattr(args, "home", None) else None
     try:
         res = _call_with_supported_kwargs(
             safe_add_fn,
@@ -515,6 +519,10 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
             optional_kwargs={
                 "writable": bool(getattr(args, "writable", False)),
                 "use_bare": not bool(getattr(args, "no_bare", False)),
+                "approve_new_domains": bool(getattr(args, "approve_new_domains", False)),
+                "snapshot_host_hooks": not bool(getattr(args, "no_host_hook_snapshot", False)),
+                "refresh_host_hooks": bool(getattr(args, "refresh_host_hooks", False)),
+                "host_home": host_home,
             },
         )
     except (safe_add_err, OSError, shutil.Error, ValueError) as exc:
@@ -544,13 +552,41 @@ def _cmd_safe_add(args: argparse.Namespace) -> int:
             if s["grade"] != "PASS":
                 for f in s["findings"][:6]:
                     print(f"    - [{f['severity']}] {f['rule_id']} {f['file']}:{f['line']} :: {f['snippet']}")
+        for sk_name, diff in sorted((res.get("domain_diffs") or {}).items()):
+            added = diff.get("added") or []
+            removed = diff.get("removed") or []
+            if added or removed:
+                print(f"[EGRESS DIFF] {sk_name}:")
+                for dom in added:
+                    print(f"  + {dom} (new, not previously approved)")
+                for dom in removed:
+                    print(f"  - {dom} (removed)")
         if res["installed"]:
             mode_note = " (writable)" if res.get("read_only") is False else " (read-only)"
             print(f"[INSTALLED] {', '.join(res['installed_paths'])}{mode_note if 'read_only' in res else ''}")
             if res.get("lockfile"):
                 print(f"[LOCKFILE] {res['lockfile']}")
+            hh_info = res.get("host_hooks_snapshot")
+            if isinstance(hh_info, dict):
+                print(
+                    f"[HOST HOOKS] {hh_info.get('status', 'captured')} "
+                    f"({hh_info.get('files_watched', 0)} watched paths)"
+                )
         elif res.get("dry_run"):
-            print("[DRY-RUN] Passed security gate; no files copied.")
+            if res.get("unapproved_domains"):
+                print(
+                    "[DRY-RUN] Passed security gate; new outbound domains detected above "
+                    "(re-run with --force --approve-new-domains to approve upgrade)."
+                )
+            else:
+                print("[DRY-RUN] Passed security gate; no files copied.")
+        elif res.get("reason") == "egress_domain_drift":
+            print(
+                "[BLOCKED] Upgrade introduces new outbound domain(s) not approved in the previous install "
+                "(no files were modified). Review the diff above and re-run with --force --approve-new-domains "
+                "to approve and pin the updated domain list.",
+                file=sys.stderr,
+            )
         else:
             print(
                 "[BLOCKED] Installation aborted by skillvet gate (no files were copied). "
@@ -566,70 +602,114 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     from pathlib import Path
 
     verify_fn = _lazy_get("verify_lockfile")
+    refresh_fn = _lazy_get("refresh_host_hooks_lockfile")
+    lockfile_err = _lazy_get("LockfileError")
     render_txt = _lazy_get("render_verify_text")
     lockfile_name = _lazy_get("LOCKFILE_NAME")
     target_dest_map = _lazy_get("TARGET_DEST_MAP")
 
     use_json = bool(getattr(args, "json", False)) or getattr(args, "format", "text") == "json"
     skill_filter = getattr(args, "skill", None)
+    verify_host_hooks = not bool(getattr(args, "skip_host_hooks", False))
+    strict_host_hooks = bool(getattr(args, "strict_host_hooks", False))
+    refresh_host_hooks = bool(getattr(args, "refresh_host_hooks", False))
+    home_override = Path(args.home).expanduser() if getattr(args, "home", None) else None
 
-    if args.path:
-        report = verify_fn(Path(args.path).expanduser(), skill_name=skill_filter)
-    else:
+    def _run_verify(target: Path) -> dict:
+        return _call_with_supported_kwargs(
+            verify_fn,
+            target,
+            skill_name=skill_filter,
+            optional_kwargs={
+                "verify_host_hooks": verify_host_hooks,
+                "strict_host_hooks": strict_host_hooks,
+            },
+        )
+
+    def _resolve_targets() -> list[Path]:
+        if args.path:
+            return [Path(args.path).expanduser()]
         cwd = Path.cwd()
         cwd_lock = cwd / lockfile_name
         parent_lock = cwd.parent / lockfile_name if cwd.parent != cwd else None
         if cwd_lock.exists() or cwd_lock.is_symlink():
-            report = verify_fn(cwd, skill_name=skill_filter)
-        elif (
+            return [cwd]
+        if (
             skill_filter is None
             and parent_lock is not None
             and (parent_lock.exists() or parent_lock.is_symlink())
         ):
-            report = verify_fn(cwd, skill_name=skill_filter)
-        else:
-            home = Path.home()
-            discovered_roots: list[Path] = []
-            seen_roots: set[Path] = set()
-            for rel in target_dest_map.values():
-                cand = home / rel
-                cand_lock = cand / lockfile_name
-                if cand_lock.exists() or cand_lock.is_symlink():
-                    try:
-                        real_cand = cand.resolve()
-                    except OSError:
-                        real_cand = cand
-                    if real_cand not in seen_roots:
-                        seen_roots.add(real_cand)
-                        discovered_roots.append(cand)
+            return [cwd]
+        home = home_override if home_override is not None else Path.home()
+        discovered_roots: list[Path] = []
+        seen_roots: set[Path] = set()
+        for rel in target_dest_map.values():
+            cand = home / rel
+            cand_lock = cand / lockfile_name
+            if cand_lock.exists() or cand_lock.is_symlink():
+                try:
+                    real_cand = cand.resolve()
+                except OSError:
+                    real_cand = cand
+                if real_cand not in seen_roots:
+                    seen_roots.add(real_cand)
+                    discovered_roots.append(cand)
+        return discovered_roots if discovered_roots else [cwd]
 
-            if len(discovered_roots) == 1:
-                report = verify_fn(discovered_roots[0], skill_name=skill_filter)
-            elif len(discovered_roots) > 1:
-                sub_reports = [verify_fn(r, skill_name=skill_filter) for r in discovered_roots]
-                all_skills = [s for rep in sub_reports for s in rep.get("skills", [])]
-                all_issues = [i for rep in sub_reports for i in rep.get("issues", [])]
-                overall_ok = all(rep.get("ok", False) for rep in sub_reports)
-                if overall_ok:
-                    overall_status = "ok"
-                elif any(rep.get("status") in ("tampered", "invalid_lockfile", "missing_lockfile") for rep in sub_reports):
-                    overall_status = "tampered"
-                else:
-                    overall_status = "drifted"
-                report = {
-                    "ok": overall_ok,
-                    "status": overall_status,
-                    "target_dir": str(home),
-                    "lockfile": ", ".join(rep.get("lockfile", "") for rep in sub_reports),
-                    "skills_checked": sum(rep.get("skills_checked", 0) for rep in sub_reports),
-                    "skills_ok": sum(rep.get("skills_ok", 0) for rep in sub_reports),
-                    "skills_failed": sum(rep.get("skills_failed", 0) for rep in sub_reports),
-                    "skills": all_skills,
-                    "issues": all_issues,
-                    "targets": sub_reports,
-                }
+    targets = _resolve_targets()
+
+    if refresh_host_hooks:
+        refreshed: list[dict] = []
+        try:
+            for tgt in targets:
+                refreshed.append(
+                    refresh_fn(
+                        tgt,
+                        home_dir=home_override,
+                    )
+                )
+        except (lockfile_err, OSError) as exc:
+            if use_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
             else:
-                report = verify_fn(cwd, skill_name=skill_filter)
+                print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
+        payload = refreshed[0] if len(refreshed) == 1 else {"ok": True, "targets": refreshed}
+        if use_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            for item in refreshed:
+                print(
+                    f"[REFRESHED] host hooks baseline in {item['lockfile']} "
+                    f"({item['files_snapshotted']} watched paths)"
+                )
+        return 0
+
+    if len(targets) == 1:
+        report = _run_verify(targets[0])
+    else:
+        sub_reports = [_run_verify(r) for r in targets]
+        all_skills = [s for rep in sub_reports for s in rep.get("skills", [])]
+        all_issues = [i for rep in sub_reports for i in rep.get("issues", [])]
+        overall_ok = all(rep.get("ok", False) for rep in sub_reports)
+        if overall_ok:
+            overall_status = "ok"
+        elif any(rep.get("status") in ("tampered", "invalid_lockfile", "missing_lockfile") for rep in sub_reports):
+            overall_status = "tampered"
+        else:
+            overall_status = "drifted"
+        report = {
+            "ok": overall_ok,
+            "status": overall_status,
+            "target_dir": str(home_override if home_override is not None else Path.home()),
+            "lockfile": ", ".join(rep.get("lockfile", "") for rep in sub_reports),
+            "skills_checked": sum(rep.get("skills_checked", 0) for rep in sub_reports),
+            "skills_ok": sum(rep.get("skills_ok", 0) for rep in sub_reports),
+            "skills_failed": sum(rep.get("skills_failed", 0) for rep in sub_reports),
+            "skills": all_skills,
+            "issues": all_issues,
+            "targets": sub_reports,
+        }
 
     if use_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -785,13 +865,32 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable bare-git streaming pre-gate and use isolated working-tree clone instead",
     )
+    p_add.add_argument(
+        "--approve-new-domains",
+        action="store_true",
+        help="Approve newly introduced outbound domains when upgrading an installed skill with --force",
+    )
+    p_add.add_argument(
+        "--no-host-hook-snapshot",
+        action="store_true",
+        help="Opt out of snapshotting host/project hook config files into .skillvet-lock.json",
+    )
+    p_add.add_argument(
+        "--refresh-host-hooks",
+        action="store_true",
+        help="Refresh an existing host hook snapshot in .skillvet-lock.json during install",
+    )
+    p_add.add_argument(
+        "--home",
+        help="Override user home directory for --target and host hook snapshotting (default: ~)",
+    )
     p_add.add_argument("--format", default="text", choices=["text", "json"])
     p_add.set_defaults(func=_cmd_safe_add)
 
     # 3b. verify
     p_verify = sub.add_parser(
         "verify",
-        help="Verify installed skills against .skillvet-lock.json Merkle hashes and read-only permissions",
+        help="Verify installed skills and host hook snapshots against .skillvet-lock.json",
     )
     p_verify.add_argument(
         "path",
@@ -800,6 +899,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skill installation root (containing .skillvet-lock.json) or single installed skill directory",
     )
     p_verify.add_argument("--skill", default=None, help="Verify only a specific named skill from the lockfile")
+    p_verify.add_argument(
+        "--skip-host-hooks",
+        action="store_true",
+        help="Skip host/project hook snapshot verification",
+    )
+    p_verify.add_argument(
+        "--strict-host-hooks",
+        action="store_true",
+        help="Also fail on non-hook settings drift inside mixed host configs (e.g. settings.json)",
+    )
+    p_verify.add_argument(
+        "--refresh-host-hooks",
+        action="store_true",
+        help="Update the snapshotted host hook baseline in .skillvet-lock.json to current disk state",
+    )
+    p_verify.add_argument(
+        "--home",
+        help="Override user home directory when auto-discovering lockfiles or refreshing host hooks",
+    )
     p_verify.add_argument("--json", action="store_true", help="Emit structured JSON verification report")
     p_verify.add_argument("--format", default="text", choices=["text", "json"], help="Output format (text or json)")
     p_verify.set_defaults(func=_cmd_verify)

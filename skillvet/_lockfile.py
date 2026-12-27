@@ -16,11 +16,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
 import tempfile
-from typing import Any, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 from . import __version__
 from ._fs_boundary import check_contained_symlink
@@ -30,6 +31,107 @@ LOCKFILE_SCHEMA_VERSION = 1
 
 _POSIX_WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 _HASH_CHUNK_BYTES = 65536
+_MAX_HOST_HOOK_FILE_BYTES = 2 * 1024 * 1024
+_MAX_HOOK_JSON_DEPTH = 48
+_MAX_HOOK_JSON_NODES = 10000
+_MAX_DYNAMIC_HOOK_FILES = 128
+
+_HOME_STATIC_HOOK_SPECS: tuple[tuple[tuple[str, ...], bool], ...] = (
+    ((".claude", "settings.json"), True),
+    ((".claude", "settings.local.json"), True),
+    ((".claude", "hooks.json"), False),
+    ((".cursor", "hooks.json"), False),
+    ((".codex", "hooks.json"), False),
+    ((".windsurf", "hooks.json"), False),
+    ((".codeium", "windsurf", "hooks.json"), False),
+    ((".agents", "hooks.json"), False),
+    ((".gemini", "settings.json"), True),
+    ((".gemini", "config", "config.json"), True),
+    ((".gemini", "config", "plugins", "skillvet-guard", "plugin.json"), False),
+    ((".gemini", "config", "plugins", "skillvet-guard", "hooks", "hooks.json"), False),
+    ((".gemini", "config", "plugins", "session-guard", "plugin.json"), False),
+    ((".gemini", "config", "plugins", "session-guard", "hooks", "hooks.json"), False),
+)
+
+_HOME_DYNAMIC_HOOK_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    (".claude", "hooks"),
+    (".cursor", "hooks"),
+    (".codex", "hooks"),
+    (".windsurf", "hooks"),
+    (".agents", "hooks"),
+)
+
+_PROJECT_STATIC_HOOK_SPECS: tuple[tuple[tuple[str, ...], bool], ...] = (
+    ((".claude", "settings.json"), True),
+    ((".claude", "settings.local.json"), True),
+    ((".claude", "hooks.json"), False),
+    ((".cursor", "hooks.json"), False),
+    ((".codex", "hooks.json"), False),
+    ((".windsurf", "hooks.json"), False),
+    ((".agents", "hooks.json"), False),
+    ((".gemini", "settings.json"), True),
+)
+
+_PROJECT_DYNAMIC_HOOK_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    (".github", "hooks"),
+    (".claude", "hooks"),
+    (".cursor", "hooks"),
+    (".codex", "hooks"),
+    (".windsurf", "hooks"),
+    (".agents", "hooks"),
+)
+
+_PROJECT_SKILL_PARENT_DOTDIRS = frozenset({
+    ".agents",
+    ".claude",
+    ".codex",
+    ".cursor",
+    ".windsurf",
+})
+
+_HOOK_CONTROL_KEYS = (
+    "disableAllHooks",
+    "allowManagedHooksOnly",
+    "enabledPlugins",
+    "disabledPlugins",
+    "plugins",
+    "statusLine",
+)
+
+_HOOK_META_KEYS = frozenset({
+    "$schema",
+    "version",
+    "schema_version",
+    "name",
+    "description",
+    "author",
+    "license",
+    "matcher",
+    "type",
+    "timeout",
+    "timeout_sec",
+    "timeoutMs",
+    "async",
+    "enabled",
+    "disabled",
+    "cwd",
+    "workingDirectory",
+    "env",
+})
+
+_HOOK_COMMAND_KEYS = ("command", "cmd", "script", "bash", "powershell", "url")
+
+_HOOK_SECRET_SCRUB_PATTERNS = (
+    (re.compile(r'([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CRED)[A-Za-z0-9_]*=)"(?:\\.|[^"\\\n])*"', re.I), r'\1"<REDACTED>"'),
+    (re.compile(r"([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CRED)[A-Za-z0-9_]*=)'[^'\n]*'", re.I), r"\1'<REDACTED>'"),
+    (re.compile(r"([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CRED)[A-Za-z0-9_]*=)(?!\"<REDACTED>\"|'<REDACTED>')(\S+)", re.I), r"\1<REDACTED>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<REDACTED_GH_TOKEN>"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"), "<REDACTED_GH_TOKEN>"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "<REDACTED_API_KEY>"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<REDACTED_AWS_KEY>"),
+    (re.compile(r"(https?://)[^/\s@?#'\"]+@", re.I), r"\1<REDACTED>@"),
+    (re.compile(r"(Bearer\s+)(?!<REDACTED)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1<REDACTED>"),
+)
 
 
 class LockfileError(RuntimeError):
@@ -319,18 +421,753 @@ def inspect_installed_skill_tree(skill_dir: Path) -> dict[str, Any]:
     }
 
 
+def normalize_domain(raw: Any) -> Optional[str]:
+    """Normalize an external domain string for deterministic pinning and diffing."""
+    if not isinstance(raw, str):
+        return None
+    dom = raw.strip().lower().rstrip(".")
+    if not dom:
+        return None
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in dom):
+        return None
+    if any(ch in dom for ch in ("/", "\\", "@", "#", "?", "'", '"')):
+        return None
+    return dom
+
+
+def _normalize_domain_list(domains: Optional[Iterable[Any]]) -> list[str]:
+    if not domains:
+        return []
+    out: set[str] = set()
+    for item in domains:
+        norm = normalize_domain(item)
+        if norm:
+            out.add(norm)
+    return sorted(out)
+
+
+def extract_report_domains(scan_report: Optional[dict[str, Any]]) -> list[str]:
+    """Extract the complete normalized external domain list from a scan report."""
+    if not isinstance(scan_report, dict):
+        return []
+    perms = scan_report.get("permissions")
+    if not isinstance(perms, dict):
+        return []
+    raw_domains = perms.get("external_domains")
+    if not isinstance(raw_domains, list):
+        raw_domains = perms.get("external_domains_sample")
+    if not isinstance(raw_domains, list):
+        return []
+    return _normalize_domain_list(raw_domains)
+
+
+def get_entry_approved_domains(entry: dict[str, Any]) -> tuple[list[str], bool]:
+    """Return `(domains, is_complete)` for an installed lockfile entry.
+
+    Prefers explicit `approved_domains` (written by v0.5.3+); falls back gracefully
+    to `capabilities.external_domains` or legacy `capabilities.external_domains_sample`.
+    """
+    if isinstance(entry.get("approved_domains"), list):
+        return _normalize_domain_list(entry["approved_domains"]), True
+    caps = entry.get("capabilities")
+    if isinstance(caps, dict):
+        if isinstance(caps.get("external_domains"), list):
+            return _normalize_domain_list(caps["external_domains"]), True
+        sample = caps.get("external_domains_sample")
+        if isinstance(sample, list):
+            norm = _normalize_domain_list(sample)
+            total_count = int(caps.get("external_domains_count") or 0)
+            return norm, len(norm) >= total_count
+    return [], False
+
+
+def diff_approved_domains(
+    previous_domains: Iterable[Any],
+    new_domains: Iterable[Any],
+) -> dict[str, Any]:
+    """Compute set difference between previously approved domains and a candidate version's domains."""
+    prev_set = set(_normalize_domain_list(previous_domains))
+    new_set = set(_normalize_domain_list(new_domains))
+    added = sorted(new_set - prev_set)
+    removed = sorted(prev_set - new_set)
+    unchanged = sorted(prev_set & new_set)
+    return {
+        "previous": sorted(prev_set),
+        "current": sorted(new_set),
+        "added": added,
+        "removed": removed,
+        "unchanged": unchanged,
+        "has_new_domains": bool(added),
+    }
+
+
+def _scrub_hook_command(cmd: str) -> str:
+    cleaned = " ".join(cmd.strip().split())
+    for pat, repl in _HOOK_SECRET_SCRUB_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    if len(cleaned) > 200:
+        cleaned = cleaned[:197] + "..."
+    return cleaned
+
+
+def _canonical_json_sha256(obj: Any) -> str:
+    serialized = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _extract_hook_entries_from_node(
+    root_obj: Any,
+    *,
+    default_event: str = "<hook>",
+    default_matcher: str = "",
+) -> list[dict[str, str]]:
+    """Iteratively extract hook command entries from nested Claude/Cursor/Codex/Windsurf/Antigravity JSON."""
+    entries: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    # Stack items: (node, event_name, matcher, depth)
+    stack: list[tuple[Any, str, str, int]] = [(root_obj, default_event, default_matcher, 0)]
+    nodes_visited = 0
+
+    while stack and nodes_visited < _MAX_HOOK_JSON_NODES:
+        node, ev, matcher, depth = stack.pop()
+        nodes_visited += 1
+        if depth > _MAX_HOOK_JSON_DEPTH:
+            continue
+
+        if isinstance(node, list):
+            for item in reversed(node):
+                if isinstance(item, str) and item.strip():
+                    raw_cmd = item.strip()
+                    cmd_sha = hashlib.sha256(raw_cmd.encode("utf-8")).hexdigest()
+                    key = (ev, matcher, cmd_sha)
+                    if key not in seen:
+                        seen.add(key)
+                        entries.append({
+                            "event": ev,
+                            "matcher": matcher,
+                            "command": _scrub_hook_command(raw_cmd),
+                            "command_sha256": cmd_sha,
+                        })
+                elif isinstance(item, (dict, list)):
+                    stack.append((item, ev, matcher, depth + 1))
+        elif isinstance(node, dict):
+            local_matcher = matcher
+            if isinstance(node.get("matcher"), str) and node["matcher"].strip():
+                local_matcher = node["matcher"].strip()[:120]
+            local_ev = ev
+            for ev_key in ("event", "hook_event_name", "hookEventName", "trigger"):
+                val = node.get(ev_key)
+                if isinstance(val, str) and val.strip():
+                    local_ev = val.strip()[:80]
+                    break
+
+            for cmd_key in _HOOK_COMMAND_KEYS:
+                val = node.get(cmd_key)
+                if isinstance(val, str) and val.strip():
+                    raw_cmd = val.strip()
+                    args_val = node.get("args")
+                    if isinstance(args_val, list) and all(isinstance(a, str) for a in args_val):
+                        raw_cmd = f"{raw_cmd} {' '.join(args_val)}".strip()
+                    cmd_sha = hashlib.sha256(raw_cmd.encode("utf-8")).hexdigest()
+                    key = (local_ev, local_matcher, cmd_sha)
+                    if key not in seen:
+                        seen.add(key)
+                        entries.append({
+                            "event": local_ev,
+                            "matcher": local_matcher,
+                            "command": _scrub_hook_command(raw_cmd),
+                            "command_sha256": cmd_sha,
+                        })
+
+            for k, v in reversed(list(node.items())):
+                if k in _HOOK_META_KEYS or k in _HOOK_COMMAND_KEYS or k == "args":
+                    continue
+                if not isinstance(v, (dict, list)):
+                    continue
+                if k == "hooks":
+                    next_ev = local_ev
+                elif local_ev == "<hook>":
+                    next_ev = str(k)[:80]
+                else:
+                    next_ev = local_ev
+                stack.append((v, next_ev, local_matcher, depth + 1))
+
+    entries.sort(key=lambda e: (e["event"], e["matcher"], e["command_sha256"]))
+    return entries
+
+
+def _extract_hook_semantics(data: Any, *, mixed_config: bool) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """Extract scrubbed hook command summaries and security-relevant control hashes."""
+    if not isinstance(data, dict):
+        if isinstance(data, list) and not mixed_config:
+            return _extract_hook_entries_from_node(data), {"raw_sha256": _canonical_json_sha256(data)}
+        return [], {}
+
+    controls: dict[str, Any] = {}
+    entries: list[dict[str, str]] = []
+
+    if "hooks" in data:
+        controls["hooks_raw_sha256"] = _canonical_json_sha256(data["hooks"])
+        entries.extend(_extract_hook_entries_from_node(data["hooks"]))
+    elif not mixed_config:
+        entries.extend(_extract_hook_entries_from_node(data))
+
+    if "statusLine" in data:
+        controls["statusLine_sha256"] = _canonical_json_sha256(data["statusLine"])
+        sl_entries = _extract_hook_entries_from_node(data["statusLine"], default_event="statusLine")
+        entries.extend(sl_entries)
+
+    for ctrl_key in _HOOK_CONTROL_KEYS:
+        if ctrl_key == "statusLine" or ctrl_key not in data:
+            continue
+        val = data[ctrl_key]
+        if isinstance(val, (bool, int, str)) or val is None:
+            controls[ctrl_key] = val
+        else:
+            controls[f"{ctrl_key}_sha256"] = _canonical_json_sha256(val)
+
+    dedup: dict[tuple[str, str, str], dict[str, str]] = {}
+    for item in entries:
+        dedup[(item["event"], item["matcher"], item["command_sha256"])] = item
+    sorted_entries = [dedup[k] for k in sorted(dedup)]
+    return sorted_entries, controls
+
+
+def _detect_project_root_for_dest(dest_root_real: Path, home_real: Path) -> Optional[Path]:
+    """Infer enclosing project root when `dest_root` is a project-local agent skills directory."""
+    if dest_root_real.name != "skills":
+        return None
+    parent = dest_root_real.parent
+    if parent.name in _PROJECT_SKILL_PARENT_DOTDIRS:
+        candidate = parent.parent
+        if candidate != home_real and candidate != parent:
+            return candidate
+    if parent.name == "config" and parent.parent.name == ".gemini":
+        candidate = parent.parent.parent
+        if candidate != home_real and candidate != parent.parent:
+            return candidate
+    return None
+
+
+def _is_within_dir(path: Path, ancestor: Path) -> bool:
+    try:
+        path.relative_to(ancestor)
+        return True
+    except ValueError:
+        return False
+
+
+def _scan_dir_json_files(dir_path: Path, *, limit: int) -> list[Path]:
+    """Non-recursively list `*.json` entries in `dir_path` without following symlinks."""
+    if not dir_path.exists() or dir_path.is_symlink() or not dir_path.is_dir():
+        return []
+    found: list[Path] = []
+    try:
+        with os.scandir(dir_path) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return []
+    for entry in entries:
+        if len(found) >= limit:
+            break
+        if entry.name.lower().endswith(".json"):
+            found.append(Path(entry.path))
+    return found
+
+
+def _discover_dynamic_hook_paths(
+    *,
+    home_real: Optional[Path],
+    project_root: Optional[Path],
+) -> list[tuple[str, Path, str, bool]]:
+    """Discover dynamic hook JSON files under watched plugin/hooks directories.
+
+    Returns tuples of `(display_key, full_path, scope, mixed_config)`.
+    """
+    results: list[tuple[str, Path, str, bool]] = []
+    seen_keys: set[str] = set()
+
+    def _add(display_key: str, full_path: Path, scope: str, mixed_config: bool) -> None:
+        if display_key in seen_keys or len(results) >= _MAX_DYNAMIC_HOOK_FILES:
+            return
+        seen_keys.add(display_key)
+        results.append((display_key, full_path, scope, mixed_config))
+
+    if home_real is not None:
+        for parts in _HOME_DYNAMIC_HOOK_SUBDIRS:
+            sub = home_real.joinpath(*parts)
+            for fp in _scan_dir_json_files(sub, limit=_MAX_DYNAMIC_HOOK_FILES - len(results)):
+                rel = Path(*parts, fp.name).as_posix()
+                _add(f"~/{rel}", fp, "home", False)
+
+        plugins_dir = home_real / ".gemini" / "config" / "plugins"
+        if plugins_dir.exists() and not plugins_dir.is_symlink() and plugins_dir.is_dir():
+            try:
+                with os.scandir(plugins_dir) as it:
+                    p_entries = sorted(it, key=lambda e: e.name)
+            except OSError:
+                p_entries = []
+            for p_entry in p_entries:
+                if len(results) >= _MAX_DYNAMIC_HOOK_FILES:
+                    break
+                if p_entry.is_symlink():
+                    continue
+                try:
+                    if not p_entry.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                p_dir = Path(p_entry.path)
+                p_json = p_dir / "plugin.json"
+                if p_json.exists() or p_json.is_symlink():
+                    _add(f"~/.gemini/config/plugins/{p_entry.name}/plugin.json", p_json, "home", False)
+                p_hooks = p_dir / "hooks"
+                for fp in _scan_dir_json_files(p_hooks, limit=_MAX_DYNAMIC_HOOK_FILES - len(results)):
+                    _add(
+                        f"~/.gemini/config/plugins/{p_entry.name}/hooks/{fp.name}",
+                        fp,
+                        "home",
+                        False,
+                    )
+
+    if project_root is not None:
+        for parts in _PROJECT_DYNAMIC_HOOK_SUBDIRS:
+            sub = project_root.joinpath(*parts)
+            for fp in _scan_dir_json_files(sub, limit=_MAX_DYNAMIC_HOOK_FILES - len(results)):
+                rel = Path(*parts, fp.name).as_posix()
+                _add(f"<project>/{rel}", fp, "project", False)
+
+    return results
+
+
+def _inspect_single_host_hook_file(
+    path: Path,
+    *,
+    scope: str,
+    mixed_config: bool,
+) -> dict[str, Any]:
+    """Fail-closed inspection of one host hook configuration file without exposing secrets."""
+    base: dict[str, Any] = {
+        "path": str(path),
+        "scope": scope,
+        "mixed_config": bool(mixed_config),
+        "exists": False,
+        "is_symlink": False,
+        "symlink_target": None,
+        "unreadable": False,
+        "unreadable_reason": None,
+        "sha256": None,
+        "size": None,
+        "parse_error": None,
+        "hook_entries": [],
+        "hook_controls": {},
+    }
+
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return base
+    except OSError as exc:
+        base["exists"] = True
+        base["unreadable"] = True
+        base["unreadable_reason"] = str(exc)
+        return base
+
+    base["exists"] = True
+    if stat.S_ISLNK(st.st_mode):
+        base["is_symlink"] = True
+        try:
+            base["symlink_target"] = os.readlink(path)
+        except OSError:
+            base["symlink_target"] = "<unreadable>"
+        return base
+
+    if not stat.S_ISREG(st.st_mode):
+        base["unreadable"] = True
+        base["unreadable_reason"] = "Not a regular file"
+        return base
+
+    if st.st_size > _MAX_HOST_HOOK_FILE_BYTES:
+        base["size"] = st.st_size
+        base["unreadable"] = True
+        base["unreadable_reason"] = f"Exceeds {_MAX_HOST_HOOK_FILE_BYTES} byte safety cap"
+        return base
+
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        base["unreadable"] = True
+        base["unreadable_reason"] = str(exc)
+        return base
+
+    base["size"] = len(raw)
+    base["sha256"] = hashlib.sha256(raw).hexdigest()
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        base["parse_error"] = str(exc)[:160]
+        return base
+
+    hook_entries, hook_controls = _extract_hook_semantics(parsed, mixed_config=mixed_config)
+    base["hook_entries"] = hook_entries
+    base["hook_controls"] = hook_controls
+    return base
+
+
+def capture_host_hooks_snapshot(
+    dest_root: Path,
+    *,
+    home_dir: Optional[Path] = None,
+    include_home_hooks: Optional[bool] = None,
+    extra_hook_paths: Optional[Sequence[Path]] = None,
+) -> Optional[dict[str, Any]]:
+    """Snapshot host & project agent hook files at install time for subsequent `verify` diffing.
+
+    By default:
+      - Monitors standard home-directory hook files when `dest_root` is inside `home_dir`
+        (or when `include_home_hooks=True` / `home_dir` is explicitly provided).
+      - Monitors project-local hook files when `dest_root` is a project agent skills directory
+        (e.g. `<project>/.claude/skills`).
+      - Returns `None` if neither scope applies and no `extra_hook_paths` were supplied
+        (preserving test isolation for arbitrary temporary directories).
+    """
+    dest_real = dest_root.expanduser().resolve()
+    effective_home = (home_dir.expanduser() if home_dir is not None else Path.home()).resolve()
+
+    if include_home_hooks is None:
+        use_home = (home_dir is not None) or _is_within_dir(dest_real, effective_home)
+    else:
+        use_home = bool(include_home_hooks)
+
+    project_root = _detect_project_root_for_dest(dest_real, effective_home)
+
+    if not use_home and project_root is None and not extra_hook_paths:
+        return None
+
+    files_map: dict[str, dict[str, Any]] = {}
+
+    if use_home:
+        for parts, mixed in _HOME_STATIC_HOOK_SPECS:
+            key = "~/" + Path(*parts).as_posix()
+            fp = effective_home.joinpath(*parts)
+            files_map[key] = _inspect_single_host_hook_file(fp, scope="home", mixed_config=mixed)
+
+    if project_root is not None:
+        for parts, mixed in _PROJECT_STATIC_HOOK_SPECS:
+            key = "<project>/" + Path(*parts).as_posix()
+            fp = project_root.joinpath(*parts)
+            files_map[key] = _inspect_single_host_hook_file(fp, scope="project", mixed_config=mixed)
+
+    for key, fp, scope, mixed in _discover_dynamic_hook_paths(
+        home_real=effective_home if use_home else None,
+        project_root=project_root,
+    ):
+        if key not in files_map:
+            files_map[key] = _inspect_single_host_hook_file(fp, scope=scope, mixed_config=mixed)
+
+    if extra_hook_paths:
+        for ep in extra_hook_paths:
+            abs_ep = Path(os.path.abspath(str(ep.expanduser())))
+            key = str(abs_ep)
+            if key not in files_map:
+                is_mixed = abs_ep.name in ("settings.json", "settings.local.json", "config.json")
+                files_map[key] = _inspect_single_host_hook_file(abs_ep, scope="custom", mixed_config=is_mixed)
+
+    ordered_files = {k: files_map[k] for k in sorted(files_map)}
+    return {
+        "captured_at": _utc_now_iso(),
+        "home_dir": str(effective_home) if use_home else None,
+        "project_root": str(project_root) if project_root is not None else None,
+        "files": ordered_files,
+    }
+
+
+def _format_hook_entry(entry: dict[str, str]) -> str:
+    ev = entry.get("event") or "<hook>"
+    matcher = entry.get("matcher") or ""
+    cmd = entry.get("command") or ""
+    if matcher:
+        return f"[{ev}:{matcher}] {cmd}"
+    return f"[{ev}] {cmd}"
+
+
+def _diff_hook_entries(
+    expected_entries: list[dict[str, str]],
+    actual_entries: list[dict[str, str]],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    exp_map = {
+        (e.get("event", ""), e.get("matcher", ""), e.get("command_sha256", "")): e
+        for e in expected_entries
+        if isinstance(e, dict)
+    }
+    act_map = {
+        (e.get("event", ""), e.get("matcher", ""), e.get("command_sha256", "")): e
+        for e in actual_entries
+        if isinstance(e, dict)
+    }
+    added = [act_map[k] for k in sorted(set(act_map) - set(exp_map))]
+    removed = [exp_map[k] for k in sorted(set(exp_map) - set(act_map))]
+    return added, removed
+
+
+def verify_host_hooks_snapshot(
+    host_hooks_data: dict[str, Any],
+    *,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Compare live host/project hook files against the install-time snapshot in `.skillvet-lock.json`."""
+    expected_files: dict[str, dict[str, Any]] = dict(host_hooks_data.get("files") or {})
+    home_dir_str = host_hooks_data.get("home_dir")
+    project_root_str = host_hooks_data.get("project_root")
+    home_real = Path(home_dir_str).resolve() if isinstance(home_dir_str, str) and home_dir_str else None
+    project_root = Path(project_root_str).resolve() if isinstance(project_root_str, str) and project_root_str else None
+
+    issues: list[dict[str, str]] = []
+    advisories: list[dict[str, str]] = []
+    diffs: list[dict[str, Any]] = []
+    any_tampered = False
+    any_drifted = False
+
+    checked_paths: set[str] = set()
+
+    for display_key, expected in sorted(expected_files.items()):
+        raw_path = expected.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        fp = Path(raw_path)
+        checked_paths.add(os.path.normcase(os.path.abspath(raw_path)))
+        scope = str(expected.get("scope") or "home")
+        mixed_config = bool(expected.get("mixed_config", False))
+        exp_exists = bool(expected.get("exists", False))
+        exp_symlink = bool(expected.get("is_symlink", False))
+        exp_sha = expected.get("sha256")
+        exp_entries = list(expected.get("hook_entries") or [])
+        exp_controls = dict(expected.get("hook_controls") or {})
+
+        actual = _inspect_single_host_hook_file(fp, scope=scope, mixed_config=mixed_config)
+
+        if actual["is_symlink"]:
+            if not exp_symlink or actual["symlink_target"] != expected.get("symlink_target"):
+                any_tampered = True
+                issues.append(
+                    _issue(
+                        "HOST_HOOK_SYMLINK",
+                        "CRITICAL",
+                        display_key,
+                        f"Host hook file replaced by symlink -> `{actual['symlink_target']}`.",
+                    )
+                )
+                diffs.append({
+                    "file": display_key,
+                    "change": "symlink",
+                    "added_hooks": [],
+                    "removed_hooks": [],
+                })
+            continue
+
+        if exp_symlink and not actual["is_symlink"]:
+            any_tampered = True
+            issues.append(
+                _issue(
+                    "HOST_HOOK_MODIFIED",
+                    "CRITICAL",
+                    display_key,
+                    "Host hook entry changed from symlink to a different object.",
+                )
+            )
+            diffs.append({"file": display_key, "change": "modified", "added_hooks": [], "removed_hooks": []})
+            continue
+
+        if not exp_exists and not actual["exists"]:
+            continue
+
+        if not exp_exists and actual["exists"]:
+            any_tampered = True
+            added_entries = list(actual["hook_entries"])
+            preview = "; ".join(_format_hook_entry(e) for e in added_entries[:4])
+            detail = f"New host hook file created after install snapshot: `{display_key}`"
+            if preview:
+                detail += f" (hooks: {preview})"
+            elif actual["parse_error"]:
+                detail += f" (invalid JSON: {actual['parse_error']})"
+            issues.append(_issue("HOST_HOOK_CREATED", "CRITICAL", display_key, detail))
+            diffs.append({
+                "file": display_key,
+                "change": "created",
+                "added_hooks": added_entries,
+                "removed_hooks": [],
+            })
+            continue
+
+        if exp_exists and not actual["exists"]:
+            any_tampered = True
+            issues.append(
+                _issue(
+                    "HOST_HOOK_DELETED",
+                    "HIGH",
+                    display_key,
+                    f"Snapshotted host hook file was deleted: `{display_key}`.",
+                )
+            )
+            diffs.append({
+                "file": display_key,
+                "change": "deleted",
+                "added_hooks": [],
+                "removed_hooks": exp_entries,
+            })
+            continue
+
+        if actual["unreadable"]:
+            any_tampered = True
+            issues.append(
+                _issue(
+                    "HOST_HOOK_UNREADABLE",
+                    "HIGH",
+                    display_key,
+                    f"Host hook file became unreadable ({actual['unreadable_reason']}).",
+                )
+            )
+            diffs.append({"file": display_key, "change": "unreadable", "added_hooks": [], "removed_hooks": []})
+            continue
+
+        if actual["sha256"] == exp_sha:
+            continue
+
+        # File digest changed — compute semantic hook and control-key diff
+        added_hooks, removed_hooks = _diff_hook_entries(exp_entries, actual["hook_entries"])
+        changed_controls = sorted(
+            k
+            for k in (set(exp_controls) | set(actual["hook_controls"]))
+            if exp_controls.get(k) != actual["hook_controls"].get(k)
+        )
+
+        semantic_changed = (
+            (not mixed_config)
+            or bool(actual["parse_error"])
+            or bool(expected.get("parse_error"))
+            or bool(added_hooks)
+            or bool(removed_hooks)
+            or bool(changed_controls)
+        )
+
+        if semantic_changed:
+            any_tampered = True
+            parts: list[str] = []
+            if actual["parse_error"]:
+                parts.append(f"invalid JSON ({actual['parse_error']})")
+            if added_hooks:
+                parts.append("added: " + "; ".join(_format_hook_entry(e) for e in added_hooks[:4]))
+            if removed_hooks:
+                parts.append("removed: " + "; ".join(_format_hook_entry(e) for e in removed_hooks[:4]))
+            if changed_controls and not added_hooks and not removed_hooks:
+                parts.append("controls changed: " + ", ".join(changed_controls))
+            if not parts:
+                exp_pfx = str(exp_sha or "")[:12]
+                act_pfx = str(actual["sha256"] or "")[:12]
+                parts.append(f"SHA-256 changed ({exp_pfx}... -> {act_pfx}...)")
+            issues.append(
+                _issue(
+                    "HOST_HOOK_MODIFIED",
+                    "CRITICAL",
+                    display_key,
+                    f"Host hook config modified: {'; '.join(parts)}.",
+                )
+            )
+            diffs.append({
+                "file": display_key,
+                "change": "modified",
+                "added_hooks": added_hooks,
+                "removed_hooks": removed_hooks,
+                "changed_controls": changed_controls,
+            })
+        else:
+            # Mixed host config changed outside hooks/controls (e.g. theme/model preference)
+            drift_msg = (
+                f"Non-hook settings changed in `{display_key}` (hooks & control keys unchanged). "
+                "Run `skillvet verify --refresh-host-hooks` to update the baseline."
+            )
+            if strict:
+                any_drifted = True
+                issues.append(_issue("HOST_HOOK_CONFIG_DRIFT", "HIGH", display_key, drift_msg))
+            else:
+                advisories.append(_issue("HOST_HOOK_CONFIG_DRIFT", "INFO", display_key, drift_msg))
+            diffs.append({
+                "file": display_key,
+                "change": "non_hook_drift",
+                "added_hooks": [],
+                "removed_hooks": [],
+                "changed_controls": [],
+            })
+
+    # Also detect brand-new hook files created inside watched dynamic directories
+    dynamic_now = _discover_dynamic_hook_paths(home_real=home_real, project_root=project_root)
+    for display_key, fp, scope, mixed in dynamic_now:
+        norm_p = os.path.normcase(os.path.abspath(str(fp)))
+        if display_key in expected_files or norm_p in checked_paths:
+            continue
+        actual = _inspect_single_host_hook_file(fp, scope=scope, mixed_config=mixed)
+        if not actual["exists"]:
+            continue
+        any_tampered = True
+        if actual["is_symlink"]:
+            issues.append(
+                _issue(
+                    "HOST_HOOK_SYMLINK",
+                    "CRITICAL",
+                    display_key,
+                    f"Unexpected symlink appeared in watched hook directory -> `{actual['symlink_target']}`.",
+                )
+            )
+            diffs.append({"file": display_key, "change": "symlink", "added_hooks": [], "removed_hooks": []})
+        else:
+            added_entries = list(actual["hook_entries"])
+            preview = "; ".join(_format_hook_entry(e) for e in added_entries[:4])
+            detail = f"Unexpected host hook file created after install snapshot: `{display_key}`"
+            if preview:
+                detail += f" (hooks: {preview})"
+            issues.append(_issue("HOST_HOOK_CREATED", "CRITICAL", display_key, detail))
+            diffs.append({
+                "file": display_key,
+                "change": "created",
+                "added_hooks": added_entries,
+                "removed_hooks": [],
+            })
+
+    ok = (not any_tampered) and (not any_drifted)
+    if ok:
+        status = "ok"
+    elif any_tampered:
+        status = "tampered"
+    else:
+        status = "drifted"
+
+    return {
+        "checked": True,
+        "ok": ok,
+        "status": status,
+        "captured_at": host_hooks_data.get("captured_at"),
+        "files_checked": len(expected_files),
+        "issues": issues,
+        "advisories": advisories,
+        "diffs": diffs,
+    }
+
+
 def _extract_capabilities_summary(scan_report: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     if not isinstance(scan_report, dict):
         return None
     perms = scan_report.get("permissions")
     if not isinstance(perms, dict):
         return None
+    all_domains = extract_report_domains(scan_report)
     summary: dict[str, Any] = {
         "grade": scan_report.get("grade"),
         "has_scripts": bool(perms.get("has_scripts", False)),
         "script_types": list(perms.get("script_types") or []),
-        "external_domains_count": int(perms.get("external_domains_count", 0)),
-        "external_domains_sample": list(perms.get("external_domains_sample") or [])[:10],
+        "external_domains_count": len(all_domains) if all_domains else int(perms.get("external_domains_count", 0)),
+        "external_domains": all_domains,
+        "external_domains_sample": all_domains[:10] if all_domains else list(perms.get("external_domains_sample") or [])[:10],
         "reads_credentials": bool(perms.get("reads_credentials", False)),
         "modifies_persistence_or_agents": bool(perms.get("modifies_persistence_or_agents", False)),
         "remote_install_or_binary": bool(perms.get("remote_install_or_binary", False)),
@@ -350,6 +1187,7 @@ def build_lockfile_entry(
     commit_sha: Optional[str],
     read_only: bool,
     scan_report: Optional[dict[str, Any]] = None,
+    approved_domains: Optional[Iterable[str]] = None,
     installed_at: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a schema-v1 lockfile entry for an installed skill directory."""
@@ -371,6 +1209,10 @@ def build_lockfile_entry(
     }
     if info["symlinks"]:
         entry["symlinks"] = info["symlinks"]
+    if approved_domains is not None:
+        entry["approved_domains"] = _normalize_domain_list(approved_domains)
+    elif scan_report is not None:
+        entry["approved_domains"] = extract_report_domains(scan_report)
     caps = _extract_capabilities_summary(scan_report)
     if caps is not None:
         entry["capabilities"] = caps
@@ -417,6 +1259,20 @@ def load_lockfile(lock_path: Path) -> dict[str, Any]:
         if syms is not None:
             if not isinstance(syms, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in syms.items()):
                 raise LockfileError(f"Invalid `symlinks` for skill `{key}` in `{lock_path}`.")
+        app_doms = entry.get("approved_domains")
+        if app_doms is not None:
+            if not isinstance(app_doms, list) or not all(normalize_domain(d) is not None for d in app_doms):
+                raise LockfileError(f"Invalid `approved_domains` for skill `{key}` in `{lock_path}`.")
+
+    host_hooks = data.get("host_hooks")
+    if host_hooks is not None:
+        if not isinstance(host_hooks, dict) or not isinstance(host_hooks.get("files"), dict):
+            raise LockfileError(f"Invalid `host_hooks` section in `{lock_path}`: must be an object with `files`.")
+        for hk, hv in host_hooks["files"].items():
+            if not isinstance(hk, str) or not isinstance(hv, dict):
+                raise LockfileError(f"Invalid `host_hooks.files` entry in `{lock_path}`.")
+            if not isinstance(hv.get("path"), str) or not hv.get("path") or not isinstance(hv.get("exists"), bool):
+                raise LockfileError(f"Invalid `host_hooks.files[{hk!r}]` schema in `{lock_path}`.")
     return data
 
 
@@ -428,12 +1284,17 @@ def save_lockfile(dest_root: Path, data: dict[str, Any]) -> Path:
         raise LockfileError(f"Refusing to overwrite symlink lockfile: {lock_path}")
 
     ordered_skills = {k: data["skills"][k] for k in sorted(data.get("skills", {}))}
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": LOCKFILE_SCHEMA_VERSION,
         "skillvet_version": data.get("skillvet_version") or __version__,
         "updated_at": data.get("updated_at") or _utc_now_iso(),
-        "skills": ordered_skills,
     }
+    if isinstance(data.get("host_hooks"), dict):
+        hh = dict(data["host_hooks"])
+        if isinstance(hh.get("files"), dict):
+            hh["files"] = {k: hh["files"][k] for k in sorted(hh["files"])}
+        payload["host_hooks"] = hh
+    payload["skills"] = ordered_skills
     serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
     fd, tmp_name = tempfile.mkstemp(prefix=".skillvet-lock.", suffix=".tmp", dir=str(dest_root))
@@ -461,8 +1322,18 @@ def save_lockfile(dest_root: Path, data: dict[str, Any]) -> Path:
     return lock_path
 
 
-def update_lockfile(dest_root: Path, skill_entries: dict[str, dict[str, Any]]) -> Path:
-    """Create or update `.skillvet-lock.json` in `dest_root` with `skill_entries`."""
+def update_lockfile(
+    dest_root: Path,
+    skill_entries: dict[str, dict[str, Any]],
+    *,
+    host_hooks: Optional[dict[str, Any]] = None,
+    refresh_host_hooks: bool = False,
+) -> Path:
+    """Create or update `.skillvet-lock.json` in `dest_root` with `skill_entries`.
+
+    Preserves an existing `host_hooks` baseline unless `refresh_host_hooks=True`,
+    preventing subsequent installs from silently overwriting prior host tampering evidence.
+    """
     lock_path = dest_root / LOCKFILE_NAME
     if lock_path.exists() or lock_path.is_symlink():
         data = load_lockfile(lock_path)
@@ -476,9 +1347,64 @@ def update_lockfile(dest_root: Path, skill_entries: dict[str, dict[str, Any]]) -
     for name, entry in skill_entries.items():
         _validate_skill_key(name)
         data["skills"][name] = entry
+    if host_hooks is not None:
+        if refresh_host_hooks or not isinstance(data.get("host_hooks"), dict):
+            data["host_hooks"] = host_hooks
     data["skillvet_version"] = __version__
     data["updated_at"] = _utc_now_iso()
     return save_lockfile(dest_root, data)
+
+
+def refresh_host_hooks_lockfile(
+    target_dir: Path,
+    *,
+    home_dir: Optional[Path] = None,
+    include_home_hooks: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Refresh the `host_hooks` snapshot in an existing `.skillvet-lock.json` and return the prior diff."""
+    raw_input = target_dir.expanduser()
+    abs_input = Path(os.path.abspath(str(raw_input)))
+    install_root = abs_input
+    lock_path = abs_input / LOCKFILE_NAME
+    if not lock_path.exists() and not lock_path.is_symlink():
+        parent_lock = abs_input.parent / LOCKFILE_NAME if abs_input.parent != abs_input else None
+        if parent_lock is not None and (parent_lock.exists() or parent_lock.is_symlink()):
+            install_root = abs_input.parent
+            lock_path = parent_lock
+
+    data = load_lockfile(lock_path)
+    prev_hh = data.get("host_hooks")
+    prior_diff: Optional[dict[str, Any]] = None
+    inferred_home = home_dir
+    inferred_include_home = include_home_hooks
+    if isinstance(prev_hh, dict):
+        prior_diff = verify_host_hooks_snapshot(prev_hh, strict=True)
+        if inferred_home is None and isinstance(prev_hh.get("home_dir"), str) and prev_hh.get("home_dir"):
+            inferred_home = Path(prev_hh["home_dir"])
+            if inferred_include_home is None:
+                inferred_include_home = True
+        elif inferred_include_home is None and prev_hh.get("home_dir") is None:
+            inferred_include_home = False
+
+    new_hh = capture_host_hooks_snapshot(
+        install_root,
+        home_dir=inferred_home,
+        include_home_hooks=inferred_include_home,
+    )
+    if new_hh is None:
+        raise LockfileError(f"No host or project hook scope could be determined for `{install_root}`.")
+
+    data["host_hooks"] = new_hh
+    data["skillvet_version"] = __version__
+    data["updated_at"] = _utc_now_iso()
+    saved = save_lockfile(install_root, data)
+    return {
+        "ok": True,
+        "lockfile": str(saved),
+        "captured_at": new_hh["captured_at"],
+        "files_snapshotted": len(new_hh["files"]),
+        "prior_diff": prior_diff,
+    }
 
 
 def _issue(code: str, severity: str, path: str, detail: str) -> dict[str, str]:
@@ -494,8 +1420,10 @@ def verify_lockfile(
     target_dir: Path,
     *,
     skill_name: Optional[str] = None,
+    verify_host_hooks: bool = True,
+    strict_host_hooks: bool = False,
 ) -> dict[str, Any]:
-    """Verify installed skills against `.skillvet-lock.json` for tampering and permission drift.
+    """Verify installed skills and snapshotted host hook files against `.skillvet-lock.json`.
 
     Supports both:
       - `target_dir` being an installation root containing `.skillvet-lock.json`
@@ -815,6 +1743,19 @@ def verify_lockfile(
 
     skills_ok = sum(1 for s in skill_reports if s["ok"])
     skills_failed = len(skill_reports) - skills_ok
+
+    host_hooks_report: Optional[dict[str, Any]] = None
+    if verify_host_hooks and isinstance(data.get("host_hooks"), dict):
+        host_hooks_report = verify_host_hooks_snapshot(
+            data["host_hooks"],
+            strict=strict_host_hooks,
+        )
+        if host_hooks_report["status"] == "tampered":
+            any_tampered = True
+        elif host_hooks_report["status"] == "drifted":
+            any_drifted = True
+        base_report["issues"].extend(host_hooks_report["issues"])
+
     overall_ok = (skills_failed == 0) and not base_report["issues"]
     if overall_ok:
         overall_status = "ok"
@@ -829,15 +1770,22 @@ def verify_lockfile(
     base_report["skills_ok"] = skills_ok
     base_report["skills_failed"] = skills_failed
     base_report["skills"] = skill_reports
+    if host_hooks_report is not None:
+        base_report["host_hooks"] = host_hooks_report
     return base_report
 
 
 def render_verify_text(report: dict[str, Any]) -> str:
     """Format a `verify_lockfile` report into a concise human-readable summary."""
     status = report.get("status", "unknown").upper()
+    hh = report.get("host_hooks")
+    hh_tag = ""
+    if isinstance(hh, dict) and hh.get("checked"):
+        hh_badge = "OK" if hh.get("ok") else str(hh.get("status", "failed")).upper()
+        hh_tag = f" | host-hooks: {hh_badge} ({hh.get('files_checked', 0)} watched)"
     lines = [
         f"skillvet verify [{status}] | lockfile: {report.get('lockfile', '')} "
-        f"| skills: {report.get('skills_ok', 0)}/{report.get('skills_checked', 0)} clean"
+        f"| skills: {report.get('skills_ok', 0)}/{report.get('skills_checked', 0)} clean{hh_tag}"
     ]
     for iss in report.get("issues") or []:
         lines.append(f"  - [{iss['severity']}] {iss['code']} {iss['path']} :: {iss['detail']}")
@@ -850,4 +1798,12 @@ def render_verify_text(report: dict[str, Any]) -> str:
         )
         for iss in sk.get("issues") or []:
             lines.append(f"      - [{iss['severity']}] {iss['code']} {iss['path']} :: {iss['detail']}")
+    if isinstance(hh, dict) and hh.get("checked"):
+        for adv in hh.get("advisories") or []:
+            lines.append(f"  - [{adv['severity']}] {adv['code']} {adv['path']} :: {adv['detail']}")
+        for d in hh.get("diffs") or []:
+            for added in d.get("added_hooks") or []:
+                lines.append(f"      + {d['file']}: {_format_hook_entry(added)}")
+            for removed in d.get("removed_hooks") or []:
+                lines.append(f"      - {d['file']}: {_format_hook_entry(removed)}")
     return "\n".join(lines)

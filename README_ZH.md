@@ -98,23 +98,28 @@ skillvet hook status
 skillvet hook uninstall --agent claude
 ```
 
-### 3. `skillvet safe-add` — Bare Git 零落盘预检 → 强制全量扫描 → 默克尔锁 + 只读安装
+### 3. `skillvet safe-add` — Bare Git 零落盘预检 → 强制全量扫描 → 默克尔锁 + 出网域固化 + 只读安装
 
-替代裸跑 `npx skills add -y`：先拦截 `*.surge.sh` 与危险协议，默认通过 **Bare Git 流式预检**（`git clone --bare --depth=1 --no-recurse-submodules` + `ls-tree -z` + `cat-file --batch`，关闭 hooks/fsmonitor/filters/重定向与不安全协议，可用 `--no-bare` 退回隔离工作树克隆）在内存中完成全部扫描，**`--dry-run` 或拦截拒绝时零未信工作树文件、零符号链接落盘**。强制连同 `tests/` 及**仓库根部插件清单与 `hooks/`（`.claude-plugin/`、`.cursor-plugin/`、`.github/plugins/*/hooks/`、`hooks/scripts/*`）**一起过静态扫描，只有 `PASS`（或显式 `--allow-review`）才脱去 `.git/` 落地到目标技能目录，同步写入 SHA-256 默克尔锁文件（`.skillvet-lock.json`）并默认施加 POSIX `chmod -R a-w` 只读加固（保留可执行位；`--writable` 可关闭，`--force` 自动安全解锁替换并重新加锁）。
+替代裸跑 `npx skills add -y`：先拦截 `*.surge.sh` 与危险协议，默认通过 **Bare Git 流式预检**（`git clone --bare --depth=1 --no-recurse-submodules` + `ls-tree -z` + `cat-file --batch`，关闭 hooks/fsmonitor/filters/重定向与不安全协议，可用 `--no-bare` 退回隔离工作树克隆）在内存中完成全部扫描，**`--dry-run` 或拦截拒绝时零未信工作树文件、零符号链接落盘**。强制连同 `tests/` 及**仓库根部插件清单与 `hooks/`（`.claude-plugin/`、`.cursor-plugin/`、`.github/plugins/*/hooks/`、`hooks/scripts/*`）**一起过静态扫描，只有 `PASS`（或显式 `--allow-review`）才脱去 `.git/` 落地到目标技能目录，同步写入 SHA-256 默克尔锁文件（`.skillvet-lock.json`，固化**完整 `approved_domains` 出网域名列表**与**安装前脱敏宿主/项目 Hook 快照**）并默认施加 POSIX `chmod -R a-w` 只读加固（保留可执行位；`--writable` 可关闭，`--force` 自动安全解锁替换并重新加锁）。
+
+- **升级出网域名集合差重审**：用 `--force` 升级已安装技能时，自动将新版出网域名与上次锁定的 `approved_domains` 做集合差；一旦多出上次未批过的新域，默认直接拦截（`egress_domain_drift`，不改磁盘），必须复核后显式传 `--approve-new-domains` 才放行，且新版本移除的旧域会自动收回权限不再沿用。
 
 ```bash
 skillvet safe-add owner/repo --dry-run
 skillvet safe-add owner/repo --skill my-skill --target claude
-skillvet safe-add owner/repo --writable --no-bare
+skillvet safe-add owner/repo --skill my-skill --target claude --force --approve-new-domains
+skillvet safe-add owner/repo --writable --no-bare --no-host-hook-snapshot
 ```
 
-### 4. `skillvet verify` — 默克尔完整性与只读防篡改校验
+### 4. `skillvet verify` — 默克尔完整性、只读权限与宿主 Hook 漂移校验
 
-毫秒级核对已安装 Skill 与 `.skillvet-lock.json`（200 个文件约 12 ms），第一时间揪出装完后静默自更新或被篡改的载荷：检测文件内容篡改、缺文件、凭空注入的未登记文件（`MODIFIED_FILE` / `MISSING_FILE` / `UNEXPECTED_FILE` / `MERKLE_ROOT_MISMATCH`）、只读权限被改写（`WRITABLE_DRIFT`）、异常/逃逸符号链接及锁文件损坏，异常时返回退出码 `2`。
+毫秒级核对已安装 Skill 与 `.skillvet-lock.json`（200 个文件约 12 ms），第一时间揪出装完后静默自更新、被篡改的载荷或事后注入的 `sessionStart` 宿主钩子：检测文件内容篡改、缺文件、凭空注入的未登记文件（`MODIFIED_FILE` / `MISSING_FILE` / `UNEXPECTED_FILE` / `MERKLE_ROOT_MISMATCH`）、只读权限被改写（`WRITABLE_DRIFT`）、异常/逃逸符号链接、**宿主/项目 Hook 配置文件的新增/删除/符号链接替换/条目与 `disableAllHooks` 等控制键篡改**（`HOST_HOOK_CREATED` / `HOST_HOOK_MODIFIED` / `HOST_HOOK_DELETED` / `HOST_HOOK_SYMLINK`，对 `settings.json` 中无关的 `theme`/`model` 改动默认只提示不误报，`--strict-host-hooks` 可收紧），以及锁文件损坏，异常时返回退出码 `2`。
 
 ```bash
 skillvet verify ~/.claude/skills
 skillvet verify ~/.claude/skills --skill my-skill --json
+skillvet verify ~/.claude/skills --refresh-host-hooks   # 确认合法修改宿主 Hook 后刷新基线
+skillvet verify ~/.claude/skills --skip-host-hooks      # 仅校验技能文件，跳过宿主 Hook 比对
 ```
 
 ### 5. `skillvet scan` — 确定性静态扫描与权限画像

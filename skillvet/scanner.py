@@ -7804,11 +7804,13 @@ def _finalize_scan_report(
     grade = _compute_grade(counts)
 
     rule_ids = {f.rule_id for f in findings}
+    sorted_external_domains = sorted(external_domains)
     permissions = {
         'has_scripts': scripts_scanned > 0,
         'script_types': sorted(script_langs),
-        'external_domains_count': len(external_domains),
-        'external_domains_sample': sorted(external_domains)[:12],
+        'external_domains_count': len(sorted_external_domains),
+        'external_domains': sorted_external_domains,
+        'external_domains_sample': sorted_external_domains[:12],
         'reads_credentials': bool(
             rule_ids & {
                 'CREDENTIAL_PATH_ACCESS', 'CREDENTIAL_CONFIG_REF',
@@ -10510,7 +10512,10 @@ def scan_blob_tree(
                 scripts_scanned=plugin_root_report['scripts_scanned'],
                 skipped_test_files=plugin_root_report['skipped_test_files'],
                 script_langs=set(plugin_root_report['permissions']['script_types']),
-                external_domains=set(plugin_root_report['permissions']['external_domains_sample']),
+                external_domains=set(
+                    plugin_root_report['permissions'].get('external_domains')
+                    or plugin_root_report['permissions']['external_domains_sample']
+                ),
             )
         else:
             plugin_root_report = _finalize_scan_report(
@@ -10563,7 +10568,10 @@ def scan_blob_tree(
         agg_scripts += rep['scripts_scanned']
         agg_skipped += rep['skipped_test_files']
         agg_script_langs.update(rep['permissions']['script_types'])
-        agg_domains.update(rep['permissions']['external_domains_sample'])
+        agg_domains.update(
+            rep['permissions'].get('external_domains')
+            or rep['permissions']['external_domains_sample']
+        )
         for fd in rep['findings']:
             f_copy = dict(fd)
             if sr:
@@ -10575,7 +10583,10 @@ def scan_blob_tree(
         agg_scripts += plugin_root_report['scripts_scanned']
         agg_skipped += plugin_root_report['skipped_test_files']
         agg_script_langs.update(plugin_root_report['permissions']['script_types'])
-        agg_domains.update(plugin_root_report['permissions']['external_domains_sample'])
+        agg_domains.update(
+            plugin_root_report['permissions'].get('external_domains')
+            or plugin_root_report['permissions']['external_domains_sample']
+        )
         for fd in plugin_root_report['findings']:
             agg_findings.append(Finding(**fd))
 
@@ -11083,6 +11094,7 @@ def _build_single_file_unscannable_result(
         'has_scripts': False,
         'script_types': [],
         'external_domains_count': 0,
+        'external_domains': [],
         'external_domains_sample': [],
         'reads_credentials': False,
         'modifies_persistence_or_agents': False,

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Pinned Egress Domains & Upgrade Diff Gate (`skillvet/scanner.py`, `skillvet/_lockfile.py`, `skillvet/safe_add.py`, `skillvet/cli.py`)**:
+  - Exposed the complete untruncated `permissions.external_domains` list in `scan_directory()` and `scan_blob_tree()` reports (preserving `external_domains_sample` for backward compatibility) and pinned full `approved_domains` per skill in `.skillvet-lock.json` (schema v1 compatible).
+  - Enforced atomic fail-closed upgrade domain diff gating in `skillvet safe-add --force` (both bare-git and local/`--no-bare` paths): introducing any outbound domain not present in the previously approved list aborts before touching disk (`egress_domain_drift`, exit `2`) until reviewed and explicitly approved via `--approve-new-domains`. Removed domains are automatically tightened out on upgrade, and `--dry-run` previews upgrade domain diffs.
+- **Install-Time Host Hook Snapshotting & `verify` Semantic Diffing (`skillvet/_lockfile.py`, `skillvet/safe_add.py`, `skillvet/cli.py`)**:
+  - Snapshots watched host/project hook configs at install time (Claude Code, Cursor, Codex, Windsurf, Antigravity, Agents, and project `.github/hooks/*.json`, including not-yet-existing watched paths) while scrubbing secrets and never storing `env` values. Preserves existing baselines across subsequent installs to prevent tampering from being silently overwritten.
+  - Extended `skillvet verify` to diff live host/project hooks against the install-time snapshot (`HOST_HOOK_CREATED`, `HOST_HOOK_MODIFIED`, `HOST_HOOK_DELETED`, `HOST_HOOK_SYMLINK`, `HOST_HOOK_UNREADABLE`), catching post-install `sessionStart` injections and control-key tampering (`disableAllHooks`, `enabledPlugins`, `statusLine`) without false alarms on benign non-hook edits in mixed `settings.json` files (strict mode via `--strict-host-hooks`, baseline update via `--refresh-host-hooks`, opt-out via `--skip-host-hooks`).
+
 ## 0.5.2 (2026-12-27)
 
 PyPI distribution naming fix for first public release:
