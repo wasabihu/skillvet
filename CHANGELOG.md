@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.2 (2026-12-27)
+
+PyPI distribution naming fix for first public release:
+
+- **PyPI Distribution Name (`pyproject.toml`, `.github/workflows/publish-pypi.yml`, `README.md`, `README_ZH.md`)**:
+  - Published the PyPI distribution as **`agent-skillvet`** (`uv tool install agent-skillvet` / `pip install agent-skillvet`) to avoid PyPI's ultranormalization collision with an existing unrelated third-party `skill-vet` project, while keeping the CLI entrypoint (`skillvet`) and Python module name (`import skillvet`) unchanged.
+  - Updated the `publish-pypi.yml` environment URL (`https://pypi.org/p/agent-skillvet`) and README quick-start installation instructions.
+
 ## 0.5.1 (2026-12-27)
 
 Distribution & CI integration release adding a reusable zero-dependency **GitHub Composite Action (`action.yml`)** and **PyPI Trusted Publishing** packaging workflow:

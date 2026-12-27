@@ -31,11 +31,15 @@
 ## 快速开始
 
 ```bash
-# 使用 uv 安装（推荐）
-uv tool install git+https://github.com/wasabihu/skillvet.git
+# 从 PyPI 使用 uv 安装（推荐，装完直接使用 `skillvet` 命令）
+uv tool install agent-skillvet
 
-# 或使用 pipx
-pipx install git+https://github.com/wasabihu/skillvet.git
+# 或使用 pipx / pip
+pipx install agent-skillvet
+pip install agent-skillvet
+
+# 或直接从 GitHub 安装
+uv tool install git+https://github.com/wasabihu/skillvet.git
 
 # 或零安装直接克隆运行
 git clone https://github.com/wasabihu/skillvet.git
@@ -49,7 +53,7 @@ python3 -m skillvet audit-host
 ```yaml
 # .github/workflows/skillvet.yml
 - uses: actions/checkout@v4
-- uses: wasabihu/skillvet@v0.5.1
+- uses: wasabihu/skillvet@v0.5.2
   with:
     path: .
     fail-on: HIGH

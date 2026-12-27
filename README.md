@@ -33,11 +33,15 @@ We actively recommend pairing `skillvet` with the major security scanners—they
 ### Install
 
 ```bash
-# With uv (recommended)
-uv tool install git+https://github.com/wasabihu/skillvet.git
+# From PyPI with uv (recommended; installs the `skillvet` CLI)
+uv tool install agent-skillvet
 
 # Or pipx / pip
-pipx install git+https://github.com/wasabihu/skillvet.git
+pipx install agent-skillvet
+pip install agent-skillvet
+
+# Or install directly from GitHub
+uv tool install git+https://github.com/wasabihu/skillvet.git
 
 # Or run straight from a cloned repo with zero installation
 git clone https://github.com/wasabihu/skillvet.git
@@ -51,7 +55,7 @@ Gate pull requests on any AI Agent Skill repository with ~1s cold start (zero `p
 ```yaml
 # .github/workflows/skillvet.yml
 - uses: actions/checkout@v4
-- uses: wasabihu/skillvet@v0.5.1
+- uses: wasabihu/skillvet@v0.5.2
   with:
     path: .
     fail-on: HIGH

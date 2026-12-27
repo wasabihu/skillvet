@@ -129,7 +129,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/skillvet
+      url: https://pypi.org/p/agent-skillvet
     permissions:
       contents: read
       id-token: write
