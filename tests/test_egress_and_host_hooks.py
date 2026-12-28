@@ -559,6 +559,36 @@ class TestHostHookSnapshotAndVerify(unittest.TestCase):
             snap = capture_host_hooks_snapshot(Path(tmp) / "plain-dest")
             self.assertIsNone(snap)
 
+    def test_capture_ignores_system_temp_dir_nested_inside_home(self) -> None:
+        """Simulate Windows where %TEMP% (AppData/Local/Temp) is a subdirectory of Path.home()."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = (Path(tmp) / "Users" / "runneradmin").resolve()
+            fake_temp = fake_home / "AppData" / "Local" / "Temp"
+            temp_dest = fake_temp / "tmp123" / "plain-dest"
+            real_dest = fake_home / ".agents" / "skills"
+            fake_temp.mkdir(parents=True, exist_ok=True)
+            real_dest.mkdir(parents=True, exist_ok=True)
+
+            with mock.patch("skillvet._lockfile.Path.home", return_value=fake_home):
+                with mock.patch("skillvet._lockfile.tempfile.gettempdir", return_value=str(fake_temp)):
+                    # Implicit capture inside %TEMP% (even if target dir doesn't exist yet) stays isolated
+                    self.assertIsNone(capture_host_hooks_snapshot(temp_dest))
+                    # Explicit include_home_hooks=True still captures home hooks
+                    explicit = capture_host_hooks_snapshot(temp_dest, include_home_hooks=True)
+                    self.assertIsNotNone(explicit)
+                    self.assertEqual((explicit or {}).get("home_dir"), str(fake_home))
+                    # Real home installation outside %TEMP% still captures home hooks implicitly
+                    home_snap = capture_host_hooks_snapshot(real_dest)
+                    self.assertIsNotNone(home_snap)
+                    self.assertEqual((home_snap or {}).get("home_dir"), str(fake_home))
+
+                # Degenerate TEMP == HOME or TEMP == ancestor of HOME must NOT bypass home hook capture
+                for bad_temp in (fake_home, fake_home.parent):
+                    with mock.patch("skillvet._lockfile.tempfile.gettempdir", return_value=str(bad_temp)):
+                        snap = capture_host_hooks_snapshot(real_dest)
+                        self.assertIsNotNone(snap)
+                        self.assertEqual((snap or {}).get("home_dir"), str(fake_home))
+
 
 if __name__ == "__main__":
     unittest.main()

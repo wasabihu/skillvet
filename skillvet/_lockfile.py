@@ -657,6 +657,17 @@ def _is_within_dir(path: Path, ancestor: Path) -> bool:
         return False
 
 
+def _is_within_system_temp_dir(path: Path, home_real: Path) -> bool:
+    """Return True when `path` is inside a system temp dir nested strictly beneath `home_real`."""
+    try:
+        temp_real = Path(tempfile.gettempdir()).resolve()
+    except OSError:
+        return False
+    if temp_real == home_real or not _is_within_dir(temp_real, home_real):
+        return False
+    return _is_within_dir(path, temp_real)
+
+
 def _scan_dir_json_files(dir_path: Path, *, limit: int) -> list[Path]:
     """Non-recursively list `*.json` entries in `dir_path` without following symlinks."""
     if not dir_path.exists() or dir_path.is_symlink() or not dir_path.is_dir():
@@ -826,7 +837,8 @@ def capture_host_hooks_snapshot(
 
     By default:
       - Monitors standard home-directory hook files when `dest_root` is inside `home_dir`
-        (or when `include_home_hooks=True` / `home_dir` is explicitly provided).
+        (excluding the system temp directory such as Windows `%TEMP%` under `HOME`, unless
+        `include_home_hooks=True` or `home_dir` is explicitly provided).
       - Monitors project-local hook files when `dest_root` is a project agent skills directory
         (e.g. `<project>/.claude/skills`).
       - Returns `None` if neither scope applies and no `extra_hook_paths` were supplied
@@ -836,7 +848,10 @@ def capture_host_hooks_snapshot(
     effective_home = (home_dir.expanduser() if home_dir is not None else Path.home()).resolve()
 
     if include_home_hooks is None:
-        use_home = (home_dir is not None) or _is_within_dir(dest_real, effective_home)
+        use_home = (home_dir is not None) or (
+            _is_within_dir(dest_real, effective_home)
+            and not _is_within_system_temp_dir(dest_real, effective_home)
+        )
     else:
         use_home = bool(include_home_hooks)
 
